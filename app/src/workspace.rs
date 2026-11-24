@@ -1169,6 +1169,7 @@ impl Workspace {
 /// Moves the window with the mouse from the press under way, as a title
 /// bar does: GPUI's own `start_window_move` does nothing on macOS.
 // objc's macros check a `cargo-clippy` feature this crate does not declare.
+#[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 fn drag_window(window: &Window) {
     use objc::{class, msg_send, runtime::Object, sel, sel_impl};
@@ -1191,9 +1192,16 @@ fn drag_window(window: &Window) {
     }
 }
 
+/// Elsewhere GPUI's own move hands the drag to the window manager.
+#[cfg(not(target_os = "macos"))]
+fn drag_window(window: &Window) {
+    window.start_window_move();
+}
+
 /// Lets the title bar move the window, or not: AppKit moves it on any drag
 /// that starts there, tabs included.
 // objc's macros check a `cargo-clippy` feature this crate does not declare.
+#[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 fn set_window_movable(window: &Window, movable: bool) {
     use objc::{msg_send, runtime::Object, sel, sel_impl};
@@ -1214,6 +1222,10 @@ fn set_window_movable(window: &Window, movable: bool) {
         }
     }
 }
+
+/// Other systems move the window only from its own title bar, not the tabs.
+#[cfg(not(target_os = "macos"))]
+fn set_window_movable(_window: &Window, _movable: bool) {}
 
 /// What a path to open is kept as: the top of its repository, else the
 /// path in full, so `.`, a file inside or a link name it the same, in recent
