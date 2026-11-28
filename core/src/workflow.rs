@@ -199,24 +199,37 @@ pub fn build(
     let channels = crate::channels::channel_patterns(repo_path);
     let (mut tips, mut branches, main_worktree) =
         tips(repo_path, attention, now, &remotes, &channels)?;
+    // Some tip may share no history with the main branch, such as a
+    // `gh-pages` branch; it is left out. Commits never change, so a tip
+    // found unrelated once is left out without asking git again.
+    let main = tips[0].id.clone();
+    let known = |tip: &Tip| {
+        UNRELATED
+            .lock()
+            .unwrap()
+            .contains(&(main.clone(), tip.id.clone()))
+    };
+    let mut unrelated: Vec<Tip>;
+    (unrelated, tips) = tips.into_iter().partition(known);
     let base = match octopus_base(repo_path, &tips) {
         Ok(base) => base,
         Err(_) => {
-            // Some tip shares no history with the main branch, such as a
-            // `gh-pages` branch; it is left out.
-            let main = tips[0].id.clone();
             let related = |tip: &Tip| git::run(repo_path, &["merge-base", &main, &tip.id]).is_ok();
-            let (kept, unrelated): (Vec<Tip>, Vec<Tip>) = tips.into_iter().partition(related);
-            for tip in unrelated {
-                if let Some(branch) = branches.iter_mut().find(|b| b.name == tip.name) {
-                    branch.shown = false;
-                    branch.unrelated = true;
-                }
-            }
+            let (kept, found): (Vec<Tip>, Vec<Tip>) = tips.into_iter().partition(related);
+            let mut known = UNRELATED.lock().unwrap();
+            known.extend(found.iter().map(|tip| (main.clone(), tip.id.clone())));
+            drop(known);
+            unrelated.extend(found);
             tips = kept;
             octopus_base(repo_path, &tips)?
         }
     };
+    for tip in unrelated {
+        if let Some(branch) = branches.iter_mut().find(|b| b.name == tip.name) {
+            branch.shown = false;
+            branch.unrelated = true;
+        }
+    }
     // Some of the main line before the oldest fork point shows too: its
     // recent commits, and a few more however old. When every tip sits on
     // one line, as in a repository without branches, they are all there is.
@@ -603,6 +616,11 @@ fn tip_ids(tips: &[Tip]) -> Vec<&str> {
     ids.dedup();
     ids
 }
+
+/// Pairs of a main branch commit and a tip found to share no history with
+/// it.
+static UNRELATED: std::sync::LazyLock<std::sync::Mutex<HashSet<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The newest commit every tip descends from.
 fn octopus_base(repo_path: &str, tips: &[Tip]) -> Result<String, CoreError> {

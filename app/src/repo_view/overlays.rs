@@ -703,7 +703,7 @@ impl RepoView {
             .id(SharedString::from(format!("prune-fold-{fold:?}")))
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(6.))
             .pt(px(match (kind_level, top) {
                 (true, true) => 0.,
                 (true, false) => 10.,
@@ -727,9 +727,9 @@ impl RepoView {
                 cx.notify();
             }))
             .child(panel_chevron(!folded, theme))
-            .children(checkbox)
             .child(div().flex_1().child(title))
             .child(div().text_color(theme.secondary).child(count))
+            .children(checkbox)
             .into_any_element()
     }
 
@@ -785,7 +785,7 @@ impl RepoView {
             .items_center()
             .gap(px(8.))
             .h(px(26.))
-            .pl(px(20.))
+            .pl(px(34.))
             .pr(px(8.))
             .rounded(px(4.))
             .cursor_pointer()
@@ -797,12 +797,6 @@ impl RepoView {
                     cx.notify();
                 }
             }))
-            .child(attention_checkbox(
-                ("prune-check", k),
-                Some(on),
-                true,
-                theme,
-            ))
             .child(div().min_w_0().truncate().child(title))
             .children(beside.map(|beside| {
                 div()
@@ -822,6 +816,13 @@ impl RepoView {
                     .italic()
                     .child(note),
             )
+            // At the row's end, as in the attention panel.
+            .child(attention_checkbox(
+                ("prune-check", k),
+                Some(on),
+                true,
+                theme,
+            ))
             .into_any_element()
     }
 
@@ -964,30 +965,6 @@ impl RepoView {
                     "Tick what goes. Worktrees go first, then their branches: merged ones as \
                  git checks them, others with their commits. Stashes are dropped.",
                 ))
-                // Everything at once, then untick or tick from there.
-                .when(!list.is_empty(), |panel| {
-                    let all = |id: &'static str, label: &'static str, on: bool| {
-                        div()
-                            .id(id)
-                            .text_xs()
-                            .text_color(theme.accent)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                for item in this.prune.iter_mut().flatten() {
-                                    item.on = on;
-                                }
-                                cx.notify();
-                            }))
-                            .child(label)
-                    };
-                    panel.child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .child(all("prune-all", "Select all", true))
-                            .child(all("prune-none", "Deselect all", false)),
-                    )
-                })
                 .child(
                     div()
                         .id("prune-list")

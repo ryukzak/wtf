@@ -53,7 +53,7 @@ use trees::*;
 use widgets::*;
 
 pub use time::{now_seconds, short_age};
-pub use widgets::chevron;
+pub use widgets::{chevron, working_mark};
 
 const CONTEXT_ROWS: usize = 3;
 /// How many skipped diff rows a click on a gap shows.
@@ -869,16 +869,22 @@ impl RepoView {
         self.repo_path.as_deref()
     }
 
-    /// DEBUG: the worktree commands run in, and why: the one selected, or
-    /// the tab's own. Delete with its one use, `debug_worktree_label` in the
-    /// workspace.
-    pub fn debug_worktree(&self) -> Option<String> {
+    /// The worktree Pull, Push and the commands act on: the one selected,
+    /// or the tab's own.
+    pub fn worktree(&self) -> Option<String> {
+        self.command_path()
+    }
+
+    /// That worktree's branch, or its commit's short hash when detached.
+    pub fn worktree_branch(&self) -> Option<String> {
         let path = self.command_path()?;
-        let why = match self.current_worktree_path().is_some() {
-            true => "chosen",
-            false => "tab",
-        };
-        Some(format!("{} · {why}", workspace::folder_name(&path)))
+        let node = self.graph.nodes.iter().find(|node| {
+            matches!(&node.tip, Revision::Worktree(p) if p.trim_end_matches('/') == path.trim_end_matches('/'))
+        })?;
+        node.branch.clone().or_else(|| {
+            let parent = &self.graph.nodes[*node.parents.first()?];
+            Some(parent.commits.last()?.short_id.clone())
+        })
     }
 
     /// Notes that a stash is on its way, made in the terminal: the next graph
@@ -1696,13 +1702,17 @@ impl RepoView {
     }
 
     /// The repository's worktrees: each folder, with its branch unless
-    /// detached.
-    pub fn worktrees(&self) -> Vec<(String, Option<String>)> {
+    /// detached, and whether it has uncommitted changes.
+    pub fn worktrees(&self) -> Vec<(String, Option<String>, bool)> {
         self.graph
             .nodes
             .iter()
             .filter_map(|node| match &node.tip {
-                Revision::Worktree(path) => Some((path.clone(), node.branch.clone())),
+                Revision::Worktree(path) => Some((
+                    path.clone(),
+                    node.branch.clone(),
+                    (node.added, node.removed) != (0, 0),
+                )),
                 Revision::Commit(_) => None,
             })
             .collect()

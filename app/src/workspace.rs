@@ -454,29 +454,23 @@ impl Workspace {
                 .child("+"),
         )
         .child(div().flex_1())
-        .when(
-            self.tabs[self.active].read(cx).repo_path().is_some(),
-            |bar| {
-                // Centred in the bar, whose tabs sit at its bottom.
-                bar.child(
-                    div()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .children(self.debug_worktree_label(theme, cx))
-                        .child(self.sync_button(false, theme, cx))
-                        .child(self.sync_button(true, theme, cx))
-                        .child(self.fetch_button(theme, cx)),
-                )
-            },
-        )
-        .child(
+        .child({
+            let repo = self.tabs[self.active].read(cx).repo_path().is_some();
+            // Centred in the bar, whose tabs sit at its bottom; the picker
+            // first, so a longer name moves no other button.
             div()
                 .h_full()
                 .flex()
                 .items_center()
-                .child(self.tabs_button(theme, cx)),
-        )
+                .mr(px(8.))
+                .child(self.tabs_button(theme, window, cx))
+                .when(repo, |group| {
+                    group
+                        .child(self.sync_button(false, theme, cx))
+                        .child(self.sync_button(true, theme, cx))
+                        .child(self.fetch_button(theme, cx))
+                })
+        })
     }
 
     /// Whether a dragged tab would go into the gap before tab `gap`, where
@@ -509,24 +503,6 @@ impl Workspace {
                     .border_color(theme.separator),
             }
         })
-    }
-
-    /// DEBUG: which worktree Pull, Push and the commands act on, and why.
-    /// Delete with `RepoView::debug_worktree` when no longer wanted.
-    fn debug_worktree_label(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let label = self.tabs[self.active].read(cx).debug_worktree()?;
-        Some(
-            div()
-                .mr(px(6.))
-                .px(px(6.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.separator)
-                .text_xs()
-                .text_color(theme.secondary)
-                .child(format!("worktree: {label}"))
-                .into_any_element(),
-        )
     }
 
     /// Fetches every remote now, as the background fetches do; the graph
@@ -564,15 +540,17 @@ impl Workspace {
                 this.sync_menu = None;
                 this.tabs[this.active].update(cx, |view, cx| view.fetch_now(cx));
             }))
-            // ⟳ draws smaller than the arrows of Pull and Push: it is set
-            // larger to match them, without growing the button.
-            .child(
-                div()
-                    .text_size(px((crate::preferences::ui_size() * 1.25).round()))
-                    .line_height(px(22.))
-                    .child("⟳"),
-            )
-            .when(running, |button| button.child("…"))
+            // ↻ is of the arrows of Pull and Push; while fetching, the
+            // working mark in its place keeps the button's size.
+            .child(match running {
+                true => crate::repo_view::working_mark(
+                    "fetch-working",
+                    crate::preferences::ui_size(),
+                    theme,
+                )
+                .into_any_element(),
+                false => div().child("↻").into_any_element(),
+            })
             .tooltip(move |_, cx| {
                 let text = match &last {
                     Some(age) => format!("Fetch all remotes · last {age} ago"),
@@ -782,21 +760,30 @@ impl Workspace {
 }
 
 impl Workspace {
-    /// The button in the tab bar's right corner that lists every tab.
-    fn tabs_button(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    /// The button before Pull and Push: the branch of the worktree they and
+    /// the commands act on, its folder in the tooltip; a click lists every
+    /// tab and its worktrees.
+    fn tabs_button(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let view = self.tabs[self.active].read(cx);
+        let worktree = view.worktree().map(|path| folder_name(&path));
+        let branch = view.worktree_branch();
+        let button = div()
             .id("tabs-menu-button")
             .flex()
             .items_center()
+            .gap(px(6.))
             .ml(px(6.))
-            .mr(px(8.))
-            .px(px(5.))
+            .px(px(8.))
             .h(px(24.))
             .rounded(px(5.))
             .border_1()
             .border_color(theme.separator)
             .bg(theme.background)
-            .text_color(theme.secondary)
             .when(self.tabs_menu, |button| button.bg(theme.selection))
             .hover(|button| button.bg(theme.selection))
             .cursor_pointer()
@@ -813,16 +800,29 @@ impl Workspace {
                 this.tabs_menu = !this.tabs_menu && !just_closed;
                 cx.notify();
             }))
+            .children(branch)
             .child(crate::repo_view::chevron(
                 true,
                 theme.secondary,
                 (crate::preferences::ui_size() * 0.75).round(),
             ))
+            .when_some(worktree, |button, folder| {
+                button.tooltip(move |_, cx| {
+                    let text = format!("Worktree {folder}");
+                    cx.new(|_| TabPreview(text)).into()
+                })
+            });
+        // The list drops from under the button's left edge.
+        div().relative().child(button).children(
+            self.tabs_menu(theme, window, cx)
+                .map(|menu| div().absolute().top(px(26.)).left(px(6.)).child(menu)),
+        )
     }
 
-    /// Every tab of the window by name, each with its worktrees and their
-    /// branches, from A to Z: a click shows the tab, or the worktree
-    /// selected in it.
+    /// Every tab of the window by name, from A to Z, each row its main
+    /// worktree, with the tab's other worktrees under it, all with their
+    /// branches: a click shows the tab and selects the worktree. The one
+    /// the button names is marked.
     fn tabs_menu(
         &self,
         theme: &Theme,
@@ -832,28 +832,79 @@ impl Workspace {
         if !self.tabs_menu {
             return None;
         }
+        let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+        // Each tab with its main worktree's path and branch, which its row
+        // stands for, and its other worktrees.
         #[allow(clippy::type_complexity)]
-        let mut tabs: Vec<(usize, String, Vec<(String, Option<String>)>)> = self
+        let mut tabs: Vec<(
+            usize,
+            String,
+            Option<(String, Option<String>, bool)>,
+            Vec<(String, Option<String>, bool)>,
+        )> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(index, tab)| {
                 let view = tab.read(cx);
                 let title = view.tab_title().unwrap_or_else(|| "New Tab".to_string());
-                let mut worktrees = view.worktrees();
-                worktrees.sort_by_key(|(path, _)| folder_name(path).to_lowercase());
-                (index, title, worktrees)
+                let repo = view.repo_path().unwrap_or_default();
+                let (main, mut linked): (Vec<_>, Vec<_>) = view
+                    .worktrees()
+                    .into_iter()
+                    .partition(|(path, _, _)| same(path, repo));
+                linked.sort_by_key(|(path, _, _)| folder_name(path).to_lowercase());
+                (index, title, main.into_iter().next(), linked)
             })
             .collect();
-        tabs.sort_by_key(|(_, title, _)| title.to_lowercase());
+        tabs.sort_by_key(|(_, title, _, _)| title.to_lowercase());
+        let current = self.tabs[self.active].read(cx).worktree();
+        let is_current = |path: &str| current.as_deref().is_some_and(|c| same(c, path));
+        let tag = |branch: Option<String>| {
+            div()
+                .flex_none()
+                .px(px(5.))
+                .rounded(px(3.))
+                .bg(theme.tag_background)
+                .text_xs()
+                .font_weight(gpui::FontWeight::NORMAL)
+                .child(branch.unwrap_or_else(|| "detached".to_string()))
+        };
+        // A name, with a dot when the worktree has uncommitted changes.
+        let name = |text: String, dirty: bool| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().min_w_0().truncate().child(text))
+                .when(dirty, |name| {
+                    name.child(
+                        div()
+                            .flex_none()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(theme.accent),
+                    )
+                })
+        };
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (index, title, worktrees) in tabs {
+        for (index, title, main, linked) in tabs {
             let active = index == self.active;
+            // The tab's row is its main worktree: marked unless another is.
+            let marked = active && !linked.iter().any(|(path, _, _)| is_current(path));
+            let dirty = main.as_ref().is_some_and(|(_, _, dirty)| *dirty);
+            let (main, branch) = match main {
+                Some((path, branch, _)) => (Some(path), Some(branch)),
+                None => (None, None),
+            };
             rows.push(
                 div()
                     .id(("tabs-menu-tab", index))
                     .flex()
                     .items_center()
+                    .gap(px(8.))
                     .px(px(10.))
                     .py(px(4.))
                     .mt(px(2.))
@@ -861,15 +912,20 @@ impl Workspace {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(|row| row.bg(theme.selection))
-                    .when(active, |row| row.bg(theme.selection.opacity(0.5)))
+                    .when(marked, |row| row.bg(theme.selection.opacity(0.5)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.tabs_menu = false;
                         this.activate(index, window, cx);
+                        if let Some(path) = main.clone() {
+                            this.tabs[index].update(cx, |tab, cx| tab.reveal_file(path, cx));
+                        }
                     }))
-                    .child(title)
+                    .child(name(title, dirty))
+                    .children(branch.map(tag))
                     .into_any_element(),
             );
-            for (k, (path, branch)) in worktrees.into_iter().enumerate() {
+            for (k, (path, branch, dirty)) in linked.into_iter().enumerate() {
+                let marked = active && is_current(&path);
                 let reveal = path.clone();
                 rows.push(
                     div()
@@ -883,28 +939,15 @@ impl Workspace {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|row| row.bg(theme.selection))
+                        .when(marked, |row| row.bg(theme.selection.opacity(0.5)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.tabs_menu = false;
                             this.activate(index, window, cx);
                             let path = reveal.clone();
                             this.tabs[index].update(cx, |tab, cx| tab.reveal_file(path, cx));
                         }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(folder_name(&path)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(5.))
-                                .rounded(px(3.))
-                                .bg(theme.tag_background)
-                                .text_xs()
-                                .child(branch.unwrap_or_else(|| "detached".to_string())),
-                        )
+                        .child(name(folder_name(&path), dirty))
+                        .child(tag(branch))
                         .into_any_element(),
                 );
             }
@@ -932,13 +975,10 @@ impl Workspace {
                 cx.notify();
             }))
             .children(rows);
-        // Its right edge under the button's, in the bar's corner.
-        let right = f32::from(window.viewport_size().width) - 8.;
         Some(
             gpui::deferred(
                 gpui::anchored()
-                    .anchor(gpui::Corner::TopRight)
-                    .position(point(px(right), px(TAB_BAR_HEIGHT)))
+                    .anchor(gpui::Corner::TopLeft)
                     .snap_to_window()
                     .child(panel),
             )
@@ -1265,7 +1305,6 @@ impl Render for Workspace {
             .child(self.tab_bar(&theme, window, cx))
             .child(div().flex_1().min_h_0().child(active))
             .children(self.sync_menu(&theme, window, cx))
-            .children(self.tabs_menu(&theme, window, cx))
     }
 }
 

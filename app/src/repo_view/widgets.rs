@@ -346,7 +346,7 @@ fn dots(size: f32, lead: Option<f32>, bright: gpui::Hsla, dim: gpui::Hsla) -> im
 }
 
 /// [`ai_mark`] while the model works, its dots going round.
-pub(super) fn working_mark(
+pub fn working_mark(
     id: impl Into<gpui::ElementId>,
     size: f32,
     theme: &Theme,
