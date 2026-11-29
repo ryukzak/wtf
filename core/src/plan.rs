@@ -1126,6 +1126,45 @@ fn move_to(repo: &str, onto: &Onto, from: &str, to: &str, why: &str) -> Result<(
     Ok(())
 }
 
+/// Keeps `repo`'s open plan for the next run, or forgets it with none.
+pub fn save(repo: &str, plan: Option<&Plan>) -> Result<(), CoreError> {
+    let mut all = read_saved();
+    match plan {
+        Some(plan) => all.insert(repo.to_string(), plan.clone()),
+        None if all.contains_key(repo) => all.remove(repo),
+        None => return Ok(()),
+    };
+    let path = saved_file();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(CoreError::new)?;
+    }
+    let json = serde_json::to_string_pretty(&all).map_err(CoreError::new)?;
+    std::fs::write(path, json).map_err(CoreError::new)
+}
+
+/// The plan a run before left open in `repo`, while it still holds: its
+/// branch is there, and where the plan expects it.
+pub fn saved(repo: &str) -> Option<Plan> {
+    let plan = read_saved().remove(repo)?;
+    let tip = tip_of(repo, &plan.onto).ok()?;
+    match &plan.base {
+        Base::Commit { tip: expected, .. } if *expected != tip => None,
+        _ => Some(plan),
+    }
+}
+
+fn saved_file() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(home).join("Library/Application Support/wtf/plans.json")
+}
+
+fn read_saved() -> HashMap<String, Plan> {
+    std::fs::read_to_string(saved_file())
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
 /// The one branch that shows a rewrite's progress in the graph: the steps
 /// settled so far. In capitals, apart from any branch of the user's, and
 /// short whatever branch is rewritten.

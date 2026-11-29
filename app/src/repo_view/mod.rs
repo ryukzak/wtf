@@ -122,6 +122,7 @@ actions!(
         Prune,
         Fetch,
         StashChanges,
+        UndoRewrite,
         OpenWorktreeWith,
         ToggleSnapshot,
         Minimize,
@@ -570,6 +571,9 @@ pub struct RepoView {
     /// A notice of a change done at once, and its timer.
     toast: Option<Toast>,
     toast_task: Option<Task<()>>,
+    /// How to take back the last change to history, done at once or
+    /// applied, while nothing else has moved its branch.
+    last_undo: Option<wtf_core::plan::Undo>,
     /// Diff rows picked for staging, all in one file.
     line_selection: Option<(usize, Vec<usize>)>,
     line_anchor: Option<usize>,
@@ -842,6 +846,7 @@ impl RepoView {
             plan_typing: None,
             toast: None,
             toast_task: None,
+            last_undo: None,
             line_selection: None,
             line_anchor: None,
             line_drag: None,
@@ -1495,16 +1500,21 @@ impl RepoView {
         }
         self.graph = graph;
         self.graph_layout.take();
-        // Plans live as long as the app: a progress branch with none open
-        // is left from a run before, and goes.
+        // A plan left open in a run before comes back, while it holds;
+        // else a progress branch with none open is left over, and goes.
         let wip = wtf_core::plan::REWRITE_BRANCH;
         if self.plan.is_none()
             && let Some(repo) = self.repo_path.clone()
-            && self.graph.branches.iter().any(|branch| branch.name == wip)
         {
-            cx.background_executor()
-                .spawn(async move { wtf_core::plan::mark_wip(&repo, wip, None) })
-                .detach();
+            if let Some(plan) = wtf_core::plan::saved(&repo) {
+                self.install_plan(&repo, plan, cx);
+                self.side_panel = Some(SidePanel::Plan);
+                self.work_out_plan(cx);
+            } else if self.graph.branches.iter().any(|branch| branch.name == wip) {
+                cx.background_executor()
+                    .spawn(async move { wtf_core::plan::mark_wip(&repo, wip, None) })
+                    .detach();
+            }
         }
         // Drafts of worktrees the graph no longer has go, so a new one at
         // the same path starts empty.
@@ -2368,7 +2378,7 @@ impl RepoView {
 
     /// The panels open, by name, for the session to bring back.
     pub fn open_panels(&self, cx: &gpui::App) -> Vec<String> {
-        // A plan is worked out anew, so its panel is not brought back.
+        // A plan brings its panel back itself, from where it is saved.
         let side = self.side_panel.and_then(|panel| match panel {
             SidePanel::Attention => Some("attention"),
             SidePanel::Files => Some("files"),
@@ -3112,6 +3122,7 @@ impl Render for RepoView {
             .on_action(cx.listener(|this, _: &GoTo, window, cx| this.open_goto(false, window, cx)))
             .on_action(cx.listener(|this, _: &Prune, window, cx| this.open_prune(window, cx)))
             .on_action(cx.listener(|this, _: &Fetch, _, cx| this.fetch(false, cx)))
+            .on_action(cx.listener(|this, _: &UndoRewrite, _, cx| this.undo_last(cx)))
             // Stashes the changes of the worktree commands run in.
             .on_action(cx.listener(|this, _: &StashChanges, window, cx| {
                 if let Some(path) = this.command_path() {

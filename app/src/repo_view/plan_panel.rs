@@ -181,8 +181,8 @@ const TYPING_PAUSE: Duration = Duration::from_millis(500);
 
 impl RepoView {
     /// Where a change to `commit`'s history goes: the current worktree when
-    /// its history holds it, else a branch that does, by its worktree when
-    /// it has one.
+    /// its history holds it, else a branch that does, the main one first, by
+    /// its worktree when it has one.
     fn history_onto(&self, repo: &str, commit: &str) -> Result<Onto, String> {
         let current = self
             .current_worktree_path()
@@ -195,7 +195,9 @@ impl RepoView {
         }
         let branches = plan::branches_with(repo, commit).map_err(message)?;
         let name = branches
-            .first()
+            .iter()
+            .find(|name| **name == self.graph.main)
+            .or(branches.first())
             .ok_or("No branch holds this commit".to_string())?;
         let path = self.graph.nodes.iter().find_map(|node| match &node.tip {
             Revision::Worktree(path) if node.branch.as_ref() == Some(name) => Some(path.clone()),
@@ -365,7 +367,7 @@ impl RepoView {
     }
 
     /// Puts a plan in the Rewrite tab, its commits' subjects read.
-    fn install_plan(&mut self, repo: &str, plan: Plan, cx: &mut Context<Self>) {
+    pub(super) fn install_plan(&mut self, repo: &str, plan: Plan, cx: &mut Context<Self>) {
         let ids: Vec<String> = plan.steps.iter().map(|s| s.commit.clone()).collect();
         let subjects = plan::subjects(repo, &ids).unwrap_or_default();
         let stays = stays(repo, &plan);
@@ -416,6 +418,9 @@ impl RepoView {
     }
 
     pub(super) fn show_toast(&mut self, text: String, undo: Option<Undo>, cx: &mut Context<Self>) {
+        if undo.is_some() {
+            self.last_undo = undo.clone();
+        }
         self.toast = Some(Toast { text, undo });
         self.toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TOAST_TIME).await;
@@ -428,13 +433,22 @@ impl RepoView {
         cx.notify();
     }
 
-    fn undo_toast(&mut self, cx: &mut Context<Self>) {
-        let (Some(repo), Some(toast)) = (self.repo_path.clone(), self.toast.take()) else {
+    /// Takes back the last change to history: from its notice, the menu or
+    /// the palette.
+    pub(super) fn undo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path.clone() else {
             return;
         };
-        let Some(undo) = toast.undo else {
+        self.toast = None;
+        let Some(undo) = self.last_undo.take() else {
+            self.show_toast("No rewrite to undo".into(), None, cx);
             return;
         };
+        // An applied plan in the tab goes back to the plan, as its own Undo.
+        let applied = self
+            .plan
+            .as_ref()
+            .is_some_and(|view| view.applied.as_ref() == Some(&undo));
         let task = cx
             .background_executor()
             .spawn(async move { plan::undo(&repo, &undo) });
@@ -444,6 +458,10 @@ impl RepoView {
                 match result {
                     Ok(()) => this.show_toast("Undone".into(), None, cx),
                     Err(error) => this.show_toast(message(error), None, cx),
+                }
+                if let Some(view) = this.plan.as_mut().filter(|_| applied) {
+                    view.applied = None;
+                    this.work_out_plan(cx);
                 }
                 this.start_refresh(cx);
             })
@@ -478,7 +496,7 @@ impl RepoView {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|b| b.bg(theme.selection))
-                        .on_click(cx.listener(|this, _, _, cx| this.undo_toast(cx)))
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_last(cx)))
                         .child("Undo"),
                 )
             })
@@ -518,7 +536,10 @@ impl RepoView {
         let generation = view.generation;
         let plan = view.plan.clone();
         let wip = view.wip.clone();
+        let applied = view.applied.clone();
         let task = cx.background_executor().spawn(async move {
+            // Kept for the next run, before Apply.
+            plan::save(&repo, applied.is_none().then_some(&plan))?;
             let worked = plan::work_out(&repo, &plan)?;
             // Only steps settled into commits of their own: on its own row in
             // the graph, never a label on another branch's commit.
@@ -1092,6 +1113,7 @@ impl RepoView {
         let task = cx.background_executor().spawn(async move {
             let undo = plan::apply(&repo, &onto, &worked)?;
             plan::mark_wip(&repo, &wip, None)?;
+            plan::save(&repo, None)?;
             Ok::<_, CoreError>(undo)
         });
         cx.spawn(async move |this, cx| {
@@ -1103,7 +1125,8 @@ impl RepoView {
                 view.working = false;
                 match result {
                     Ok(undo) => {
-                        view.applied = Some(undo);
+                        view.applied = Some(undo.clone());
+                        this.last_undo = Some(undo);
                         view.middle = false;
                         view.editor = None;
                         view.error = None;
@@ -1141,6 +1164,7 @@ impl RepoView {
                         if let Some(view) = this.plan.as_mut() {
                             view.applied = None;
                         }
+                        this.last_undo = None;
                         this.work_out_plan(cx);
                         this.start_refresh(cx);
                     }
@@ -1161,6 +1185,10 @@ impl RepoView {
     /// branch goes.
     fn close_plan(&mut self, cx: &mut Context<Self>) {
         if let (Some(repo), Some(view)) = (self.repo_path.clone(), self.plan.take()) {
+            // Forgotten now, so the graph loading next doesn't bring it back.
+            if let Err(error) = plan::save(&repo, None) {
+                self.show_toast(message(error), None, cx);
+            }
             let wip = view.wip;
             cx.background_executor()
                 .spawn(async move { plan::mark_wip(&repo, &wip, None) })
