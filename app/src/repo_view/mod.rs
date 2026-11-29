@@ -3223,11 +3223,14 @@ impl Render for RepoView {
                         root.child(self.dock(&theme, cx))
                     })
             })
-            // The review and the open sidebar, the terminal under both, and
-            // the strip at the right edge beside them all.
+            // The review, the open sidebar and the strip at the right edge.
+            // The terminal lies over the sidebar's foot, which keeps its
+            // height, and under the review, which makes room for it.
             .when(self.repo_path.is_some(), |root| {
+                let console = self.console_open(cx);
                 root.child(
                     div()
+                        .relative()
                         .flex()
                         .flex_1()
                         .min_h_0()
@@ -3237,11 +3240,22 @@ impl Render for RepoView {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
+                                .h_full()
+                                .child(self.graph_band(&theme, window, cx))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_1()
                                         .min_h_0()
+                                        .child(
+                                            column(self.commits_width).child(self.commit_list(cx)),
+                                        )
+                                        .child(self.column_handle(
+                                            "commits-border",
+                                            Border::Commits,
+                                            &theme,
+                                            cx,
+                                        ))
                                         .child(
                                             div()
                                                 .flex()
@@ -3249,66 +3263,43 @@ impl Render for RepoView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .h_full()
-                                                .when(self.repo_path.is_some(), |view| {
-                                                    view.child(self.graph_band(&theme, window, cx))
-                                                })
                                                 .child(
                                                     div()
-                                                        .flex()
                                                         .flex_1()
                                                         .min_h_0()
-                                                        .child(
-                                                            column(self.commits_width)
-                                                                .child(self.commit_list(cx)),
-                                                        )
-                                                        .child(self.column_handle(
-                                                            "commits-border",
-                                                            Border::Commits,
-                                                            &theme,
-                                                            cx,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .h_full()
-                                                                .child(
-                                                                    div().flex_1().min_h_0().child(
-                                                                        self.detail(
-                                                                            &theme, window, cx,
-                                                                        ),
-                                                                    ),
-                                                                ),
-                                                        ),
+                                                        .child(self.detail(&theme, window, cx)),
                                                 ),
-                                        )
-                                        // The open sidebar's left edge resizes it.
-                                        .when(
-                                            self.repo_path.is_some() && self.side_panel.is_some(),
-                                            |row| {
-                                                // The same grip as the graph's border, standing up.
-                                                row.child(
-                                                    side_border_handle("sidebar-border", &theme)
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                this.dragging =
-                                                                    Some(Border::Sidebar);
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        ),
-                                                )
-                                            },
-                                        )
-                                        .children(self.side_panel_view(&theme, window, cx)),
+                                        ),
                                 )
-                                .when(self.console_open(cx), |view| {
-                                    view.child(self.dock(&theme, cx))
+                                .when(console, |view| {
+                                    view.child(div().flex_none().h(px(self.dock_height)))
                                 }),
                         )
-                        .child(self.side_strip(&theme, window, cx)),
+                        // The open sidebar's left edge resizes it.
+                        .when(self.side_panel.is_some(), |row| {
+                            // The same grip as the graph's border, standing up.
+                            row.child(side_border_handle("sidebar-border", &theme).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dragging = Some(Border::Sidebar);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                        })
+                        .children(self.side_panel_view(&theme, window, cx))
+                        .child(self.side_strip(&theme, window, cx))
+                        .when(console, |row| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .bottom_0()
+                                    .right(px(SIDEBAR_STRIP_WIDTH))
+                                    .occlude()
+                                    .bg(theme.background)
+                                    .child(self.dock(&theme, cx)),
+                            )
+                        }),
                 )
             })
             .children(self.context_menu_view(&theme, cx))
