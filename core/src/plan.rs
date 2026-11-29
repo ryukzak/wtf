@@ -152,16 +152,21 @@ pub struct FileConflict {
     pub path: String,
     pub mode: String,
     pub sides: Sides,
+    /// Either side's content is binary, not lines.
+    pub binary: bool,
     /// Choices hold for every conflicting part.
     pub resolved: bool,
 }
 
 impl FileConflict {
     /// Both sides have the file, as text: its conflicts are resolved part by
-    /// part. Otherwise, a file one side lacks or a submodule, it takes one
-    /// side whole: `Choice::Ours` or `Choice::Theirs`.
+    /// part. Otherwise, a file one side lacks, a binary file or a submodule,
+    /// it takes one side whole: `Choice::Ours` or `Choice::Theirs`.
     pub fn by_lines(&self) -> bool {
-        self.sides.ours.is_some() && self.sides.theirs.is_some() && self.mode != "160000"
+        self.sides.ours.is_some()
+            && self.sides.theirs.is_some()
+            && self.mode != "160000"
+            && !self.binary
     }
 }
 
@@ -189,6 +194,9 @@ pub struct Outcome {
     pub files: Vec<FileConflict>,
     /// Worked out on a guess for an earlier step still in conflict.
     pub guessed: bool,
+    /// A squash or fixup with no commit before to join, as the first step
+    /// or one after a step in conflict: picked as it is.
+    pub alone: bool,
     /// For a step still in conflict, the commit it is guessed as, the
     /// commit's side winning: what the steps after go on from, and what a
     /// view of the history to come shows in its place.
@@ -415,6 +423,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
         }
     };
     let mut tip = base.clone();
+    let mut tip_tree = tree_of(repo, &tip)?;
     // The commit the step before made, and its own parents, for a squash.
     let mut last: Option<(String, Vec<String>)> = None;
     let mut guessed = false;
@@ -427,6 +436,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
                 commit: None,
                 files: Vec::new(),
                 guessed,
+                alone: false,
                 guess: None,
             });
             continue;
@@ -468,6 +478,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
             if !files.iter().all(|file| file.resolved) {
                 // Later steps go on from a guess: the commit's side wins.
                 let (_, guess, _) = merge(repo, &tip, commit, Some("theirs"))?;
+                tip_tree = guess.clone();
                 tip = git::copy_commit_onto(repo, commit, &guess, &[&tip], Some(&plan.committed))?;
                 last = None;
                 outcomes.push(Outcome {
@@ -475,6 +486,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
                     commit: None,
                     files,
                     guessed,
+                    alone: false,
                     guess: Some(tip.clone()),
                 });
                 guessed = true;
@@ -498,6 +510,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
             tree = replace_files(repo, &tree, &blobs)?;
         }
         let joined = matches!(step.action, Action::Squash | Action::Fixup);
+        let alone = joined && last.is_none();
         let (made, parents) = match (&last, joined) {
             // Into the step before: its author and parents, the tree as now.
             (Some((before, parents)), true) => {
@@ -522,9 +535,10 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
                 (made, parents.clone())
             }
             _ => {
-                // Nothing left to change: no commit. Resolved so, it stays
-                // resolved, the choice made.
-                if tree == tree_of(repo, &tip)? && step.edits.is_empty() {
+                // Nothing left to change: no commit, unless it changed
+                // nothing to begin with, as rebase keeps those. Resolved so,
+                // it stays resolved, the choice made.
+                if tree == tip_tree && step.edits.is_empty() && !empty_commit(repo, commit)? {
                     outcomes.push(Outcome {
                         state: match state {
                             State::Resolved => State::Resolved,
@@ -533,6 +547,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
                         commit: None,
                         files,
                         guessed,
+                        alone,
                         guess: None,
                     });
                     continue;
@@ -553,12 +568,14 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
             }
         };
         tip = made.clone();
+        tip_tree = tree;
         last = Some((made.clone(), parents));
         outcomes.push(Outcome {
             state,
             commit: Some(made),
             files,
             guessed,
+            alone,
             guess: None,
         });
     }
@@ -660,6 +677,7 @@ fn merge(
                 path: path.to_string(),
                 mode: mode.to_string(),
                 sides: Sides::default(),
+                binary: false,
                 resolved: false,
             });
         }
@@ -674,7 +692,37 @@ fn merge(
             file.mode = mode.to_string();
         }
     }
+    for file in &mut files {
+        if file.mode != "160000" {
+            let sides = [&file.sides.ours, &file.sides.theirs];
+            for id in sides.into_iter().flatten() {
+                file.binary |= is_binary(&git::show(repo, id)?);
+            }
+        }
+    }
     Ok((clean, tree, files))
+}
+
+/// Content git takes as binary: a NUL among its first bytes.
+fn is_binary(content: &[u8]) -> bool {
+    content.iter().take(8000).any(|&b| b == 0)
+}
+
+/// Whether `commit` changes nothing from its first parent; a first commit
+/// of all changes what it has.
+fn empty_commit(repo: &str, commit: &str) -> Result<bool, CoreError> {
+    let (_, parent) = git::run_answer(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{commit}^1^{{tree}}"),
+        ],
+        None,
+        &[],
+    )?;
+    Ok(parent.trim() == tree_of(repo, commit)?)
 }
 
 fn tree_of(repo: &str, commit: &str) -> Result<String, CoreError> {
@@ -992,25 +1040,16 @@ fn replace_files(
     let env = [("GIT_INDEX_FILE", index_path.as_str())];
     let result = (|| {
         git::run_with_env(repo, &["read-tree", tree], None, &env)?;
-        for (path, entry) in blobs {
-            match entry {
-                Some((mode, blob)) => {
-                    let info = format!("{mode},{blob},{path}");
-                    git::run_with_env(
-                        repo,
-                        &["update-index", "--add", "--cacheinfo", &info],
-                        None,
-                        &env,
-                    )?
-                }
-                None => git::run_with_env(
-                    repo,
-                    &["update-index", "--force-remove", "--", path],
-                    None,
-                    &env,
-                )?,
-            };
-        }
+        // `<mode> <blob>\t<path>` each, all in one go; mode 0 removes it,
+        // with a zero id as long as the repository's.
+        let info: String = blobs
+            .iter()
+            .map(|(path, entry)| match entry {
+                Some((mode, blob)) => format!("{mode} {blob}\t{path}\n"),
+                None => format!("0 {}\t{path}\n", "0".repeat(tree.len())),
+            })
+            .collect();
+        git::run_with_env(repo, &["update-index", "--index-info"], Some(&info), &env)?;
         git::run_with_env(repo, &["write-tree"], None, &env)
     })();
     std::fs::remove_file(&index).ok();
@@ -1451,5 +1490,64 @@ mod tests {
         // Picks on top rewrite nothing.
         let pick = Plan::pick(onto, &commits[..1]);
         assert!(!pick.rewrites_pushed(repo.path()).unwrap());
+    }
+
+    #[test]
+    fn a_binary_file_takes_a_side_whole() {
+        let repo = Repo::new("binary");
+        repo.commit("logo.bin", "a\0\n");
+        repo.git(&["checkout", "--quiet", "-b", "side"]);
+        let change = repo.commit("logo.bin", "b\0\n");
+        repo.git(&["checkout", "--quiet", "main"]);
+        repo.commit("logo.bin", "c\0\n");
+        let onto = Onto::Worktree(repo.path().to_string());
+        let mut plan = Plan::pick(onto.clone(), std::slice::from_ref(&change));
+        let worked = work_out(repo.path(), &plan).unwrap();
+        let file = worked.outcomes[0].files[0].clone();
+        assert!(file.binary);
+        assert!(!file.by_lines());
+        choose(&mut plan, 0, &file, Choice::Theirs);
+        let worked = work_out(repo.path(), &plan).unwrap();
+        apply(repo.path(), &onto, &worked).unwrap();
+        assert_eq!(repo.read("logo.bin"), "b\0\n");
+    }
+
+    #[test]
+    fn a_squash_with_nothing_before_is_picked_and_says_so() {
+        let (repo, commits) = line_of_five("alone");
+        let onto = Onto::Worktree(repo.path().to_string());
+        let mut plan = rewrite(repo.path(), onto, &commits[0]).unwrap();
+        plan.steps[0].action = Action::Squash;
+        let worked = work_out(repo.path(), &plan).unwrap();
+        assert!(worked.outcomes[0].alone);
+        assert_eq!(worked.outcomes[0].state, State::Clean);
+        assert!(!worked.outcomes[1].alone);
+    }
+
+    #[test]
+    fn keeps_a_commit_empty_to_begin_with() {
+        let (repo, commits) = line_of_five("empty");
+        repo.git(&["commit", "--quiet", "--allow-empty", "-m", "Mark"]);
+        let onto = Onto::Worktree(repo.path().to_string());
+        let mut plan = rewrite(repo.path(), onto.clone(), &commits[2]).unwrap();
+        plan.steps[0].action = Action::Drop;
+        let worked = work_out(repo.path(), &plan).unwrap();
+        apply(repo.path(), &onto, &worked).unwrap();
+        assert_eq!(repo.subjects()[..2], ["Mark", "f5.txt 1"]);
+    }
+
+    #[test]
+    fn an_edit_deletes_a_file_and_changes_another() {
+        let (repo, commits) = line_of_five("delete");
+        let onto = Onto::Worktree(repo.path().to_string());
+        let mut plan = rewrite(repo.path(), onto.clone(), &commits[3]).unwrap();
+        plan.steps[0].action = Action::Edit;
+        let edits = &mut plan.steps[0].edits;
+        edits.insert("f1.txt".into(), None);
+        edits.insert("f5.txt".into(), Some("five\n".into()));
+        let worked = work_out(repo.path(), &plan).unwrap();
+        apply(repo.path(), &onto, &worked).unwrap();
+        assert!(!repo.0.join("f1.txt").exists());
+        assert_eq!(repo.read("f5.txt"), "five\n");
     }
 }

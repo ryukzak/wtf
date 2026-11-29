@@ -1926,9 +1926,9 @@ impl RepoView {
         self.work_out_plan(cx);
     }
 
-    /// A file one side lacks, or a submodule both moved: what each side has,
-    /// and a button for each, the file's content shown from the side that
-    /// has it.
+    /// A file one side lacks, a binary file or a submodule both moved: what
+    /// each side has, and a button for each, the file's content shown from
+    /// the side that has it.
     fn whole_file_view(
         &self,
         regions: &[Region],
@@ -1952,6 +1952,11 @@ impl RepoView {
                 format!("The commit deletes {path}, which {place} has changed."),
                 format!("Keep it as {place} has it"),
                 "Delete it, as the commit does".to_string(),
+            ),
+            _ if file.binary => (
+                format!("{path} is binary, and both sides changed it."),
+                format!("Keep it as {place} has it"),
+                "Take it as the commit has it".to_string(),
             ),
             _ => (
                 format!("The submodule {path} moved on both sides."),
@@ -1985,7 +1990,7 @@ impl RepoView {
             None => Choice::Theirs,
             Some(_) => Choice::Ours,
         };
-        let content = (file.mode != "160000")
+        let content = (file.mode != "160000" && !file.binary)
             .then(|| {
                 let parts = vec![Some(side); plan::conflicts(regions)];
                 plan::resolve(regions, &parts)
@@ -2493,6 +2498,11 @@ fn step_note(
     match outcome.state {
         State::Dropped => ("–", theme.secondary, "dropped".to_string()),
         _ if applied && outcome.state != State::Empty => ("✓", green, "applied".to_string()),
+        State::Clean if outcome.alone => (
+            "✓",
+            green,
+            format!("{guess}clean, picked: nothing before to join"),
+        ),
         State::Clean => ("✓", green, format!("{guess}clean")),
         State::Empty => ("–", theme.secondary, "already there: left out".to_string()),
         State::Resolved => ("✓", theme.accent, "resolved".to_string()),
