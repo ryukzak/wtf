@@ -105,8 +105,11 @@ fn main() {
             KeyBinding::new("cmd-shift-w", CloseWindow, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-            KeyBinding::new("cmd-shift-]", NextTab, None),
-            KeyBinding::new("cmd-shift-[", PreviousTab, None),
+            // ⇧⌘] and ⇧⌘[: gpui names a shifted key by what it types.
+            KeyBinding::new("cmd-}", NextTab, None),
+            KeyBinding::new("cmd-{", PreviousTab, None),
+            KeyBinding::new("alt-cmd-right", NextTab, None),
+            KeyBinding::new("alt-cmd-left", PreviousTab, None),
         ]);
         cx.set_menus(menus::menus(&menus::MenuState::default()));
 

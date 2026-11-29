@@ -89,7 +89,7 @@ To open repositories from a terminal, choose **wtf › Install 'wtf' Command…*
 | ⌥⌘3         | Toggle Snapshot                                                         |
 | ⌘T, ⌘W, ⇧⌘T | New, close, reopen tab (⌃⇧T too)                                        |
 | ⌘1…⌘9       | Switch tab                                                              |
-| ⇧⌘[, ⇧⌘]    | Previous or next tab (⌃⇧⇥, ⌃⇥ too)                                      |
+| ⇧⌘[, ⇧⌘]    | Previous or next tab (⌥⌘←, ⌥⌘→ and ⌃⇧⇥, ⌃⇥ too)                         |
 | ⇧⌘N         | New window                                                              |
 | ⌘O          | Open a repository                                                       |
 | ⌘,          | Settings                                                                |
