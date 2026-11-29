@@ -557,7 +557,7 @@ fn copy_commit(
     message: &str,
 ) -> Result<String, CoreError> {
     let tree = format!("{commit}^{{tree}}");
-    copy_commit_as(path, commit, &tree, parents, message)
+    copy_commit_as(path, commit, &tree, parents, message, None)
 }
 
 /// A copy of `commit`, its author, date and message, with `tree` on
@@ -567,18 +567,21 @@ pub(crate) fn copy_commit_onto(
     commit: &str,
     tree: &str,
     parents: &[&str],
+    committed: Option<&str>,
 ) -> Result<String, CoreError> {
     let message = run(path, &["show", "-s", "--format=%B", commit])?;
-    copy_commit_as(path, commit, tree, parents, message.trim_end())
+    copy_commit_as(path, commit, tree, parents, message.trim_end(), committed)
 }
 
-/// A commit of `tree` on `parents` with `message`, by `commit`'s author.
+/// A commit of `tree` on `parents` with `message`, by `commit`'s author;
+/// committed at `committed`, a date git reads, else now.
 pub(crate) fn copy_commit_as(
     path: &str,
     commit: &str,
     tree: &str,
     parents: &[&str],
     message: &str,
+    committed: Option<&str>,
 ) -> Result<String, CoreError> {
     let author = run(
         path,
@@ -595,11 +598,12 @@ pub(crate) fn copy_commit_as(
         args.extend(["-p", parent]);
     }
     args.extend(["-F", "-"]);
-    let env = [
+    let mut env = vec![
         ("GIT_AUTHOR_NAME", name),
         ("GIT_AUTHOR_EMAIL", email),
         ("GIT_AUTHOR_DATE", date),
     ];
+    env.extend(committed.map(|date| ("GIT_COMMITTER_DATE", date)));
     Ok(run_with_env(path, &args, Some(message), &env)?
         .trim()
         .to_string())

@@ -284,25 +284,34 @@ impl RepoView {
             }
             return;
         }
-        // At once: done when it goes through cleanly, else a plan.
+        // At once: done when it goes through cleanly, else a plan. One that
+        // rewrites pushed commits waits as a plan too, to be looked at.
         let task = cx.background_executor().spawn({
             let (repo, plan) = (repo.clone(), plan.clone());
             async move {
+                if plan.rewrites_pushed(&repo)? {
+                    return Ok((None, true));
+                }
                 let worked = plan::work_out(&repo, &plan)?;
                 match worked.ready() {
-                    true => plan::apply(&repo, &plan.onto, &worked).map(Some),
-                    false => Ok(None),
+                    true => plan::apply(&repo, &plan.onto, &worked).map(|undo| (Some(undo), false)),
+                    false => Ok((None, false)),
                 }
             }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok(Some(undo)) => {
+                Ok((Some(undo), _)) => {
                     this.show_toast(action.done(&place), Some(undo), cx);
                     this.start_refresh(cx);
                 }
-                Ok(None) => {
+                Ok((None, pushed)) => {
+                    if pushed {
+                        let text =
+                            "Some of these commits are pushed: check the rewrite, then Apply";
+                        this.show_toast(text.into(), None, cx);
+                    }
                     this.install_plan(&repo, plan, cx);
                     this.side_panel = Some(SidePanel::Plan);
                     this.update_menus(cx);

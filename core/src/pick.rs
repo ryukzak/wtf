@@ -71,7 +71,7 @@ fn apply(repo: &str, onto: &str, commits: &[String]) -> Result<(String, Forecast
             empty += 1;
             continue;
         }
-        tip = git::copy_commit_onto(repo, commit, &tree, &[&tip])?;
+        tip = git::copy_commit_onto(repo, commit, &tree, &[&tip], None)?;
     }
     Ok((tip, Forecast::Clean { empty }))
 }

@@ -76,6 +76,17 @@ pub struct Plan {
     pub onto: Onto,
     pub base: Base,
     pub steps: Vec<Step>,
+    /// When the commits it makes are committed, as git reads a date: the
+    /// same each time it is worked out, so are their ids.
+    pub committed: String,
+}
+
+/// Now, as git reads a date, in the local time zone.
+fn now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    format!("@{secs}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,18 +303,33 @@ pub fn rewrite(repo: &str, onto: Onto, base: &str) -> Result<Plan, CoreError> {
             tip,
         },
         steps,
+        committed: now(),
     })
 }
 
 /// A plan moving `onto`'s own commits, those since it forked from `new_base`,
-/// to start from `new_base`: a rebase.
+/// to start from `new_base`: a rebase. Commits whose changes `new_base`
+/// has already, as when picked there, are left out, as rebase does.
 pub fn rebase(repo: &str, onto: Onto, new_base: &str) -> Result<Plan, CoreError> {
     let tip = tip_of(repo, &onto)?;
     let fork = git::run(repo, &["merge-base", new_base, &tip])?
         .trim()
         .to_string();
+    let range = format!("{new_base}...{tip}");
+    let own = git::run(
+        repo,
+        &[
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--no-merges",
+            &range,
+        ],
+    )?;
+    let own: std::collections::HashSet<&str> = own.lines().collect();
     let steps = commits_after(repo, &fork, &tip)?
         .iter()
+        .filter(|c| own.contains(c.as_str()))
         .map(|c| Step::new(c))
         .collect();
     let base = git::run(repo, &["rev-parse", &format!("{new_base}^{{commit}}")])?
@@ -313,6 +339,7 @@ pub fn rebase(repo: &str, onto: Onto, new_base: &str) -> Result<Plan, CoreError>
         onto,
         base: Base::Commit { base, tip },
         steps,
+        committed: now(),
     })
 }
 
@@ -323,7 +350,20 @@ impl Plan {
             onto,
             base: Base::Tip,
             steps: commits.iter().map(|c| Step::new(c)).collect(),
+            committed: now(),
         }
+    }
+
+    /// Whether it rewrites commits already on a remote: those after its
+    /// base, which a cherry-pick on top leaves as they are.
+    pub fn rewrites_pushed(&self, repo: &str) -> Result<bool, CoreError> {
+        let Base::Commit { base, tip } = &self.base else {
+            return Ok(false);
+        };
+        let range = format!("{base}..{tip}");
+        let mine = git::run(repo, &["rev-list", "--count", &range])?;
+        let unpushed = git::run(repo, &["rev-list", "--count", &range, "--not", "--remotes"])?;
+        Ok(mine.trim() != unpushed.trim())
     }
 
     /// The step of `commit`, if the plan has it.
@@ -428,7 +468,7 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
             if !files.iter().all(|file| file.resolved) {
                 // Later steps go on from a guess: the commit's side wins.
                 let (_, guess, _) = merge(repo, &tip, commit, Some("theirs"))?;
-                tip = git::copy_commit_onto(repo, commit, &guess, &[&tip])?;
+                tip = git::copy_commit_onto(repo, commit, &guess, &[&tip], Some(&plan.committed))?;
                 last = None;
                 outcomes.push(Outcome {
                     state: State::Conflict,
@@ -471,7 +511,14 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
                     ),
                 };
                 let ids: Vec<&str> = parents.iter().map(String::as_str).collect();
-                let made = git::copy_commit_as(repo, before, &tree, &ids, &message)?;
+                let made = git::copy_commit_as(
+                    repo,
+                    before,
+                    &tree,
+                    &ids,
+                    &message,
+                    Some(&plan.committed),
+                )?;
                 (made, parents.clone())
             }
             _ => {
@@ -494,7 +541,14 @@ pub fn work_out(repo: &str, plan: &Plan) -> Result<WorkedOut, CoreError> {
                     Some(message) => message.clone(),
                     None => message_of(repo, commit)?,
                 };
-                let made = git::copy_commit_as(repo, commit, &tree, &[&tip], &message)?;
+                let made = git::copy_commit_as(
+                    repo,
+                    commit,
+                    &tree,
+                    &[&tip],
+                    &message,
+                    Some(&plan.committed),
+                )?;
                 (made, vec![tip.clone()])
             }
         };
@@ -1360,5 +1414,42 @@ mod tests {
             ["b.txt 1", "a.txt 5", "a.txt 5"]
         );
         assert_eq!(picks.len(), 3);
+    }
+
+    #[test]
+    fn working_out_again_makes_the_same_commits() {
+        let (repo, commits) = line_of_five("same");
+        let onto = Onto::Worktree(repo.path().to_string());
+        let mut plan = rewrite(repo.path(), onto, &commits[0]).unwrap();
+        plan.steps[0].action = Action::Drop;
+        let first = work_out(repo.path(), &plan).unwrap();
+        // Past the second the commits were made in.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let again = work_out(repo.path(), &plan).unwrap();
+        assert_eq!(first.tip(), again.tip());
+    }
+
+    #[test]
+    fn a_rebase_leaves_out_commits_already_there() {
+        let (repo, picks) = clashing("upstream");
+        // main has the side's second commit already, picked.
+        repo.git(&["cherry-pick", &picks[1]]);
+        let plan = rebase(repo.path(), Onto::Branch("side".into()), "main").unwrap();
+        let steps: Vec<&str> = plan.steps.iter().map(|s| s.commit.as_str()).collect();
+        assert_eq!(steps, [picks[0].as_str(), picks[2].as_str()]);
+    }
+
+    #[test]
+    fn knows_when_it_rewrites_pushed_commits() {
+        let (repo, commits) = line_of_five("pushed");
+        let onto = Onto::Worktree(repo.path().to_string());
+        let plan = rewrite(repo.path(), onto.clone(), &commits[2]).unwrap();
+        assert!(!plan.rewrites_pushed(repo.path()).unwrap());
+        // origin has up to the fourth: the plan rewrites it.
+        repo.git(&["update-ref", "refs/remotes/origin/main", &commits[3]]);
+        assert!(plan.rewrites_pushed(repo.path()).unwrap());
+        // Picks on top rewrite nothing.
+        let pick = Plan::pick(onto, &commits[..1]);
+        assert!(!pick.rewrites_pushed(repo.path()).unwrap());
     }
 }
