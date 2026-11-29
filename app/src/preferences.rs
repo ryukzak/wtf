@@ -83,6 +83,8 @@ struct Settings {
     graph: GraphStyle,
     /// Labels show how far a branch is ahead of and behind its upstream.
     sync_badges: bool,
+    /// Times read as ages, "5h" or "3 days ago"; off, as dates and times.
+    relative_dates: bool,
 }
 
 impl Settings {
@@ -132,6 +134,7 @@ impl Default for Settings {
             palette_recent: 5,
             graph: GraphStyle::default(),
             sync_badges: true,
+            relative_dates: true,
         }
     }
 }
@@ -404,6 +407,11 @@ pub fn palette_recent() -> usize {
 /// diff shows in one column; 0 for never.
 pub fn one_column_below() -> u32 {
     read().one_column_below
+}
+
+/// Whether times show as ages, "5h" or "3 days ago", or as dates.
+pub fn relative_dates() -> bool {
+    read().relative_dates
 }
 
 pub fn folders_first() -> bool {
@@ -875,6 +883,7 @@ fn parse(text: &str) -> Settings {
             ("sync_badges", _) => settings.sync_badges = value == "on",
             ("tool_check", _) => settings.tool_check = value == "on",
             ("folders_first", _) => settings.folders_first = value == "on",
+            ("relative_dates", _) => settings.relative_dates = value == "on",
             ("palette_recent", _) => {
                 if let Ok(count) = value.parse() {
                     settings.palette_recent = count;
@@ -951,6 +960,7 @@ fn format(settings: &Settings) -> String {
         format!("sync_badges={}", on_off(settings.sync_badges)),
         format!("tool_check={}", on_off(settings.tool_check)),
         format!("folders_first={}", on_off(settings.folders_first)),
+        format!("relative_dates={}", on_off(settings.relative_dates)),
         format!("one_column_below={}", settings.one_column_below),
         format!("palette_recent={}", settings.palette_recent),
         match settings.summaries {
@@ -2008,7 +2018,7 @@ impl Preferences {
             return note.child("Nothing sent with it yet since wtf started.");
         };
         let open = self.showing_sent == Some(request);
-        let age = crate::repo_view::short_age(sent.time, crate::repo_view::now_seconds());
+        let age = crate::repo_view::ago(sent.time, crate::repo_view::now_seconds());
         let answer = match &sent.answer {
             Ok(answer) => answer.trim().to_string(),
             Err(error) => format!("Failed: {error}"),
@@ -2033,7 +2043,7 @@ impl Preferences {
                 cx.notify();
             }))
             .child(format!(
-                "{} Last sent, {age} ago, as the model got it",
+                "{} Last sent, {age}, as the model got it",
                 if open { "▾" } else { "▸" }
             ));
         let line = note.flex().gap(px(12.)).child(toggle).when(open, |line| {
@@ -2505,20 +2515,29 @@ impl Render for Preferences {
         let content = match self.section {
             Section::Appearance => div().child(group(
                 None,
-                [row("Theme", &theme).child(segmented(
-                    "theme",
-                    &[
-                        ("System", Appearance::System),
-                        ("Light", Appearance::Light),
-                        ("Dark", Appearance::Dark),
-                    ],
-                    current,
-                    |appearance: Appearance, cx| {
-                        change(|settings| settings.appearance = appearance, cx)
-                    },
-                    &theme,
-                ))],
-                None,
+                [
+                    row("Theme", &theme).child(segmented(
+                        "theme",
+                        &[
+                            ("System", Appearance::System),
+                            ("Light", Appearance::Light),
+                            ("Dark", Appearance::Dark),
+                        ],
+                        current,
+                        |appearance: Appearance, cx| {
+                            change(|settings| settings.appearance = appearance, cx)
+                        },
+                        &theme,
+                    )),
+                    row("Times", &theme).child(segmented(
+                        "relative-dates",
+                        &[("Relative: 5h", true), ("Exact: 11-27 14:30", false)],
+                        settings.relative_dates,
+                        |relative, cx| change(|settings| settings.relative_dates = relative, cx),
+                        &theme,
+                    )),
+                ],
+                Some("Hover over a time to see its full date and time."),
                 &theme,
             )),
             Section::Fonts => div()

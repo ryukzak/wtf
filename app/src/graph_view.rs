@@ -1775,9 +1775,11 @@ pub fn render(
         let now = crate::repo_view::now_seconds();
         let quiet = now - worktree.last_time > QUIET_AFTER && current != Some(w);
         let age = div()
+            .id(("worktree-age", w))
             .ml(px(4.))
             .text_color(theme.secondary)
-            .child(crate::repo_view::short_age(worktree.last_time, now));
+            .child(crate::repo_view::short_age(worktree.last_time, now))
+            .tooltip(crate::repo_view::time_tip(worktree.last_time));
         let tags: Vec<AnyElement> = worktree
             .refs
             .first()

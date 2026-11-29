@@ -601,7 +601,7 @@ impl Workspace {
         let running = view.fetching();
         let last = view
             .fetched_at()
-            .map(|at| crate::repo_view::short_age(at, crate::repo_view::now_seconds()));
+            .map(|at| crate::repo_view::ago(at, crate::repo_view::now_seconds()));
         div()
             .id("fetch-run")
             .flex()
@@ -642,7 +642,7 @@ impl Workspace {
             })
             .tooltip(move |_, cx| {
                 let text = match &last {
-                    Some(age) => format!("Fetch all remotes · last {age} ago"),
+                    Some(age) => format!("Fetch all remotes · last {age}"),
                     None => "Fetch all remotes".to_string(),
                 };
                 cx.new(|_| TabPreview(text)).into()

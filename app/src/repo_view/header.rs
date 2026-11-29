@@ -869,11 +869,14 @@ impl RepoView {
                     .map(|commit| commit.short_id.as_str())
                     .collect();
                 let stamps = several.iter().map(|commit| {
-                    div().child(format!(
-                        "{} · {}",
-                        commit.short_id,
-                        relative_time(commit.time, now)
-                    ))
+                    div()
+                        .id(SharedString::from(format!("stamp-{}", commit.id)))
+                        .child(format!(
+                            "{} · {}",
+                            commit.short_id,
+                            relative_time(commit.time, now)
+                        ))
+                        .tooltip(time_tip(commit.time))
                 });
                 description = description
                     .when(show_subjects, |description| {

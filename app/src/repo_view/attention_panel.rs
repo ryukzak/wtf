@@ -330,9 +330,11 @@ impl RepoView {
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("stash-age-{}", stash.name)))
                                     .flex_none()
                                     .text_color(theme.secondary)
-                                    .child(short_age(stash.time, now)),
+                                    .child(short_age(stash.time, now))
+                                    .tooltip(time_tip(stash.time)),
                             ),
                     );
                 }
@@ -486,7 +488,13 @@ impl RepoView {
                     .or_else(|| branch.unrelated.then(|| "no shared history".to_string()))
                     .map(|note| div().flex_none().text_color(theme.secondary).child(note)),
             )
-            .children(age.map(|age| div().text_color(theme.secondary).child(age)))
+            .children(age.map(|age| {
+                div()
+                    .id(SharedString::from(format!("branch-age-{}", branch.name)))
+                    .text_color(theme.secondary)
+                    .child(age)
+                    .tooltip(time_tip(branch.time))
+            }))
             // Ticked or not by hand, against the filters: on hover, ↺ hands
             // the branch back to them.
             .when(overridden, |row| {

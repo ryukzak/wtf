@@ -54,7 +54,7 @@ use time::*;
 use trees::*;
 use widgets::*;
 
-pub use time::{now_seconds, short_age};
+pub use time::{ago, now_seconds, short_age, time_tip};
 pub use widgets::{chevron, working_mark};
 
 const CONTEXT_ROWS: usize = 3;
@@ -3063,25 +3063,6 @@ fn commit_range(commits: &[Commit], selected: &[usize]) -> Option<(Option<String
     Some((oldest.parent.clone(), Revision::Commit(newest.id.clone())))
 }
 
-/// A short "3 days ago" style age.
-/// A time as the clock here showed it: `2026-09-14 15:32`.
-fn local_datetime(time: i64) -> String {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let seconds: libc::time_t = time;
-    // SAFETY: localtime_r writes only into `tm`, which outlives the call.
-    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
-        return String::new();
-    }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
-}
-
 /// The height of a commit list row.
 const LIST_ITEM_HEIGHT: f32 = 40.;
 
@@ -4813,6 +4794,20 @@ mod tests {
         assert_eq!(relative_time(now - 60, now), "1 minute ago");
         assert_eq!(relative_time(now - 3 * 86_400, now), "3 days ago");
         assert_eq!(relative_time(now - 400 * 86_400, now), "1 year ago");
+    }
+
+    #[test]
+    fn short_dates_drop_what_today_shares() {
+        let now = 1_700_000_000;
+        let shape = |text: String| -> String {
+            text.chars()
+                .map(|c| if c.is_ascii_digit() { '9' } else { c })
+                .collect()
+        };
+        assert_eq!(shape(short_date(now, now)), "99:99");
+        assert_eq!(shape(short_date(now - 40 * 86_400, now)), "99-99 99:99");
+        assert_eq!(shape(short_date(now - 400 * 86_400, now)), "9999-99-99");
+        assert_eq!(shape(full_datetime(now)).len(), "Ddd 9999-99-99 99:99:99".len());
     }
 
     #[test]

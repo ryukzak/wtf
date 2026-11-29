@@ -264,7 +264,7 @@ impl RepoView {
                         .unwrap_or_else(|| "Earlier".into()),
                 };
                 let note = match (own_seen, node.commits.last()) {
-                    (true, Some(fork)) => format!("forked {} ago", short_age(fork.time, now)),
+                    (true, Some(fork)) => format!("forked {}", ago(fork.time, now)),
                     _ => String::new(),
                 };
                 rows.push(LineRow::Heading(name, note));
@@ -616,10 +616,12 @@ impl RepoView {
         )
         .child(
             div()
+                .id(("bar-detail", index))
                 .truncate()
                 .text_xs()
                 .text_color(theme.secondary)
-                .child(detail),
+                .child(detail)
+                .tooltip(time_tip(node.last_time)),
         )
         .into_any_element()
     }
@@ -766,10 +768,12 @@ impl RepoView {
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("detail-{}", commit.id)))
                     .truncate()
                     .text_xs()
                     .text_color(theme.secondary)
-                    .child(detail),
+                    .child(detail)
+                    .tooltip(time_tip(commit.time)),
             )
             .into_any_element()
     }
