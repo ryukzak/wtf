@@ -42,21 +42,18 @@ pub struct Line {
     pub tone: Tone,
 }
 
-/// A shell transcript of the log: a `cd` line whenever the directory changes.
-/// `dir` is the directory of the last printed command.
-pub fn lines(entries: &[LogEntry], shown: &Shown, dir: &mut Option<String>) -> Vec<Line> {
+/// A shell transcript of the log, as if typed in the shell's folder `cwd`:
+/// a command run elsewhere names its folder, as `git -C` does.
+pub fn lines(entries: &[LogEntry], shown: &Shown, cwd: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     let line = |text: String, tone| Line { text, tone };
     for entry in entries.iter().filter(|entry| shown.shows(entry)) {
-        if dir.as_deref() != Some(entry.dir.as_str()) {
-            lines.push(line(format!("$ cd {}", entry.dir), Tone::Plain));
-            *dir = Some(entry.dir.clone());
-        }
+        let command = match entry.dir.trim_end_matches('/') == cwd.trim_end_matches('/') {
+            true => entry.command.clone(),
+            false => elsewhere(&entry.command, &entry.dir),
+        };
         let tone = if entry.ok { Tone::Plain } else { Tone::Error };
-        lines.push(line(
-            format!("$ {}  ({} ms)", entry.command, entry.millis),
-            tone,
-        ));
+        lines.push(line(format!("$ {command}"), tone));
         lines.extend(
             entry
                 .output
@@ -65,6 +62,15 @@ pub fn lines(entries: &[LogEntry], shown: &Shown, dir: &mut Option<String>) -> V
         );
     }
     lines
+}
+
+/// A command as typed to run it in `dir` from anywhere.
+fn elsewhere(command: &str, dir: &str) -> String {
+    let dir = crate::popups::quote(dir);
+    match command.strip_prefix("git ") {
+        Some(rest) => format!("git -C {dir} {rest}"),
+        None => format!("(cd {dir} && {command})"),
+    }
 }
 
 #[cfg(test)]
@@ -95,30 +101,20 @@ mod tests {
     }
 
     #[test]
-    fn adds_cd_when_the_directory_changes() {
+    fn names_the_folder_of_commands_run_outside_the_shells() {
         let entries = [
             entry("/repo", "git log", false),
-            entry("/repo", "git diff", false),
             entry("/repo/wt", "git status", false),
+            entry("/my repo", "difft a b", false),
         ];
-        let mut dir = None;
         assert_eq!(
-            texts(&lines(&entries, &everything(), &mut dir)),
+            texts(&lines(&entries, &everything(), "/repo/")),
             [
-                "$ cd /repo",
-                "$ git log  (1 ms)",
-                "$ git diff  (1 ms)",
-                "$ cd /repo/wt",
-                "$ git status  (1 ms)"
+                "$ git log",
+                "$ git -C /repo/wt status",
+                "$ (cd '/my repo' && difft a b)"
             ]
         );
-        // The next batch continues in the same directory without a cd.
-        let more = lines(
-            &[entry("/repo/wt", "git log", false)],
-            &everything(),
-            &mut dir,
-        );
-        assert_eq!(texts(&more), ["$ git log  (1 ms)"]);
     }
 
     #[test]
@@ -132,17 +128,10 @@ mod tests {
             changes: true,
             ..Default::default()
         };
-        let shown = lines(&entries, &quiet, &mut None);
-        assert_eq!(
-            texts(&shown),
-            [
-                "$ cd /repo",
-                "$ git show nope  (1 ms)",
-                "fatal: bad revision"
-            ]
-        );
-        assert_eq!(shown[1].tone, Tone::Error);
-        assert_eq!(lines(&entries, &everything(), &mut None).len(), 4);
+        let shown = lines(&entries, &quiet, "/repo");
+        assert_eq!(texts(&shown), ["$ git show nope", "fatal: bad revision"]);
+        assert_eq!(shown[0].tone, Tone::Error);
+        assert_eq!(lines(&entries, &everything(), "/repo").len(), 3);
     }
 
     #[test]
@@ -159,8 +148,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            texts(&lines(&entries, &shown, &mut None)),
-            ["$ cd /repo", "$ git add -- a  (1 ms)", "$ git diff  (1 ms)"]
+            texts(&lines(&entries, &shown, "/repo")),
+            ["$ git add -- a", "$ git diff"]
         );
     }
 }

@@ -61,6 +61,10 @@ struct Settings {
     /// Summarize several commits with Apple's on-device model; `None` until
     /// the first run finds out whether this Mac has it.
     summaries: Option<bool>,
+    /// The terminal's shell goes to the shown tab's worktree.
+    terminal_follow: bool,
+    /// A `cd` in the terminal shows the tab and worktree it went into.
+    terminal_switch: bool,
     /// Which of the app's commands the terminal prints, by kind.
     terminal_changes: bool,
     terminal_reads: bool,
@@ -116,6 +120,8 @@ impl Default for Settings {
             terminal_line: 1.35,
             ui_size: 16.,
             summaries: None,
+            terminal_follow: true,
+            terminal_switch: true,
             terminal_changes: true,
             terminal_reads: false,
             terminal_refresh: false,
@@ -423,6 +429,16 @@ pub const TEXT_DIFF: &str = "*.snap\n*.lock\npackage-lock.json\n*-lock.yaml\n*.m
 
 /// Files whose lines wrap in diffs on Auto: prose, a paragraph a line.
 pub const WRAP: &str = "*.md\n*.mdx\n*.markdown\n*.rst\n*.adoc\n*.txt\n*.org\n*.tex";
+
+/// Whether the terminal's shell goes to the shown tab's worktree.
+pub fn terminal_follow() -> bool {
+    read().terminal_follow
+}
+
+/// Whether a `cd` in the terminal shows the tab and worktree it went into.
+pub fn terminal_switch() -> bool {
+    read().terminal_switch
+}
 
 /// Which of the app's commands the terminal prints; with `all`, every one.
 pub fn terminal_shown(all: bool) -> crate::console_view::Shown {
@@ -870,6 +886,8 @@ fn parse(text: &str) -> Settings {
                 }
             }
             ("terminal_hidden", _) => settings.terminal_hidden = Some(unescape(raw)),
+            ("terminal_follow", _) => settings.terminal_follow = value == "on",
+            ("terminal_switch", _) => settings.terminal_switch = value == "on",
             ("terminal_changes", _) => settings.terminal_changes = value == "on",
             ("terminal_reads", _) => settings.terminal_reads = value == "on",
             ("terminal_refresh", _) => settings.terminal_refresh = value == "on",
@@ -944,6 +962,8 @@ fn format(settings: &Settings) -> String {
             .terminal_hidden
             .as_ref()
             .map_or(String::new(), |p| format!("terminal_hidden={}", escape(p))),
+        format!("terminal_follow={}", on_off(settings.terminal_follow)),
+        format!("terminal_switch={}", on_off(settings.terminal_switch)),
         format!("terminal_changes={}", on_off(settings.terminal_changes)),
         format!("terminal_reads={}", on_off(settings.terminal_reads)),
         format!("terminal_refresh={}", on_off(settings.terminal_refresh)),
@@ -2614,7 +2634,29 @@ impl Render for Preferences {
                 )),
             Section::Terminal => div()
                 .child(group(
-                    Some("Show the app's commands"),
+                    Some("Shell"),
+                    [
+                        row("Go to the shown worktree", &theme).child(switch_for(
+                            "terminal-follow",
+                            settings.terminal_follow,
+                            |s, on| s.terminal_follow = on,
+                        )),
+                        row("Show the tab of a folder you cd into", &theme).child(switch_for(
+                            "terminal-switch",
+                            settings.terminal_switch,
+                            |s, on| s.terminal_switch = on,
+                        )),
+                    ],
+                    Some(
+                        "One terminal for the window, your login shell, open or closed \
+                         in every tab. Switching tab or worktree types a cd into it, \
+                         unless it is in that worktree already; a cd of yours into an \
+                         open repository or its worktree shows it.",
+                    ),
+                    &theme,
+                ))
+                .child(group(
+                    Some("Print the app's commands"),
                     [
                         row("Changes it makes", &theme).child(switch_for(
                             "terminal-changes",
@@ -2633,11 +2675,11 @@ impl Render for Preferences {
                         )),
                     ],
                     Some(
-                        "Changes stage, commit, check out, stash, push and pull. Reads are \
-                         the diffs, logs and files the screen shows; the refresh keeps the \
-                         graph current. Commands you run show always, and so does any \
-                         command that fails. Show All Commands, in the palette, shows \
-                         everything for a while.",
+                        "As if typed at your prompt; one run in another folder names it, \
+                         as git -C does. Changes stage, commit, check out, stash, push and \
+                         pull. Reads are the diffs, logs and files on screen; the refresh \
+                         keeps the graph current. A command that fails always prints. \
+                         Show All Commands, in the palette, prints everything for a while.",
                     ),
                     &theme,
                 ))

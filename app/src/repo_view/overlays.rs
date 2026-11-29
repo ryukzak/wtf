@@ -347,12 +347,11 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.console_open {
+        if !self.console_open(cx) {
             self.toggle_console(window, cx);
         }
-        if let Some(terminal) = &self.terminal {
-            terminal.update(cx, |terminal, cx| terminal.run(&line, cx));
-        }
+        self.terminal
+            .update(cx, |terminal, cx| terminal.run(&line, cx));
     }
 
     /// Lists what looks stale, worktrees, branches and stashes, merged
@@ -1130,10 +1129,8 @@ impl RepoView {
         if let Some((command, path)) = &entry.run {
             // Run in the terminal without opening the dock over the review.
             let line = popups::run_in(command, path);
-            match &self.terminal {
-                Some(terminal) => terminal.update(cx, |terminal, cx| terminal.run(&line, cx)),
-                None => self.run_in_terminal(line, window, cx),
-            }
+            self.terminal
+                .update(cx, |terminal, cx| terminal.run(&line, cx));
             popups::remember(&mut self.shell_commands, command);
             recent::save_list("commands", &self.shell_commands);
             self.remember_palette_run("sh", command);

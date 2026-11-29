@@ -623,7 +623,6 @@ pub struct RepoView {
     is_loading_diff: bool,
     error_message: Option<String>,
 
-    console_open: bool,
     /// The window is the one in front; with `active`, how often to refresh.
     window_active: bool,
     /// The selection saved when the repository was last open, by node keys,
@@ -639,10 +638,9 @@ pub struct RepoView {
     /// Every command the app runs in the terminal, whatever Settings say.
     show_all_commands: bool,
     log_seq: u64,
-    /// The directory of the last command printed in the terminal.
-    announced_dir: Option<String>,
     dock_height: f32,
-    terminal: Option<Entity<TerminalView>>,
+    /// The window's one terminal, shared by its tabs.
+    terminal: Entity<TerminalView>,
     /// Set by dragging the graph's border; otherwise the graph fits its rows.
     graph_height: Option<f32>,
     /// The commit header's height over a snapshot's file, as dragged; and
@@ -676,7 +674,11 @@ fn message(error: CoreError) -> String {
 }
 
 impl RepoView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        terminal: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         let focus = cx.focus_handle();
@@ -837,16 +839,14 @@ impl RepoView {
             totals_task: None,
             is_loading_diff: false,
             error_message: None,
-            console_open: false,
             show_all_commands: false,
             window_active: true,
             restore_keys: Vec::new(),
             current_worktree: None,
             awaiting_stash: None,
             log_seq: 0,
-            announced_dir: None,
             dock_height: sizes.dock,
-            terminal: None,
+            terminal,
             graph_height: sizes.graph,
             snapshot_header_height: sizes.snapshot_header,
             header_drag: None,
@@ -923,6 +923,11 @@ impl RepoView {
         self.active = active;
         self.window_active = window.is_window_active();
         if active {
+            // The terminal goes on from here: what ran while away is not
+            // printed.
+            self.log_seq = wtf_core::log_since(self.log_seq)
+                .last()
+                .map_or(self.log_seq, |entry| entry.seq);
             self.focus.focus(window);
             self.menus_for = None;
             self.update_menus(cx);
@@ -954,14 +959,10 @@ impl RepoView {
         self.scroll_to_end.set(true);
         self.history = 0;
         self.graph_error = None;
-        // A shell for this repository from the start, so the terminal shows
-        // every command the window runs; older commands are skipped.
+        // Older commands are skipped.
         self.log_seq = wtf_core::log_since(self.log_seq)
             .last()
             .map_or(self.log_seq, |entry| entry.seq);
-        self.announced_dir = None;
-        let dir = path.clone();
-        self.terminal = Some(cx.new(|cx| TerminalView::new(dir, cx)));
         self.selected_nodes.clear();
         self.range = None;
         self.narrowed.clear();
@@ -2260,7 +2261,12 @@ impl RepoView {
 
     /// Picks up commands recorded since the last call and prints them in the
     /// terminal, which also flushes lines held during full-screen programs.
+    /// The shown tab first sends the shell to its worktree, so the terminal
+    /// reads as if its commands were typed there.
     fn sync_log(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
         let mut new = wtf_core::log_since(self.log_seq);
         if let Some(last) = new.last() {
             self.log_seq = last.seq;
@@ -2268,10 +2274,14 @@ impl RepoView {
         // The log is shared by all windows; this one shows its repository's.
         new.retain(|entry| self.runs_here(&entry.dir));
         let shown = preferences::terminal_shown(self.show_all_commands);
-        let lines = console_view::lines(&new, &shown, &mut self.announced_dir);
-        if let Some(terminal) = &self.terminal {
-            terminal.update(cx, |terminal, cx| terminal.announce(lines, cx));
-        }
+        let worktree = self.command_path();
+        self.terminal.update(cx, |terminal, cx| {
+            if let Some(dir) = worktree.filter(|_| preferences::terminal_follow()) {
+                terminal.follow(&dir, cx);
+            }
+            let lines = console_view::lines(&new, &shown, terminal.cwd());
+            terminal.announce(lines, cx);
+        });
     }
 
     /// Whether a command ran in this window's repository or one of its worktrees.
@@ -2288,12 +2298,12 @@ impl RepoView {
     }
 
     /// The panels open, by name, for the session to bring back.
-    pub fn open_panels(&self) -> Vec<String> {
+    pub fn open_panels(&self, cx: &gpui::App) -> Vec<String> {
         let side = self.side_panel.map(|panel| match panel {
             SidePanel::Attention => "attention",
             SidePanel::Files => "files",
         });
-        let console = self.console_open.then_some("console");
+        let console = self.console_open(cx).then_some("console");
         side.into_iter()
             .chain(console)
             .map(str::to_string)
@@ -2306,10 +2316,7 @@ impl RepoView {
             match panel.as_str() {
                 "attention" => self.side_panel = Some(SidePanel::Attention),
                 "files" => self.side_panel = Some(SidePanel::Files),
-                "console" => {
-                    self.console_open = true;
-                    self.start_terminal(cx);
-                }
+                "console" => self.terminal.update(cx, |terminal, _| terminal.open = true),
                 _ => {}
             }
         }
@@ -2319,23 +2326,18 @@ impl RepoView {
         cx.notify();
     }
 
-    /// The terminal dock's shell, started the first time it is wanted.
-    fn start_terminal(&mut self, cx: &mut Context<Self>) -> Entity<TerminalView> {
-        let dir = self
-            .repo_path
-            .clone()
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| "/".to_string());
-        self.terminal
-            .get_or_insert_with(|| cx.new(|cx| TerminalView::new(dir, cx)))
-            .clone()
+    /// Whether the terminal dock is open: in every tab of the window, as
+    /// they share the terminal.
+    fn console_open(&self, cx: &gpui::App) -> bool {
+        self.terminal.read(cx).open
     }
 
-    /// Opens the terminal dock, starting the shell the first time.
+    /// Opens or closes the terminal dock, in every tab of the window.
     fn toggle_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.console_open = !self.console_open;
-        if self.console_open {
-            self.start_terminal(cx).read(cx).focus(window);
+        let open = !self.console_open(cx);
+        self.terminal.update(cx, |terminal, _| terminal.open = open);
+        if open {
+            self.terminal.read(cx).focus(window);
         } else {
             self.focus.focus(window);
         }
@@ -2439,7 +2441,7 @@ impl RepoView {
                     cx.stop_propagation();
                 }),
             ))
-            .child(div().flex_1().min_h_0().children(self.terminal.clone()))
+            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
     }
 
     fn title(&self) -> String {
@@ -2832,14 +2834,14 @@ impl RepoView {
         self.toggle_panel(panel, cx);
     }
 
-    /// The open side panel and the strip beside it.
+    /// The open side panel.
     fn side_panel_view(
         &self,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let content = match self.side_panel {
+    ) -> Option<AnyElement> {
+        match self.side_panel {
             Some(SidePanel::Attention) => Some(self.attention_panel_view(theme, window, cx)),
             Some(SidePanel::Files) => Some(
                 div()
@@ -2857,14 +2859,7 @@ impl RepoView {
                     .into_any_element(),
             ),
             None => None,
-        };
-        div()
-            .flex()
-            .flex_none()
-            .h_full()
-            .children(content)
-            .child(self.side_strip(theme, window, cx))
-            .into_any_element()
+        }
     }
 
     /// The strip at the window's right edge, the same with a panel open or
@@ -2922,7 +2917,7 @@ impl RepoView {
             .child(div().flex_1())
             .child(
                 strip_group(theme).mb(px(STRIP_GAP)).child(
-                    strip_option("Terminal", self.console_open, theme)
+                    strip_option("Terminal", self.console_open(cx), theme)
                         .gap(px(2.))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
@@ -2931,7 +2926,7 @@ impl RepoView {
                         // At the foot, towards the terminal: down closes
                         // it, up opens it.
                         .child(stroke_icon(
-                            match self.console_open {
+                            match self.console_open(cx) {
                                 true => "M3.5 6 L8 10.5 L12.5 6",
                                 false => "M3.5 10 L8 5.5 L12.5 10",
                             },
@@ -3224,7 +3219,12 @@ impl Render for RepoView {
             // A new tab: what to open, and nothing else.
             .when(self.repo_path.is_none(), |root| {
                 root.child(self.welcome(&theme, cx))
+                    .when(self.console_open(cx), |root| {
+                        root.child(self.dock(&theme, cx))
+                    })
             })
+            // The review and the open sidebar, the terminal under both, and
+            // the strip at the right edge beside them all.
             .when(self.repo_path.is_some(), |root| {
                 root.child(
                     div()
@@ -3237,24 +3237,11 @@ impl Render for RepoView {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .h_full()
-                                .when(self.repo_path.is_some(), |view| {
-                                    view.child(self.graph_band(&theme, window, cx))
-                                })
                                 .child(
                                     div()
                                         .flex()
                                         .flex_1()
                                         .min_h_0()
-                                        .child(
-                                            column(self.commits_width).child(self.commit_list(cx)),
-                                        )
-                                        .child(self.column_handle(
-                                            "commits-border",
-                                            Border::Commits,
-                                            &theme,
-                                            cx,
-                                        ))
                                         .child(
                                             div()
                                                 .flex()
@@ -3262,35 +3249,66 @@ impl Render for RepoView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .h_full()
+                                                .when(self.repo_path.is_some(), |view| {
+                                                    view.child(self.graph_band(&theme, window, cx))
+                                                })
                                                 .child(
                                                     div()
+                                                        .flex()
                                                         .flex_1()
                                                         .min_h_0()
-                                                        .child(self.detail(&theme, window, cx)),
+                                                        .child(
+                                                            column(self.commits_width)
+                                                                .child(self.commit_list(cx)),
+                                                        )
+                                                        .child(self.column_handle(
+                                                            "commits-border",
+                                                            Border::Commits,
+                                                            &theme,
+                                                            cx,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .h_full()
+                                                                .child(
+                                                                    div().flex_1().min_h_0().child(
+                                                                        self.detail(
+                                                                            &theme, window, cx,
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                        ),
                                                 ),
-                                        ),
+                                        )
+                                        // The open sidebar's left edge resizes it.
+                                        .when(
+                                            self.repo_path.is_some() && self.side_panel.is_some(),
+                                            |row| {
+                                                // The same grip as the graph's border, standing up.
+                                                row.child(
+                                                    side_border_handle("sidebar-border", &theme)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.dragging =
+                                                                    Some(Border::Sidebar);
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .children(self.side_panel_view(&theme, window, cx)),
                                 )
-                                .when(self.console_open, |view| view.child(self.dock(&theme, cx))),
+                                .when(self.console_open(cx), |view| {
+                                    view.child(self.dock(&theme, cx))
+                                }),
                         )
-                        // The open sidebar's left edge resizes it.
-                        .when(
-                            self.repo_path.is_some() && self.side_panel.is_some(),
-                            |row| {
-                                // The same grip as the graph's border, standing up.
-                                row.child(
-                                    side_border_handle("sidebar-border", &theme).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.dragging = Some(Border::Sidebar);
-                                            cx.stop_propagation();
-                                        }),
-                                    ),
-                                )
-                            },
-                        )
-                        .when(self.repo_path.is_some(), |row| {
-                            row.child(self.side_panel_view(&theme, window, cx))
-                        }),
+                        .child(self.side_strip(&theme, window, cx)),
                 )
             })
             .children(self.context_menu_view(&theme, cx))

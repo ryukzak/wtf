@@ -47,6 +47,9 @@ const MAX_TAB_WIDTH: f32 = 200.;
 /// A window of repository tabs.
 pub struct Workspace {
     tabs: Vec<Entity<RepoView>>,
+    /// The window's one shell, which its tabs share: it goes to the shown
+    /// tab's worktree.
+    terminal: Entity<crate::terminal_view::TerminalView>,
     active: usize,
     /// Repositories of closed tabs, the last closed at the end.
     closed: Vec<String>,
@@ -160,19 +163,35 @@ impl Workspace {
             }
         })
         .detach();
+        let dir = saved
+            .get(active)
+            .or(saved.first())
+            .map(|tab| tab.path.clone())
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| "/".to_string());
+        let terminal = cx.new(|cx| crate::terminal_view::TerminalView::new(dir, cx));
+        cx.subscribe_in(
+            &terminal,
+            window,
+            |this, _, moved: &crate::terminal_view::ShellMoved, window, cx| {
+                this.shell_moved(&moved.0, window, cx)
+            },
+        )
+        .detach();
         let mut tabs: Vec<Entity<RepoView>> = saved
             .into_iter()
             .map(|saved| {
-                let tab = Self::new_tab(Some(saved.path), window, cx);
+                let tab = Self::new_tab(Some(saved.path), &terminal, window, cx);
                 tab.update(cx, |tab, cx| tab.restore_panels(&saved.panels, cx));
                 tab
             })
             .collect();
         if tabs.is_empty() {
-            tabs.push(Self::new_tab(None, window, cx));
+            tabs.push(Self::new_tab(None, &terminal, window, cx));
         }
         let mut workspace = Self {
             tabs,
+            terminal,
             active: 0,
             closed: Vec::new(),
             tab_pressed: false,
@@ -189,11 +208,13 @@ impl Workspace {
 
     fn new_tab(
         path: Option<String>,
+        terminal: &Entity<crate::terminal_view::TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<RepoView> {
+        let terminal = terminal.clone();
         cx.new(|cx| {
-            let mut view = RepoView::new(window, cx);
+            let mut view = RepoView::new(terminal, window, cx);
             if let Some(path) = path {
                 view.open(path, cx);
             }
@@ -226,13 +247,81 @@ impl Workspace {
             self.tabs[self.active].update(cx, |tab, cx| tab.open(path, cx));
             self.activate(self.active, window, cx);
         } else {
-            self.tabs.push(Self::new_tab(Some(path), window, cx));
+            self.tabs
+                .push(Self::new_tab(Some(path), &self.terminal, window, cx));
             self.activate(self.tabs.len() - 1, window, cx);
         }
     }
 
+    /// The shell went to `dir`, by hand: the tab and worktree holding it are
+    /// shown, the deepest when one holds another. A repository no tab holds
+    /// opens in a new one; outside any, an empty tab shows, made if none.
+    fn shell_moved(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::preferences::terminal_switch() {
+            return;
+        }
+        // Typing goes on in the terminal, whichever tab shows now.
+        let typing = self.terminal.read(cx).is_focused(window);
+        self.show_folder(dir, window, cx);
+        if typing {
+            self.terminal.read(cx).focus(window);
+        }
+    }
+
+    fn show_folder(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let inside = |root: &str| {
+            let root = root.trim_end_matches('/');
+            dir == root || dir.starts_with(&format!("{root}/"))
+        };
+        let found = self
+            .tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(index, tab)| {
+                let view = tab.read(cx);
+                let repo = view.repo_path().map(str::to_string);
+                let worktrees = view.worktrees().into_iter().map(|(path, _, _)| path);
+                repo.into_iter()
+                    .chain(worktrees)
+                    .map(move |root| (index, root))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(_, root)| inside(root))
+            .max_by_key(|(index, root)| (root.trim_end_matches('/').len(), *index == self.active));
+        let Some((index, root)) = found else {
+            // Found by its `.git`, without asking git: a failed git command
+            // would print in the terminal at every cd outside a repository.
+            let root = std::path::Path::new(dir)
+                .ancestors()
+                .find(|folder| folder.join(".git").exists());
+            match root {
+                Some(root) => self.open_path(root.to_string_lossy().into_owned(), window, cx),
+                None => match self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.read(cx).repo_path().is_none())
+                {
+                    Some(empty) if empty != self.active => self.activate(empty, window, cx),
+                    Some(_) => {}
+                    None => self.add_empty_tab(window, cx),
+                },
+            }
+            return;
+        };
+        if index != self.active {
+            self.activate(index, window, cx);
+        }
+        let shown = self.tabs[index].read(cx).worktree();
+        if shown.as_deref().map(|path| path.trim_end_matches('/'))
+            != Some(root.trim_end_matches('/'))
+        {
+            self.tabs[index].update(cx, |tab, cx| tab.reveal_file(root, cx));
+        }
+    }
+
     fn add_empty_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.push(Self::new_tab(None, window, cx));
+        self.tabs
+            .push(Self::new_tab(None, &self.terminal, window, cx));
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
@@ -1219,7 +1308,7 @@ impl Render for Workspace {
                 }
                 tabs.push(crate::session::Tab {
                     path: path.to_string(),
-                    panels: tab.read(cx).open_panels(),
+                    panels: tab.read(cx).open_panels(cx),
                 });
             }
         }

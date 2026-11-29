@@ -52,10 +52,22 @@ impl EventListener for Listener {
 struct Session {
     term: Arc<FairMutex<Term<Listener>>>,
     pty: Notifier,
+    /// The PTY, to find the process in front, the shell at its prompt, and
+    /// read which folder it is in. The process started is macOS's `login`,
+    /// which stays where it began.
+    tty: std::fs::File,
+    /// Where the shell was last seen to be.
+    seen: String,
     /// Writes the app's own lines into the terminal.
     parser: Processor,
     /// Lines held while a full-screen program owns the screen.
     pending: Vec<Line>,
+    /// Something was typed at the prompt since the last Enter, so the
+    /// cursor's line is no longer the bare prompt.
+    typed: bool,
+    /// The shell's prompt, in color, as last seen bare: the app's commands
+    /// print after it, as if run there.
+    prompt: Option<String>,
     exited: bool,
     _events: Task<()>,
 }
@@ -66,9 +78,50 @@ impl Drop for Session {
     }
 }
 
+/// The shell went to another folder.
+pub struct ShellMoved(pub String);
+
+impl gpui::EventEmitter<ShellMoved> for TerminalView {}
+
+/// A process's current folder, as macOS reports it.
+fn shell_cwd(pid: u32) -> Option<String> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` is a buffer of `size` bytes, as PROC_PIDVNODEPATHINFO
+    // asks.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8(bytes).ok().filter(|dir| !dir.is_empty())
+}
+
 /// A terminal like Zed's: the user's login shell in a PTY, drawn cell by cell.
 pub struct TerminalView {
     dir: String,
+    /// The shell's folder: where it was seen, or sent with `cd`, last. The
+    /// app's commands print as typed there.
+    cwd: String,
+    /// The folder the app last asked the shell to be in.
+    followed: String,
+    /// The dock showing it is open, in every tab of the window.
+    pub open: bool,
     session: Option<Session>,
     error: Option<String>,
     focus: FocusHandle,
@@ -84,6 +137,9 @@ pub struct TerminalView {
 impl TerminalView {
     pub fn new(dir: String, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
+            cwd: dir.clone(),
+            followed: dir.clone(),
+            open: false,
             dir,
             session: None,
             error: None,
@@ -98,6 +154,51 @@ impl TerminalView {
 
     pub fn focus(&self, window: &mut Window) {
         self.focus.focus(window);
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// The folder the app last sent the shell to.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// Sends the shell to `dir` with a `cd`, typed as by hand, once each
+    /// time `dir` changes, and not when the shell is in it already.
+    pub fn follow(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let dir = dir.trim_end_matches('/');
+        if self.followed.trim_end_matches('/') == dir {
+            return;
+        }
+        self.followed = dir.to_string();
+        let cwd = self.cwd.trim_end_matches('/');
+        if cwd == dir || cwd.starts_with(&format!("{dir}/")) {
+            return;
+        }
+        self.cwd = dir.to_string();
+        self.run(&format!("cd {}", crate::popups::quote(dir)), cx);
+    }
+
+    /// Notices the shell moved to another folder, by hand or by the app's
+    /// `cd`, and says where.
+    fn check_cwd(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain query of an open descriptor.
+        let front = unsafe { libc::tcgetpgrp(session.tty.as_raw_fd()) };
+        let Some(dir) = (front > 0).then(|| shell_cwd(front as u32)).flatten() else {
+            return;
+        };
+        if dir == session.seen {
+            return;
+        }
+        session.seen = dir.clone();
+        self.cwd = dir.clone();
+        cx.emit(ShellMoved(dir));
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -127,6 +228,8 @@ impl TerminalView {
             }
             _ => None,
         };
+        // A `cd` shows as output, such as the next prompt.
+        self.check_cwd(cx);
         // Lines held for a full-screen program show once it quits.
         self.announce(Vec::new(), cx);
         cx.notify();
@@ -147,8 +250,12 @@ impl TerminalView {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return;
         }
+        if !session.typed {
+            session.prompt = Some(prompt(&term)).filter(|prompt| !prompt.is_empty());
+        }
         let bytes = announcement(
             &session.pending,
+            session.prompt.as_deref(),
             term.grid().cursor.point,
             term.screen_lines(),
             term.columns(),
@@ -179,6 +286,7 @@ impl TerminalView {
             return;
         }
         // Ctrl-E and Ctrl-U clear what was typed at the prompt.
+        session.typed = false;
         self.write(format!("\x05\x15{line}\r").into_bytes());
     }
 
@@ -236,6 +344,9 @@ impl TerminalView {
         let Some(bytes) = key_bytes(keystroke, mode) else {
             return;
         };
+        if let Some(session) = self.session.as_mut() {
+            session.typed = bytes != b"\r";
+        }
         self.write(bytes);
         cx.stop_propagation();
     }
@@ -363,6 +474,7 @@ fn spawn(dir: &str, cx: &mut Context<TerminalView>) -> Result<Session, String> {
         cell_height: line_height() as u16,
     };
     let pty = tty::new(&options, size, 0).map_err(|error| error.to_string())?;
+    let tty = pty.file().try_clone().map_err(|error| error.to_string())?;
     let config = Config {
         scrolling_history: SCROLLBACK,
         ..Default::default()
@@ -384,8 +496,12 @@ fn spawn(dir: &str, cx: &mut Context<TerminalView>) -> Result<Session, String> {
     Ok(Session {
         term,
         pty,
+        tty,
+        seen: dir.to_string(),
         parser: Processor::new(),
         pending: Vec::new(),
+        typed: false,
+        prompt: None,
         exited: false,
         _events: events,
     })
@@ -393,7 +509,13 @@ fn spawn(dir: &str, cx: &mut Context<TerminalView>) -> Result<Session, String> {
 
 /// Escape codes that make room above the cursor's line, write `lines` there and
 /// put the cursor back, scrolling the screen up when there is no room below.
-fn announcement(lines: &[Line], cursor: Point, screen_lines: usize, columns: usize) -> Vec<u8> {
+fn announcement(
+    lines: &[Line],
+    prompt: Option<&str>,
+    cursor: Point,
+    screen_lines: usize,
+    columns: usize,
+) -> Vec<u8> {
     if screen_lines < 2 {
         return Vec::new();
     }
@@ -427,7 +549,7 @@ fn announcement(lines: &[Line], cursor: Point, screen_lines: usize, columns: usi
             out.push_str(&format!(
                 "\x1b[{};1H{}\x1b[0m",
                 row + i + 1,
-                colored(&text, line.tone)
+                colored(&text, line.tone, prompt)
             ));
         }
         row += count;
@@ -436,19 +558,15 @@ fn announcement(lines: &[Line], cursor: Point, screen_lines: usize, columns: usi
     out.into_bytes()
 }
 
-/// An announced line in color, as a shell prompt would show it: a dim `$`,
-/// the program in green, or red when it failed, `cd`'s directory in blue,
-/// the time it took dim, and a failure's output in red.
-fn colored(text: &str, tone: Tone) -> String {
+/// An announced line in color, as the shell shows a command run: after its
+/// prompt (a dim `$` until one is seen), the program in green, or red when it
+/// failed, `cd`'s directory in blue, and a failure's output in red.
+fn colored(text: &str, tone: Tone, prompt: Option<&str>) -> String {
     let Some(command) = text.strip_prefix("$ ") else {
         return match tone {
             Tone::Plain => format!("\x1b[2m{text}"),
             Tone::Error => format!("\x1b[31m{text}"),
         };
-    };
-    let (command, time) = match command.rfind("  (") {
-        Some(at) if command.ends_with(" ms)") => command.split_at(at),
-        _ => (command, ""),
     };
     let (program, rest) = command.split_once(' ').unwrap_or((command, ""));
     let rest = match (program, tone) {
@@ -460,7 +578,49 @@ fn colored(text: &str, tone: Tone) -> String {
         Tone::Plain => format!("\x1b[1;32m{program}"),
         Tone::Error => format!("\x1b[1;31m{program}"),
     };
-    format!("\x1b[2m$\x1b[0m {program}\x1b[0m {rest}\x1b[0;2m{time}")
+    let prompt = prompt.map_or("\x1b[2m$\x1b[0m ".to_string(), str::to_string);
+    format!("{prompt}\x1b[0m{program}\x1b[0m {rest}")
+}
+
+/// The cursor's line up to the cursor, colors and all: the shell's prompt,
+/// when nothing is typed after it.
+fn prompt(term: &Term<Listener>) -> String {
+    let cursor = term.grid().cursor.point;
+    let row = &term.grid()[cursor.line];
+    let mut out = String::new();
+    for column in 0..cursor.column.0.min(term.columns()) {
+        let cell = &row[Column(column)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let bold = if cell.flags.contains(Flags::BOLD) {
+            "1;"
+        } else {
+            ""
+        };
+        out.push_str(&format!("\x1b[0;{bold}{}m{}", sgr(cell.fg), cell.c));
+    }
+    // A prompt of only spaces is no prompt.
+    if out.is_empty() || (0..cursor.column.0).all(|c| row[Column(c)].c == ' ') {
+        return String::new();
+    }
+    out
+}
+
+/// The SGR parameters that set a foreground color.
+fn sgr(color: Color) -> String {
+    match color {
+        Color::Spec(Rgb { r, g, b }) => format!("38;2;{r};{g};{b}"),
+        Color::Indexed(i) => format!("38;5;{i}"),
+        Color::Named(named) => {
+            let n = named as usize;
+            match n {
+                0..=7 => (30 + n).to_string(),
+                8..=15 => (90 + n - 8).to_string(),
+                _ => "39".to_string(),
+            }
+        }
+    }
 }
 
 /// The bytes a terminal expects for a key, or `None` for keys it ignores.
@@ -872,7 +1032,7 @@ mod tests {
                 tone: Tone::Plain,
             })
             .collect();
-        let bytes = announcement(&lines, term.grid().cursor.point, screen_lines, 20);
+        let bytes = announcement(&lines, None, term.grid().cursor.point, screen_lines, 20);
         parser.advance(&mut term, &bytes);
         (screen(&term), term.grid().cursor.point)
     }
@@ -914,12 +1074,16 @@ mod tests {
             }
             out
         };
-        let line = "$ git log --oneline  (12 ms)";
-        assert_eq!(plain(&colored(line, Tone::Plain)), line);
-        assert!(colored(line, Tone::Plain).contains("\x1b[1;32mgit"));
-        assert!(colored(line, Tone::Error).contains("\x1b[1;31mgit"));
-        assert!(colored("$ cd /repo", Tone::Plain).contains("\x1b[34m/repo"));
-        assert_eq!(plain(&colored("fatal: no", Tone::Error)), "fatal: no");
+        let line = "$ git log --oneline";
+        assert_eq!(plain(&colored(line, Tone::Plain, None)), line);
+        assert_eq!(
+            plain(&colored(line, Tone::Plain, Some("\x1b[32m~/wtf> "))),
+            "~/wtf> git log --oneline"
+        );
+        assert!(colored(line, Tone::Plain, None).contains("\x1b[1;32mgit"));
+        assert!(colored(line, Tone::Error, None).contains("\x1b[1;31mgit"));
+        assert!(colored("$ cd /repo", Tone::Plain, None).contains("\x1b[34m/repo"));
+        assert_eq!(plain(&colored("fatal: no", Tone::Error, None)), "fatal: no");
     }
 
     #[test]
