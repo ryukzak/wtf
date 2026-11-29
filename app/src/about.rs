@@ -80,12 +80,12 @@ impl Render for About {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child("WorkTree Flow"),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.secondary)
-                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
-            )
+            .child(div().text_xs().text_color(theme.secondary).child(
+                match option_env!("WTF_COMMIT") {
+                    Some(commit) => format!("Version {} ({commit})", env!("CARGO_PKG_VERSION")),
+                    None => format!("Version {}", env!("CARGO_PKG_VERSION")),
+                },
+            ))
             .child(
                 div()
                     .mt(px(10.))
