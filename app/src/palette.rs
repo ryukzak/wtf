@@ -9,6 +9,7 @@ use crate::menus::{
 use crate::repo_view::{
     Fetch, GoTo, OpenRepository, OpenWorktreeWith, Prune, StashChanges, StructuralDiff, TextDiff,
     ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands, ToggleSidePanel, ToggleSnapshot,
+    UndoRewrite,
 };
 use crate::workspace::{CloseTab, NewTab, NextTab, PreviousTab, ReopenClosedTab};
 
@@ -19,6 +20,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Prune Stale Branches and Worktrees…", Box::new(Prune)),
         ("Fetch All Remotes", Box::new(Fetch)),
         ("Stash Changes", Box::new(StashChanges)),
+        ("Undo Last Rewrite", Box::new(UndoRewrite)),
         ("Open Worktree With…", Box::new(OpenWorktreeWith)),
         ("Text Diff", Box::new(TextDiff)),
         ("Toggle Snapshot", Box::new(ToggleSnapshot)),
