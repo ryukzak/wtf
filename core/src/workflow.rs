@@ -1008,7 +1008,10 @@ fn worktrees(repo_path: &str) -> Result<Worktrees, CoreError> {
                 usable = false;
             }
         }
-        if let (true, Some(path), Some(head)) = (usable, path, head) {
+        // A worktree removed since git listed it, as by a prune under way,
+        // is gone already.
+        let here = path.as_deref().is_some_and(|path| Path::new(path).is_dir());
+        if let (true, true, Some(path), Some(head)) = (usable, here, path, head) {
             list.push((path, head, branch));
         }
     }
@@ -1020,6 +1023,11 @@ fn worktrees(repo_path: &str) -> Result<Worktrees, CoreError> {
 /// on every refresh, and their lines are not the worktree's. A submodule
 /// moved to another commit still counts.
 fn worktree_stats(path: &str, base: Option<&str>) -> Result<(u32, u32, i64), CoreError> {
+    // Removed while the graph is read: nothing to count, and git could not
+    // run there.
+    if !Path::new(path).is_dir() {
+        return Ok((0, 0, 0));
+    }
     let diff = |args: &[&str]| {
         let mut all = vec!["diff", "--numstat", "--ignore-submodules=dirty"];
         all.extend(args);
@@ -1701,6 +1709,15 @@ mod tests {
             .map(|node| node.commits.iter().map(|c| c.summary.as_str()).collect())
             .collect();
         assert_eq!(summaries, [vec!["c1"], vec!["c2", "c3"]]);
+    }
+
+    #[test]
+    fn a_worktree_gone_counts_nothing() {
+        let gone = std::env::temp_dir().join("wtf-no-such-worktree");
+        assert_eq!(
+            worktree_stats(&gone.to_string_lossy(), Some("HEAD")).unwrap(),
+            (0, 0, 0)
+        );
     }
 
     #[test]

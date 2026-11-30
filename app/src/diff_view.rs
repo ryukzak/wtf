@@ -344,16 +344,29 @@ fn highlights(
     cuts.retain(|&cut| side.text.is_char_boundary(cut));
     cuts.sort_unstable();
     cuts.dedup();
+    // Each run between cuts takes the first code color over it and whether
+    // a change is: marked run by run, so a line costs its length, not its
+    // runs times its colors.
+    let runs = cuts.len().saturating_sub(1);
+    let at = |byte: usize| cuts.partition_point(|&cut| cut < byte);
+    let mut in_changes = vec![false; runs];
+    let span = |start: usize, end: usize| {
+        let to = at(end).min(runs);
+        at(start).min(to)..to
+    };
+    for change in changes {
+        in_changes[span(change.start, change.end)].fill(true);
+    }
+    let mut colors: Vec<Option<Hsla>> = vec![None; runs];
+    for (range, color) in code.iter().rev() {
+        colors[span(range.start, range.end)].fill(Some(*color));
+    }
     cuts.windows(2)
-        .map(|cut| {
+        .enumerate()
+        .map(|(run, cut)| {
             let (start, end) = (cut[0], cut[1]);
-            let in_change = changes
-                .iter()
-                .any(|change| change.start <= start && end <= change.end);
-            let color = code
-                .iter()
-                .find(|(range, _)| range.start <= start && end <= range.end)
-                .map(|(_, color)| *color);
+            let in_change = in_changes[run];
+            let color = colors[run];
             let style = HighlightStyle {
                 color: match (color, in_change) {
                     (Some(color), _) => Some(color),
@@ -566,6 +579,75 @@ fn side_cell(
         .into_any_element()
 }
 
+/// The binary file card's room inside its border, above and below the
+/// text, and between it and the rows around it.
+pub const BINARY_CARD_PAD: f32 = 10.;
+pub const BINARY_CARD_MARGIN: f32 = 10.;
+/// A line of the card's text, as tall for its size.
+pub const BINARY_CARD_LINE: f32 = 1.3;
+
+/// How many rows a binary file's card takes in the all-files view, room
+/// around it included: as many as its two lines need at the code size.
+pub fn binary_rows() -> usize {
+    let text = 2. * BINARY_CARD_LINE * crate::preferences::code_size() + 4.;
+    let card = text + 2. * BINARY_CARD_PAD + 2.;
+    ((card + 2. * BINARY_CARD_MARGIN) / row_height())
+        .ceil()
+        .max(2.) as usize
+}
+
+/// A size as Finder shows it: `512 bytes`, `1.2 KB`, `4.6 MB`.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return match bytes {
+            1 => "1 byte".to_string(),
+            n => format!("{n} bytes"),
+        };
+    }
+    let mut size = bytes as f64 / 1000.;
+    let mut unit = 0;
+    while size >= 999.95 && unit + 1 < UNITS.len() {
+        size /= 1000.;
+        unit += 1;
+    }
+    match size < 10. {
+        true => format!("{size:.1} {}", UNITS[unit]),
+        false => format!("{size:.0} {}", UNITS[unit]),
+    }
+}
+
+/// What a binary file's change reads as: what happened to it, its size
+/// or sizes, and for one changed, how much it grew, `true`, or shrank.
+pub fn binary_summary(
+    sizes: wtf_core::BinarySizes,
+) -> (&'static str, String, Option<(String, bool)>) {
+    match (sizes.old, sizes.new) {
+        (None, Some(new)) => ("added", human_size(new), None),
+        (Some(old), None) => ("deleted", format!("was {}", human_size(old)), None),
+        (Some(old), Some(new)) if old == new => (
+            "changed",
+            format!("{}, the same size", human_size(new)),
+            None,
+        ),
+        (Some(old), Some(new)) => {
+            let grew = new > old;
+            let by = human_size(new.abs_diff(old));
+            let sign = if grew { "+" } else { "−" };
+            let delta = match old {
+                0 => format!("{sign}{by}"),
+                _ => {
+                    let percent = (new as f64 - old as f64) / old as f64 * 100.;
+                    format!("{sign}{by} ({sign}{:.0}%)", percent.abs())
+                }
+            };
+            let sizes = format!("{} → {}", human_size(old), human_size(new));
+            ("changed", sizes, Some((delta, grew)))
+        }
+        (None, None) => ("changed", String::new(), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use wtf_core::{DiffSide, TextRange};
@@ -651,6 +733,38 @@ mod tests {
             [(0, 8), (28, 30)],
             "a gap shown whole joins its hunks"
         );
+    }
+
+    #[test]
+    fn binary_files_read_by_their_sizes() {
+        assert_eq!(human_size(1), "1 byte");
+        assert_eq!(human_size(512), "512 bytes");
+        assert_eq!(human_size(1_234), "1.2 KB");
+        assert_eq!(human_size(84_000), "84 KB");
+        assert_eq!(human_size(4_600_000), "4.6 MB");
+        assert_eq!(human_size(999_990), "1.0 MB");
+        let sizes = |old, new| binary_summary(wtf_core::BinarySizes { old, new });
+        assert_eq!(
+            sizes(None, Some(4_600_000)),
+            ("added", "4.6 MB".into(), None)
+        );
+        assert_eq!(
+            sizes(Some(2_000), None),
+            ("deleted", "was 2.0 KB".into(), None)
+        );
+        assert_eq!(
+            sizes(Some(1_200_000), Some(1_284_000)),
+            (
+                "changed",
+                "1.2 MB → 1.3 MB".into(),
+                Some(("+84 KB (+7%)".into(), true))
+            )
+        );
+        assert_eq!(
+            sizes(Some(2_000), Some(1_000)).2,
+            Some(("−1.0 KB (−50%)".into(), false))
+        );
+        assert_eq!(sizes(Some(5), Some(5)).1, "5 bytes, the same size");
     }
 
     #[test]

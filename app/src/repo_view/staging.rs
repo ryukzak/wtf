@@ -297,7 +297,11 @@ impl RepoView {
         else {
             return;
         };
-        let question = format!("Discard the changes to {}?", file.path());
+        // A repository folder git does not track goes whole, as a folder.
+        let question = match file.untracked_repository() {
+            true => format!("Delete the folder {}?", file.path()),
+            false => format!("Discard the changes to {}?", file.path()),
+        };
         self.confirm_then(question, window, cx, move |_, cx| {
             let run = cx
                 .background_executor()

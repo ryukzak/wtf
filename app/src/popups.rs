@@ -746,8 +746,20 @@ pub fn remove_worktree_and_branch(repo: &str, path: &str, branch: &str, merged: 
     )
 }
 
+/// Removes a worktree. One with submodules, which git removes only with
+/// `--force`, gets it when nothing in it or them would be lost; else git
+/// says why it stays.
 pub fn remove_worktree(repo: &str, path: &str) -> String {
-    format!("git -C {} worktree remove {}", quote(repo), quote(path))
+    worktree_removal(repo, path, wtf_core::force_removal_safe(path))
+}
+
+fn worktree_removal(repo: &str, path: &str, force: bool) -> String {
+    format!(
+        "git -C {} worktree remove {}{}",
+        quote(repo),
+        if force { "--force " } else { "" },
+        quote(path)
+    )
 }
 
 /// The user's command with the worktree path appended.
@@ -874,6 +886,10 @@ mod tests {
         assert_eq!(
             remove_worktree_and_branch("/repo", "/repo/wt", "fix", true),
             "git -C /repo worktree remove /repo/wt && git -C /repo branch -d fix"
+        );
+        assert_eq!(
+            worktree_removal("/repo", "/repo/wt", true),
+            "git -C /repo worktree remove --force /repo/wt"
         );
     }
 

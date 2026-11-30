@@ -254,6 +254,9 @@ enum StackItem {
     /// hunks.
     Gap(usize, usize, usize),
     Note(String),
+    /// A binary file's sizes, in place of its rows: which of its
+    /// `diff_view::binary_rows()` rows.
+    Binary(usize, usize),
     /// The row a section's or file's header reaches up into: headers are
     /// two rows tall.
     HeaderPad,
@@ -3191,6 +3194,17 @@ impl RepoView {
                     ))
                     .into_any_element();
             }
+            Some(FileDiff {
+                binary: Some(sizes),
+                ..
+            }) => {
+                let (what, sizes, delta) = diff_view::binary_summary(*sizes);
+                let hint = match delta {
+                    Some((delta, _)) => format!("{what}: {sizes} · {delta}"),
+                    None => format!("{what}: {sizes}"),
+                };
+                placeholder("Binary file", Some(hint), theme)
+            }
             Some(_) => {
                 let hint = "Difftastic found no differences to show in this file.";
                 placeholder("No visible changes", Some(hint.into()), theme)
@@ -4525,7 +4539,12 @@ impl RepoView {
             (Err(error), _) => return placeholder(&path, Some(error.clone()), theme),
             (Ok(text), _) => text.clone(),
         };
-        let lines: Rc<Vec<String>> = Rc::new(text.lines().map(str::to_string).collect());
+        // A line too long to draw, as a minified file's, is cut.
+        let lines: Rc<Vec<String>> = Rc::new(
+            text.lines()
+                .map(|line| wtf_core::cap_line(line).into_owned())
+                .collect(),
+        );
         let dark = theme.background.l < 0.5;
         let colors = {
             let cached = self.snapshot.colors.borrow().clone();
@@ -5184,6 +5203,8 @@ mod tests {
                 StackItem::Hunk(..) => "@".to_string(),
                 StackItem::Gap(..) => "…".to_string(),
                 StackItem::Note(text) => text.clone(),
+                StackItem::Binary(file, 0) => format!("B{file}"),
+                StackItem::Binary(..) => "b".to_string(),
                 StackItem::HeaderPad => " ".to_string(),
             })
             .collect()

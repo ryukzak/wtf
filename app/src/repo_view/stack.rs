@@ -581,7 +581,7 @@ impl RepoView {
             None => None,
         };
         match *item {
-            StackItem::Header(file) => rows(file).is_some(),
+            StackItem::Header(file) | StackItem::Binary(file, _) => rows(file).is_some(),
             StackItem::Row(file, index, _) => rows(file).is_some_and(|n| index < n),
             StackItem::Hunk(file, _, end) => rows(file).is_some_and(|n| end <= n),
             _ => true,
@@ -1051,6 +1051,79 @@ impl RepoView {
                 .text_color(theme.secondary)
                 .child(text.clone())
                 .into_any_element(),
+            &StackItem::Binary(file, line) => {
+                let sizes = match self.stacked_diffs.get(file) {
+                    Some(Ok(FileDiff {
+                        binary: Some(sizes),
+                        ..
+                    })) => *sizes,
+                    _ => return row().into_any_element(),
+                };
+                let (what, sizes, delta) = diff_view::binary_summary(sizes);
+                let height = diff_view::row_height();
+                // The card is laid out whole over the file's rows; each row
+                // shows its own slice of it, so they join wherever the list
+                // starts drawing.
+                const PAD: f32 = 14.;
+                let card = div()
+                    .flex_none()
+                    .w(px(360.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .px(px(PAD))
+                    .py(px(diff_view::BINARY_CARD_PAD))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.separator)
+                    .bg(theme.filler)
+                    .font_family(crate::preferences::ui_font())
+                    .line_height(gpui::relative(diff_view::BINARY_CARD_LINE))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Binary file"),
+                            )
+                            .child(div().text_color(theme.secondary).child(what)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(div().text_color(theme.foreground).child(sizes))
+                            .children(delta.map(|(delta, grew)| {
+                                div()
+                                    .text_color(match grew {
+                                        true => theme.lanes[4],
+                                        false => theme.error,
+                                    })
+                                    .child(delta)
+                            })),
+                    );
+                row()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(-(line as f32) * height))
+                            .w_full()
+                            .h(px(diff_view::binary_rows() as f32 * height))
+                            .flex()
+                            .items_center()
+                            // The text lines up with the code and hunk lines;
+                            // the card reaches out around it.
+                            .pl(px(diff_view::gutter_width() - PAD))
+                            .child(card),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }
@@ -1125,7 +1198,12 @@ pub(super) fn stack_items(
             }
         };
         if shown.is_empty() {
-            items.push(StackItem::Note("No visible changes".to_string()));
+            match diff {
+                Ok(diff) if diff.binary.is_some() => items.extend(
+                    (0..diff_view::binary_rows()).map(|line| StackItem::Binary(file, line)),
+                ),
+                _ => items.push(StackItem::Note("No visible changes".to_string())),
+            }
         }
         let mut k = 0;
         while k < shown.len() {

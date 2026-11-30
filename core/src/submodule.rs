@@ -140,6 +140,71 @@ pub fn update_submodules(path: &str, only: &[String]) -> Result<(), crate::CoreE
     git::remote(path, &args)
 }
 
+/// Whether the repository at `dir` has nothing that deleting it would
+/// lose: no changes, no commits on no remote, no stash. Else why not.
+pub fn keeps_nothing(dir: &str) -> Result<(), String> {
+    let quiet = |args: &[&str]| crate::console::as_refresh(|| git::run(dir, args));
+    let changes = quiet(&["status", "--porcelain", "--ignore-submodules=none"])
+        .map_err(|error| error.to_string())?;
+    if !changes.trim().is_empty() {
+        return Err("it has uncommitted changes".to_string());
+    }
+    let commits = quiet(&[
+        "log",
+        "--oneline",
+        "--branches",
+        "HEAD",
+        "--not",
+        "--remotes",
+    ])
+    .map_err(|error| error.to_string())?;
+    if !commits.trim().is_empty() {
+        return Err("it has commits on no remote".to_string());
+    }
+    let stashes = quiet(&["stash", "list"]).map_err(|error| error.to_string())?;
+    if !stashes.trim().is_empty() {
+        return Err("it has stashes".to_string());
+    }
+    Ok(())
+}
+
+/// What a repository folder git does not track is, under its commit in the
+/// diff: left of a submodule, or a repository of its own; and what Discard
+/// and Stage do with it.
+pub fn untracked_note(dir: &Path) -> String {
+    // A submodule's checkout keeps its repository in the worktree's own
+    // git folder, and points there.
+    let pointer = std::fs::read_to_string(dir.join(".git")).unwrap_or_default();
+    let left = pointer.starts_with("gitdir:") && pointer.contains("/modules/");
+    let what = match left {
+        true => "Not tracked: left from a submodule a commit removed.",
+        false => "Not tracked: a repository of its own in this folder.",
+    };
+    format!(
+        "\n{what}\nDiscard deletes the folder, when nothing in it is only here.\n\
+         Stage adds it as a submodule.\n"
+    )
+}
+
+/// Whether the worktree at `path` holds submodules, which `git worktree
+/// remove` refuses without `--force`, and `--force` loses nothing: no
+/// changes in it or in them, no commits of theirs on no remote, no stash.
+pub fn force_removal_safe(path: &str) -> bool {
+    if !Path::new(path).join(".gitmodules").exists() {
+        return false;
+    }
+    let quiet = |args: &[&str]| crate::console::as_refresh(|| git::run(path, args));
+    let changes = quiet(&["status", "--porcelain", "--ignore-submodules=none"]);
+    if !changes.is_ok_and(|changes| changes.trim().is_empty()) {
+        return false;
+    }
+    // Their own repositories go with the worktree's: what only they have
+    // would be lost.
+    let only_here = "git log --branches --not --remotes --oneline; git stash list";
+    let kept = quiet(&["submodule", "foreach", "--quiet", "--recursive", only_here]);
+    kept.is_ok_and(|kept| kept.trim().is_empty())
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
@@ -226,7 +291,73 @@ mod status_tests {
             vec![("lib".to_string(), SubmoduleSync::Current)]
         );
         assert!(lib.join("a.txt").exists());
+
+        // A worktree of it with the submodule checked out goes with --force
+        // only while nothing in it would be lost.
+        let wt = base.join("wt");
+        let wt_path = wt.to_string_lossy().to_string();
+        git(&outer, &["worktree", "add", "-q", &wt_path, "-b", "feat"]);
+        git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+            ],
+        );
+        assert!(!force_removal_safe(&inner.to_string_lossy()));
+        assert!(force_removal_safe(&wt_path));
+        // A commit only the submodule has, on a branch of its own.
+        let sub = wt.join("lib");
+        git(&sub, &["config", "user.name", "T"]);
+        git(&sub, &["config", "user.email", "t@example.com"]);
+        git(&sub, &["checkout", "-q", "-b", "side"]);
+        git(&sub, &["commit", "-q", "--allow-empty", "-m", "side"]);
+        git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+        assert!(!force_removal_safe(&wt_path));
+        git(&sub, &["branch", "-q", "-D", "side"]);
+        assert!(force_removal_safe(&wt_path));
+        std::fs::write(wt.join("lib/new.txt"), "new\n").unwrap();
+        assert!(!force_removal_safe(&wt_path));
         assert!(submodule_states(&inner.to_string_lossy()).is_empty());
+
+        // A repository cloned into the worktree, which git does not track:
+        // one entry, a repository, with what it is said under it.
+        git(&outer, &["clone", "-q", &url, "vendor"]);
+        let listed = crate::changed_files(
+            &path,
+            Some("HEAD"),
+            &crate::Revision::Worktree(path.clone()),
+        )
+        .unwrap();
+        let vendor: Vec<_> = listed
+            .iter()
+            .filter(|file| file.path().starts_with("vendor"))
+            .collect();
+        assert_eq!(vendor.len(), 1);
+        assert!(vendor[0].untracked_repository());
+        let (_, text) = git::read_blobs(&path, vendor[0]).unwrap();
+        assert!(String::from_utf8_lossy(&text).contains("a repository of its own"));
+        // With a commit only it has, Discard leaves it; without, it goes.
+        let inside = outer.join("vendor");
+        git(&inside, &["config", "user.name", "T"]);
+        git(&inside, &["config", "user.email", "t@example.com"]);
+        git(
+            &inside,
+            &["commit", "-q", "--allow-empty", "-m", "only here"],
+        );
+        let error = crate::discard(&path, &[vendor[0].clone()]).unwrap_err();
+        assert!(
+            error.to_string().contains("commits on no remote"),
+            "{error}"
+        );
+        assert!(inside.exists());
+        git(&inside, &["reset", "-q", "--hard", "HEAD~1"]);
+        crate::discard(&path, &[vendor[0].clone()]).unwrap();
+        assert!(!inside.exists());
         std::fs::remove_dir_all(&base).ok();
     }
 }

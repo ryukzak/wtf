@@ -379,7 +379,18 @@ pub fn discard(path: &str, files: &[ChangedFile]) -> Result<(), CoreError> {
     for file in files {
         let name = file.path();
         let untracked = file.status == "A" && file.old_id == NULL_ID;
-        if file.submodule {
+        if file.untracked_repository() {
+            // A repository git does not track goes whole, but only with
+            // nothing of its own in it to lose.
+            let dir = Path::new(path).join(name);
+            crate::submodule::keeps_nothing(&dir.to_string_lossy())
+                .map_err(|why| CoreError::new(format!("{name} stays: {why}")))?;
+            run(
+                path,
+                &["rm", "--cached", "-q", "--ignore-unmatch", "--", name],
+            )?;
+            run(path, &["clean", "-ffdx", "-q", "--", name])?;
+        } else if file.submodule {
             // Back to the commit the index records for it.
             run(path, &["submodule", "update", "--init", "--", name])?;
         } else if file.status == "R"
@@ -758,14 +769,19 @@ pub fn changed_files(
 fn untracked_files(worktree: &str) -> Result<Vec<ChangedFile>, CoreError> {
     Ok(untracked(worktree)?
         .into_iter()
-        .map(|path| ChangedFile {
-            status: "A".to_string(),
-            old_path: None,
-            new_path: Some(path),
-            old_id: NULL_ID.to_string(),
-            new_id: NULL_ID.to_string(),
-            worktree: Some(worktree.to_string()),
-            submodule: false,
+        .map(|path| {
+            // A folder git lists, not its files, is a repository of its
+            // own: it shows as one, as a submodule does.
+            let repository = path.ends_with('/');
+            ChangedFile {
+                status: "A".to_string(),
+                old_path: None,
+                new_path: Some(path.trim_end_matches('/').to_string()),
+                old_id: NULL_ID.to_string(),
+                new_id: NULL_ID.to_string(),
+                worktree: Some(worktree.to_string()),
+                submodule: repository,
+            }
         })
         .collect())
 }
@@ -854,10 +870,11 @@ fn submodule_blobs(repo_path: &str, file: &ChangedFile) -> (Vec<u8>, Vec<u8>) {
         )
         .into_bytes()
     };
-    (
-        text(old.as_ref(), new.as_ref(), false),
-        text(new.as_ref(), old.as_ref(), dirty),
-    )
+    let mut new_text = text(new.as_ref(), old.as_ref(), dirty);
+    if file.untracked_repository() {
+        new_text.extend_from_slice(crate::submodule::untracked_note(&dir).as_bytes());
+    }
+    (text(old.as_ref(), new.as_ref(), false), new_text)
 }
 
 /// A submodule in a snapshot, as text: where its pointer is at `revision`.

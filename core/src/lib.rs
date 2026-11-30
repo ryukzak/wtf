@@ -32,7 +32,7 @@ pub use remotes::{
     Remote, add_remote, fetch_remote, prune_remote, push_default, remotes, remove_remote,
     rename_remote, set_push_default, set_remote_url,
 };
-pub use submodule::{SubmoduleSync, submodule_states, update_submodules};
+pub use submodule::{SubmoduleSync, force_removal_safe, submodule_states, update_submodules};
 pub use tools::{ToolCheck, check_tools};
 pub use workflow::{Branch, GraphNode, NodeKind, WorkflowGraph};
 
@@ -93,6 +93,16 @@ impl ChangedFile {
             .or(self.old_path.as_deref())
             .unwrap_or_default()
     }
+
+    /// A folder in a worktree that is a repository of its own and that git
+    /// does not track: what is left of a submodule a commit removed, or one
+    /// cloned there.
+    pub fn untracked_repository(&self) -> bool {
+        self.submodule
+            && self.status == "A"
+            && self.worktree.is_some()
+            && self.old_id.bytes().all(|byte| byte == b'0')
+    }
 }
 
 /// Half-open byte range on char boundaries, ready for GPUI text highlights.
@@ -124,6 +134,16 @@ pub struct FileDiff {
     /// The same in one column: unchanged lines once, with both sides,
     /// and each run of changes as its old lines, then its new ones.
     pub unified: Vec<DiffRow>,
+    /// A binary file, shown by its sizes rather than rows.
+    pub binary: Option<BinarySizes>,
+}
+
+/// A binary file's size in bytes on each side: `None` for a side it is
+/// not on, as an added or deleted file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinarySizes {
+    pub old: Option<u64>,
+    pub new: Option<u64>,
 }
 
 impl FileDiff {
@@ -133,8 +153,85 @@ impl FileDiff {
             language,
             rows,
             unified,
+            binary: None,
         }
     }
+
+    /// A binary file: no rows, its sizes.
+    pub fn binary(sizes: BinarySizes) -> Self {
+        Self {
+            binary: Some(sizes),
+            ..Self::new("Binary".to_string(), Vec::new())
+        }
+    }
+}
+
+/// The longest line a diff shows whole; past it, a line is cut and says
+/// how much is left out. A minified file's one line can run to megabytes,
+/// too long to lay out and color as it is drawn.
+pub const MAX_LINE: usize = 10_000;
+
+/// `text` cut to at most `MAX_LINE` bytes, at a character, with a note of
+/// how much is left out; as it is when shorter.
+pub fn cap_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_LINE {
+        return text.into();
+    }
+    let cut = line_cut(text);
+    let rest = text.len() - cut;
+    format!("{} … ({rest} more bytes on this line)", &text[..cut]).into()
+}
+
+/// Where a line longer than `MAX_LINE` is cut: the last character
+/// boundary at or before it.
+fn line_cut(text: &str) -> usize {
+    let mut cut = MAX_LINE.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// `diff` with its lines past `MAX_LINE` cut, their changes with them.
+fn cap_long_lines(diff: FileDiff) -> FileDiff {
+    let long =
+        |side: &Option<DiffSide>| side.as_ref().is_some_and(|side| side.text.len() > MAX_LINE);
+    if !diff
+        .rows
+        .iter()
+        .any(|row| long(&row.left) || long(&row.right))
+    {
+        return diff;
+    }
+    let rows = diff
+        .rows
+        .into_iter()
+        .map(|mut row| {
+            for side in [&mut row.left, &mut row.right].into_iter().flatten() {
+                if side.text.len() <= MAX_LINE {
+                    continue;
+                }
+                let cut = line_cut(&side.text);
+                let capped = cap_line(&side.text).into_owned();
+                side.changes.retain(|change| change.start < cut);
+                for change in &mut side.changes {
+                    change.end = change.end.min(cut);
+                }
+                side.text = capped;
+            }
+            row
+        })
+        .collect();
+    FileDiff {
+        binary: diff.binary,
+        ..FileDiff::new(diff.language, rows)
+    }
+}
+
+/// Whether `bytes` read as binary, as git judges: a zero byte in the first
+/// 8000.
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|&byte| byte == 0)
 }
 
 /// Side-by-side rows in one column, as `git diff` reads: an unchanged row
@@ -507,13 +604,57 @@ pub fn file_diff(
     text_diff: &TextDiff,
 ) -> Result<FileDiff, CoreError> {
     let (old, new) = git::read_blobs(&repo_path, &file)?;
+    if !file.submodule && (is_binary(&old) || is_binary(&new)) {
+        return Ok(FileDiff::binary(BinarySizes {
+            old: file.old_path.as_ref().map(|_| old.len() as u64),
+            new: file.new_path.as_ref().map(|_| new.len() as u64),
+        }));
+    }
     let mode = match text_diff.takes(file.path(), old.len().max(new.len())) {
         true => DiffMode::Text,
         false => mode,
     };
-    match mode {
-        DiffMode::Structural => difft::diff(file.path(), &old, &new),
-        DiffMode::Text => Ok(text::diff(&old, &new)),
+    let diff = match mode {
+        DiffMode::Structural => difft::diff(file.path(), &old, &new)?,
+        DiffMode::Text => text::diff(&old, &new),
+    };
+    Ok(cap_long_lines(diff))
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_only_lines_too_long_to_draw() {
+        assert_eq!(cap_line("short"), "short");
+        let long = format!("{}é{}", "a".repeat(MAX_LINE - 1), "b".repeat(500));
+        let capped = cap_line(&long);
+        // é would straddle the cut: it goes whole to what is left out.
+        assert!(capped.starts_with(&"a".repeat(MAX_LINE - 1)));
+        assert!(capped.ends_with(" … (502 more bytes on this line)"));
+
+        let side = |text: &str, change: std::ops::Range<usize>| DiffSide {
+            line_number: 1,
+            text: text.to_string(),
+            changes: vec![TextRange {
+                start: change.start,
+                end: change.end,
+            }],
+        };
+        let row = DiffRow {
+            left: Some(side("x", 0..1)),
+            right: Some(side(&"c".repeat(MAX_LINE * 2), MAX_LINE - 5..MAX_LINE + 5)),
+        };
+        let diff = cap_long_lines(FileDiff::new("JS".into(), vec![row]));
+        let right = diff.rows[0].right.as_ref().unwrap();
+        assert!(right.text.len() < MAX_LINE + 60);
+        assert_eq!(
+            right.changes[0].start..right.changes[0].end,
+            MAX_LINE - 5..MAX_LINE
+        );
+        assert_eq!(diff.rows[0].left.as_ref().unwrap().text, "x");
+        assert_eq!(diff.unified.len(), 2);
     }
 }
 
