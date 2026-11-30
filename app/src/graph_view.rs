@@ -1771,9 +1771,14 @@ pub fn render(
         // the worktrees by folder.
         let label = worktree_label(worktree, WorktreeNames::Folder);
         // How long since its last work, a commit or a change; one quiet for
-        // long fades, unless it is the current one.
+        // long fades, unless it is the current one or the main worktree,
+        // the repository's own folder, which is never done with.
         let now = crate::repo_view::now_seconds();
-        let quiet = now - worktree.last_time > QUIET_AFTER && current != Some(w);
+        let main = matches!(
+            &worktree.tip,
+            Revision::Worktree(path) if graph.main_worktree.as_deref() == Some(path.as_str())
+        );
+        let quiet = now - worktree.last_time > QUIET_AFTER && current != Some(w) && !main;
         let age = div()
             .id(("worktree-age", w))
             .ml(px(4.))

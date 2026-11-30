@@ -45,10 +45,13 @@ pub enum Target {
     Group {
         remote: bool,
     },
-    /// A changed file: its path in the repository, and where it is on
-    /// disk in the worktree, if it is there.
+    /// A changed file: its path in the repository; and the worktree it
+    /// opens in, by its folder's name, with where the file is there and
+    /// whether it is. A commit's file opens in the worktree that has its
+    /// branch checked out; with none, it opens in none.
     File {
         name: String,
+        worktree: Option<String>,
         path: String,
         exists: bool,
     },
@@ -100,6 +103,8 @@ pub enum Command {
     /// Opens a file in its default app.
     Open,
     RevealInFinder,
+    /// A file shown whole, in Snapshot, as the state reviewed has it.
+    ShowFullFile,
     /// Opens with one of the recent commands.
     OpenWithRecent(usize),
     OpenWith,
@@ -220,6 +225,8 @@ pub struct Label {
     pub place: Option<Place>,
     /// It deletes something.
     pub danger: bool,
+    /// Shown, greyed, but does nothing: it says why it cannot.
+    pub disabled: bool,
 }
 
 impl std::fmt::Display for Label {
@@ -242,7 +249,15 @@ fn at(command: Command, text: impl Into<String>, place: Option<&Place>) -> (Comm
         text: text.into(),
         place: place.cloned(),
         danger: false,
+        disabled: false,
     };
+    (command, label)
+}
+
+/// An item shown greyed, saying why it cannot be done.
+fn disabled(command: Command, text: impl Into<String>, place: Option<&Place>) -> (Command, Label) {
+    let (command, mut label) = at(command, text, place);
+    label.disabled = true;
     (command, label)
 }
 
@@ -450,22 +465,40 @@ pub fn commands(
                 vec![danger(Command::DropStash, "Drop…")],
             ])
         }
-        // A file opens, shows in Finder, or is copied by its name or paths.
-        Target::File { exists, .. } => {
-            let open = match exists {
-                true => vec![
-                    text(Command::Open, "Open"),
+        // A file shows whole, opens or shows in Finder in its worktree, or
+        // is copied by its name or paths. Open says where it opens, and
+        // why not when it cannot.
+        Target::File {
+            worktree, exists, ..
+        } => {
+            let place = worktree.as_ref().map(|name| Place {
+                name: name.clone(),
+                current: false,
+                has: true,
+            });
+            let open = match (&place, exists) {
+                (Some(place), true) => vec![
+                    at(Command::Open, "Open", Some(place)),
                     text(Command::RevealInFinder, "Reveal in Finder"),
                 ],
-                false => Vec::new(),
+                (Some(place), false) => vec![disabled(Command::Open, "Open: not in", Some(place))],
+                (None, _) => vec![disabled(
+                    Command::Open,
+                    "Open: no worktree has this branch",
+                    None,
+                )],
             };
+            let mut copies = vec![
+                text(Command::CopyName, "Copy Name"),
+                text(Command::CopyRelativePath, "Copy Path"),
+            ];
+            if place.is_some() {
+                copies.push(text(Command::CopyPath, "Copy Full Path"));
+            }
             grouped(vec![
+                vec![text(Command::ShowFullFile, "Show Full File")],
                 open,
-                vec![
-                    text(Command::CopyName, "Copy Name"),
-                    text(Command::CopyRelativePath, "Copy Path"),
-                    text(Command::CopyPath, "Copy Full Path"),
-                ],
+                copies,
             ])
         }
         // Each fact copies alone.
@@ -1092,22 +1125,30 @@ mod tests {
     }
 
     #[test]
-    fn a_file_opens_only_when_it_is_there() {
-        let labels = |exists: bool| -> Vec<String> {
+    fn a_file_opens_in_its_worktree_or_says_why_not() {
+        let labels = |worktree: Option<&str>, exists: bool| -> Vec<String> {
             let file = Target::File {
                 name: "src/main.rs".to_string(),
+                worktree: worktree.map(str::to_string),
                 path: "/repo/src/main.rs".to_string(),
                 exists,
             };
             commands(&file, "main", None, &[], true, false, &[], &[])
                 .into_iter()
-                .map(|item| item.map_or("—".to_string(), |(_, label)| label.to_string()))
+                .map(|item| {
+                    item.map_or("—".to_string(), |(_, label)| match label.disabled {
+                        true => format!("({label})"),
+                        false => label.to_string(),
+                    })
+                })
                 .collect()
         };
         assert_eq!(
-            labels(true),
+            labels(Some("repo-fix"), true),
             [
-                "Open",
+                "Show Full File",
+                "—",
+                "Open · repo-fix",
                 "Reveal in Finder",
                 "—",
                 "Copy Name",
@@ -1115,7 +1156,21 @@ mod tests {
                 "Copy Full Path"
             ]
         );
-        assert_eq!(labels(false), ["Copy Name", "Copy Path", "Copy Full Path"]);
+        assert_eq!(
+            labels(Some("repo-fix"), false)[2],
+            "(Open: not in · repo-fix)"
+        );
+        assert_eq!(
+            labels(None, true),
+            [
+                "Show Full File",
+                "—",
+                "(Open: no worktree has this branch)",
+                "—",
+                "Copy Name",
+                "Copy Path"
+            ]
+        );
     }
 
     #[test]

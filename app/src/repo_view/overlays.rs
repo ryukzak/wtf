@@ -336,7 +336,10 @@ impl RepoView {
                 }
             }
             // Files only, handled above.
-            Command::CopyRelativePath | Command::Open | Command::CopyFact(_) => {}
+            Command::CopyRelativePath
+            | Command::Open
+            | Command::ShowFullFile
+            | Command::CopyFact(_) => {}
             Command::OpenWithRecent(k) => {
                 if let (Some(path), Some(command)) = (path, self.open_with.get(k).cloned()) {
                     self.run_in_terminal(popups::open_with(&command, &path), window, cx);
@@ -795,6 +798,8 @@ impl RepoView {
             .iter()
             .filter(|branch| !branch.remote && !branch.unrelated && branch.name != self.graph.main)
             .filter(|branch| graph_view::stale_note(&self.graph, &branch.name).is_some())
+            // The main worktree never goes, nor, while it holds it, its branch.
+            .filter(|branch| !self.in_main_worktree(&branch.name))
             .map(|branch| {
                 let status = status_of(&branch.name);
                 PruneItem {
@@ -876,6 +881,15 @@ impl RepoView {
         self.graph.nodes.iter().find(|node| {
             node.kind == wtf_core::NodeKind::Uncommitted && node.branch.as_deref() == Some(name)
         })
+    }
+
+    /// Whether the branch is checked out in the repository's own folder,
+    /// which git cannot remove.
+    fn in_main_worktree(&self, name: &str) -> bool {
+        matches!(
+            self.prune_worktree(name).map(|node| &node.tip),
+            Some(Revision::Worktree(path)) if self.graph.main_worktree.as_deref() == Some(path.as_str())
+        )
     }
 
     fn close_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1797,21 +1811,45 @@ impl RepoView {
     }
 
     /// The menu for a file or folder by its path in the repository, as
-    /// `file_target`'s.
+    /// `file_target`'s: it opens in the worktree reviewed, or for a commit
+    /// the one with its branch checked out.
     pub(super) fn path_target(&self, name: &str) -> Option<Target> {
         let name = name.trim_end_matches('/').to_string();
         let root = match &self.range {
             Some((_, Revision::Worktree(path))) => Some(path.clone()),
-            _ => self
+            Some((_, Revision::Commit(id))) => self.worktree_of_commit(id),
+            None => self
                 .current_worktree_path()
                 .map(str::to_string)
                 .or_else(|| self.repo_path.clone()),
-        }?;
-        let path = Path::new(&root).join(&name);
+        };
+        let path = root.as_ref().map(|root| Path::new(root).join(&name));
         Some(Target::File {
-            exists: path.exists(),
-            path: path.to_string_lossy().into_owned(),
+            worktree: root.as_deref().map(workspace::folder_name),
+            exists: path.as_ref().is_some_and(|path| path.exists()),
+            path: path.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
             name,
+        })
+    }
+
+    /// The worktree with the branch of commit `id` checked out, where its
+    /// files are on disk, as that worktree has them now.
+    fn worktree_of_commit(&self, id: &str) -> Option<String> {
+        let branch = self
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.commits.iter().any(|commit| commit.id == id))?
+            .branch
+            .as_deref()?;
+        self.graph.nodes.iter().find_map(|node| match &node.tip {
+            Revision::Worktree(path)
+                if node.kind == wtf_core::NodeKind::Uncommitted
+                    && node.branch.as_deref() == Some(branch) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
         })
     }
 
@@ -1824,6 +1862,8 @@ impl RepoView {
             Command::CopyName => return copy(file_name(name), cx),
             Command::CopyRelativePath => return copy(name.to_string(), cx),
             Command::CopyPath => return copy(path.to_string(), cx),
+            Command::ShowFullFile => return self.open_in_tree(name.to_string(), cx),
+            Command::Open if path.is_empty() => return,
             Command::Open => open(&[path]),
             Command::RevealInFinder => open(&["-R", path]),
             _ => return,
@@ -2000,6 +2040,7 @@ impl RepoView {
                 text: label.to_string(),
                 place: None,
                 danger: false,
+                disabled: false,
             };
             items.insert(at, Some((Command::ToggleChannel, label)));
         }
@@ -2019,6 +2060,15 @@ impl RepoView {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.secondary)
                         .child(label.text.to_uppercase()),
+                ),
+                // Greyed, it says why it cannot be done, and does nothing.
+                Some((_, label)) if label.disabled => menu.child(
+                    div()
+                        .id(("context-item", k))
+                        .px(px(12.))
+                        .py(px(3.))
+                        .opacity(0.45)
+                        .child(menu_label(&label, None, theme)),
                 ),
                 Some((command, label)) => menu.child(
                     div()
