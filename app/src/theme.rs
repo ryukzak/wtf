@@ -41,6 +41,10 @@ pub struct Theme {
     pub deleted_char: Hsla,
     pub inserted: Hsla,
     pub inserted_char: Hsla,
+
+    /// Text Find matched, and the match it is at.
+    pub found: Hsla,
+    pub found_current: Hsla,
 }
 
 impl Theme {
@@ -84,6 +88,8 @@ impl Theme {
             deleted_char: hsl(0., 70., 75., 1.),
             inserted: hsl(114., 55., 87., 1.),
             inserted_char: hsl(114., 55., 70., 1.),
+            found: hsl(50., 100., 55., 0.45),
+            found_current: hsl(32., 100., 55., 0.8),
         }
     }
 
@@ -117,6 +123,8 @@ impl Theme {
             deleted_char: hsl(357., 65., 60., 0.45),
             inserted: hsl(180., 50., 60., 0.22),
             inserted_char: hsl(180., 65., 60., 0.45),
+            found: hsl(50., 90., 55., 0.3),
+            found_current: hsl(32., 100., 55., 0.65),
         }
     }
 }

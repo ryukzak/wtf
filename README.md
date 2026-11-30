@@ -22,6 +22,7 @@ Sources of ideas:
 - **Commit**: stage files and commit; Apple Intelligence writes commit messages and summaries of commits on your Mac, from prompt templates you can edit.
 - **Attention**: choose what the graph shows; channels group agents' branches.
 - **Prune**: delete merged branches, branches whose remote is gone and stale worktrees.
+- **Remotes**: add, rename, repoint and remove remotes; fetch or prune one, prune them all, and pick where pushes go by default (Settings › Remotes, or **Remotes…** in the palette).
 - **Project settings in git config**: prompts, text-diff files, idle time, fetch interval, prune, pull and push, author name and email; the Global project writes them to `~/.gitconfig`.
 
 ## Install
@@ -87,6 +88,7 @@ To open repositories from a terminal, choose **wtf › Install 'wtf' Command…*
 | ⌥⌘F         | Fetch                                                                   |
 | ⌥⌘1, ⌥⌘2    | Structural or text diff                                                 |
 | ⌥⌘3         | Toggle Snapshot                                                         |
+| ⌘F          | Find in the diff or Snapshot file (↩, ⌘G next; ⇧↩, ⇧⌘G previous)        |
 | ⌘T, ⌘W, ⇧⌘T | New, close, reopen tab (⌃⇧T too)                                        |
 | ⌘1…⌘9       | Switch tab                                                              |
 | ⇧⌘[, ⇧⌘]    | Previous or next tab (⌥⌘←, ⌥⌘→ and ⌃⇧⇥, ⌃⇥ too)                         |

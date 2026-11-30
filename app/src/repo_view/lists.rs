@@ -986,6 +986,45 @@ impl RepoView {
                                             .text_color(theme.secondary)
                                             .child(format!("← {old}"))
                                     }))
+                                    // A submodule not at the commit recorded:
+                                    // Update checks that out.
+                                    .when(
+                                        file.submodule
+                                            && this.stash_view.is_none()
+                                            && this.submodule_behind(file.path()),
+                                        |item| {
+                                            let path = file.path().to_string();
+                                            let running = this.updating_submodule(&path);
+                                            item.child(div().flex_1()).child(
+                                                div()
+                                                    .id(("tree-update-sub", index))
+                                                    .flex_none()
+                                                    .mr(px(6.))
+                                                    .px(px(5.))
+                                                    .rounded(px(3.))
+                                                    .text_xs()
+                                                    .text_color(match running {
+                                                        true => theme.secondary,
+                                                        false => theme.accent,
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|button| button.bg(theme.selection))
+                                                    .child(match running {
+                                                        true => "Updating…",
+                                                        false => "Update",
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.update_submodule(
+                                                                Some(path.clone()),
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
                             }
                         }
                     })

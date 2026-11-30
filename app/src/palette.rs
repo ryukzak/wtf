@@ -7,9 +7,9 @@ use crate::menus::{
     ToggleRemotes, ToggleTags,
 };
 use crate::repo_view::{
-    Fetch, GoTo, OpenRepository, OpenWorktreeWith, Prune, StashChanges, StructuralDiff, TextDiff,
-    ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands, ToggleSidePanel, ToggleSnapshot,
-    UndoRewrite,
+    Fetch, Find, GoTo, ManageRemotes, OpenRepository, OpenWorktreeWith, Prune, PruneRemotes,
+    StashChanges, StructuralDiff, TextDiff, ToggleCombineCommits, ToggleConsole,
+    ToggleRefreshCommands, ToggleSidePanel, ToggleSnapshot, UndoRewrite, UpdateSubmodules,
 };
 use crate::workspace::{CloseTab, NewTab, NextTab, PreviousTab, ReopenClosedTab};
 
@@ -18,7 +18,11 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
     vec![
         ("Go To Worktree, Branch or Commit…", Box::new(GoTo)),
         ("Prune Stale Branches and Worktrees…", Box::new(Prune)),
+        ("Find in Diff or File…", Box::new(Find)),
         ("Fetch All Remotes", Box::new(Fetch)),
+        ("Prune Remote Branches", Box::new(PruneRemotes)),
+        ("Remotes…", Box::new(ManageRemotes)),
+        ("Update Submodules", Box::new(UpdateSubmodules)),
         ("Stash Changes", Box::new(StashChanges)),
         ("Undo Last Rewrite", Box::new(UndoRewrite)),
         ("Open Worktree With…", Box::new(OpenWorktreeWith)),

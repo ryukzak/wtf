@@ -558,6 +558,7 @@ impl Workspace {
                         .child(self.sync_button(false, theme, cx))
                         .child(self.sync_button(true, theme, cx))
                         .child(self.fetch_button(theme, cx))
+                        .children(self.submodule_button(theme, cx))
                 })
         })
     }
@@ -647,6 +648,90 @@ impl Workspace {
                 };
                 cx.new(|_| TabPreview(text)).into()
             })
+    }
+
+    /// Initializes and updates the submodules, in a repository with any:
+    /// how many are not checked out as recorded shows on it.
+    fn submodule_button(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use wtf_core::SubmoduleSync;
+        let view = self.tabs[self.active].read(cx);
+        let states = view.submodule_states();
+        if states.is_empty() {
+            return None;
+        }
+        let running = view.updating_submodules();
+        let behind: Vec<String> = states
+            .iter()
+            .filter(|(_, state)| *state != SubmoduleSync::Current)
+            .map(|(path, state)| match state {
+                SubmoduleSync::Missing => format!("{path}: not checked out"),
+                SubmoduleSync::Moved => format!("{path}: at another commit"),
+                SubmoduleSync::Conflict => format!("{path}: in conflict"),
+                SubmoduleSync::Current => String::new(),
+            })
+            .collect();
+        let count = behind.len();
+        let total = states.len();
+        Some(
+            div()
+                .id("submodules-run")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .ml(px(6.))
+                .px(px(8.))
+                .h(px(24.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(theme.separator)
+                .bg(theme.background)
+                .cursor_pointer()
+                .hover(|button| button.bg(theme.selection))
+                .when(running, |button| button.text_color(theme.secondary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, _| {
+                        this.tab_pressed = true;
+                        set_window_movable(window, false);
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.sync_menu = None;
+                    this.tabs[this.active].update(cx, |view, cx| view.update_submodules(cx));
+                }))
+                .child(match running {
+                    true => crate::repo_view::working_mark(
+                        "submodules-working",
+                        crate::preferences::ui_size(),
+                        theme,
+                    )
+                    .into_any_element(),
+                    false => div().child("⧉").into_any_element(),
+                })
+                .when(count > 0 && !running, |button| {
+                    button.child(count.to_string())
+                })
+                .tooltip(move |_, cx| {
+                    let mut text = "git submodule update --init --recursive".to_string();
+                    match count {
+                        0 => text.push_str(&format!(
+                            "\n{} checked out as recorded",
+                            match total {
+                                1 => "The submodule is".to_string(),
+                                n => format!("All {n} submodules are"),
+                            }
+                        )),
+                        _ => {
+                            for line in &behind {
+                                text.push('\n');
+                                text.push_str(line);
+                            }
+                        }
+                    }
+                    cx.new(|_| TabPreview(text.clone())).into()
+                }),
+        )
     }
 
     /// The Pull or Push button: its main part runs the chosen option, its
@@ -776,7 +861,11 @@ impl Workspace {
         // With more than one remote, the Push menu picks where it goes.
         let view = self.tabs[self.active].read(cx);
         let remotes = match push {
-            true => view.remotes().to_vec(),
+            true => view
+                .remotes()
+                .iter()
+                .map(|remote| remote.name.clone())
+                .collect(),
             false => Vec::new(),
         };
         let target = view.push_remote();

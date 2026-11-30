@@ -170,8 +170,13 @@ pub fn pane_side(row: &DiffRow, pane: Pane) -> Option<&DiffSide> {
 /// Text selected in a row: in which pane, and which bytes of its line.
 pub type Selected = Option<(Pane, std::ops::Range<usize>)>;
 
+/// Text Find matched in a row: in which pane, which bytes, and the color
+/// it shows in.
+pub type Found = (Pane, std::ops::Range<usize>, Hsla);
+
 /// A diff row, its code colored by `colors` when its file has them; in
-/// `one` column, a row of the unified rows. `selected` text is marked.
+/// `one` column, a row of the unified rows. `selected` and `found` text
+/// is marked.
 pub fn row(
     row: &DiffRow,
     theme: &Theme,
@@ -179,6 +184,7 @@ pub fn row(
     fit: Fit,
     one: bool,
     selected: Selected,
+    found: &[Found],
 ) -> Div {
     let in_pane = |pane: Pane| {
         selected
@@ -186,8 +192,16 @@ pub fn row(
             .filter(|(at, _)| *at == pane)
             .map(|(_, range)| range)
     };
+    let found_in = |pane: Pane| -> Vec<(std::ops::Range<usize>, Hsla)> {
+        found
+            .iter()
+            .filter(|(at, _, _)| *at == pane)
+            .map(|(_, range, color)| (range.clone(), *color))
+            .collect()
+    };
     if one {
-        return unified_row(row, theme, colors, fit, in_pane(Pane::Unified));
+        let (selected, found) = (in_pane(Pane::Unified), found_in(Pane::Unified));
+        return unified_row(row, theme, colors, fit, selected, found);
     }
     div()
         .flex()
@@ -201,6 +215,7 @@ pub fn row(
             theme.deleted_char,
             fit,
             in_pane(Pane::Left),
+            found_in(Pane::Left),
         ))
         .child(div().w(px(1.)).h_full().bg(theme.separator))
         .child(side(
@@ -211,6 +226,7 @@ pub fn row(
             theme.inserted_char,
             fit,
             in_pane(Pane::Right),
+            found_in(Pane::Right),
         ))
 }
 
@@ -222,6 +238,7 @@ fn unified_row(
     colors: Option<&Colors>,
     fit: Fit,
     selected: Option<std::ops::Range<usize>>,
+    found: Vec<(std::ops::Range<usize>, Hsla)>,
 ) -> Div {
     let (side, code, line, char, old, new) = match (&row.left, &row.right) {
         (Some(left), None) => (
@@ -273,6 +290,7 @@ fn unified_row(
         fit,
         false,
         selected,
+        found,
     );
     div()
         .flex()
@@ -350,6 +368,7 @@ fn highlights(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn side(
     side: Option<&DiffSide>,
     code: Option<&Spans>,
@@ -358,8 +377,9 @@ fn side(
     char: Hsla,
     fit: Fit,
     selected: Option<std::ops::Range<usize>>,
+    found: Vec<(std::ops::Range<usize>, Hsla)>,
 ) -> AnyElement {
-    side_cell(side, code, theme, line, char, fit, true, selected)
+    side_cell(side, code, theme, line, char, fit, true, selected, found)
 }
 
 /// `highlights` with what they leave out of a line `len` bytes long
@@ -385,6 +405,19 @@ pub fn covering(
         covered.push((at..len, HighlightStyle::default()));
     }
     covered
+}
+
+/// `highlights`, covering a line end to end, with each of `marks`' bytes
+/// in its color: what Find matched.
+pub fn with_marks(
+    highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    marks: impl IntoIterator<Item = (std::ops::Range<usize>, Hsla)>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    marks
+        .into_iter()
+        .fold(highlights, |highlights, (range, color)| {
+            with_selection(highlights, Some(range), color)
+        })
 }
 
 /// `highlights`, covering a line end to end, with the `selected` bytes'
@@ -432,6 +465,7 @@ fn side_cell(
     fit: Fit,
     numbered: bool,
     selected: Option<std::ops::Range<usize>>,
+    found: Vec<(std::ops::Range<usize>, Hsla)>,
 ) -> AnyElement {
     let cell = div().flex().flex_1().min_w_0().h_full().overflow_hidden();
     let Some(side) = side else {
@@ -443,7 +477,7 @@ fn side_cell(
         Fit::Wrap { .. } => false,
     };
     let highlights = with_selection(
-        highlights(side, code, theme, char),
+        with_marks(highlights(side, code, theme, char), found),
         selected,
         theme.selection,
     );

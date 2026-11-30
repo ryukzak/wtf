@@ -80,3 +80,153 @@ pub fn paths(gitmodules: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// Whether a submodule is checked out as the worktree's commit records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmoduleSync {
+    /// Checked out at the recorded commit.
+    Current,
+    /// Not initialized or not checked out yet.
+    Missing,
+    /// Checked out at another commit than the recorded one.
+    Moved,
+    /// Merge conflicts in it.
+    Conflict,
+}
+
+/// The submodules of the worktree at `path`, by their paths, each with
+/// whether it matches what the worktree records. None, without running git,
+/// in a worktree without `.gitmodules`.
+pub fn submodule_states(path: &str) -> Vec<(String, SubmoduleSync)> {
+    if !Path::new(path).join(".gitmodules").exists() {
+        return Vec::new();
+    }
+    let status =
+        crate::console::as_refresh(|| git::run(path, &["submodule", "status"])).unwrap_or_default();
+    status.lines().filter_map(parse_status_line).collect()
+}
+
+/// A line of `git submodule status`: a mark, the commit, the path and,
+/// after it, a name in brackets.
+fn parse_status_line(line: &str) -> Option<(String, SubmoduleSync)> {
+    let mut chars = line.chars();
+    let state = match chars.next()? {
+        ' ' => SubmoduleSync::Current,
+        '-' => SubmoduleSync::Missing,
+        '+' => SubmoduleSync::Moved,
+        'U' => SubmoduleSync::Conflict,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (_, rest) = rest.split_once(' ')?;
+    // A path may hold spaces; the name after it is in brackets.
+    let path = match rest.rfind(" (") {
+        Some(at) if rest.ends_with(')') => &rest[..at],
+        _ => rest,
+    };
+    Some((path.to_string(), state))
+}
+
+/// Initializes and checks out the submodules at `only`, or every one with
+/// none given, and theirs, at the commits the worktree at `path` records:
+/// `git submodule update --init --recursive`. Git asks no password, as
+/// with every fetch.
+pub fn update_submodules(path: &str, only: &[String]) -> Result<(), crate::CoreError> {
+    let mut args = vec!["submodule", "update", "--init", "--recursive"];
+    if !only.is_empty() {
+        args.push("--");
+        args.extend(only.iter().map(String::as_str));
+    }
+    git::remote(path, &args)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn reads_each_submodules_state() {
+        let line = |text| parse_status_line(text);
+        assert_eq!(
+            line(" 1234abc lib/a (v1.0)"),
+            Some(("lib/a".into(), SubmoduleSync::Current))
+        );
+        assert_eq!(
+            line("-1234abc lib/my b"),
+            Some(("lib/my b".into(), SubmoduleSync::Missing))
+        );
+        assert_eq!(
+            line("+1234abc c (heads/main)"),
+            Some(("c".into(), SubmoduleSync::Moved))
+        );
+        assert_eq!(
+            line("U1234abc d"),
+            Some(("d".into(), SubmoduleSync::Conflict))
+        );
+        assert_eq!(line(""), None);
+    }
+
+    #[test]
+    fn updates_and_reports_a_submodule() {
+        let base = std::env::temp_dir().join(format!("wtf-submodules-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let (inner, outer) = (base.join("inner"), base.join("outer"));
+        let git = |dir: &Path, args: &[&str]| {
+            git::run(&dir.to_string_lossy(), args).unwrap();
+        };
+        for dir in [&inner, &outer] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["config", "user.name", "T"]);
+            git(dir, &["config", "user.email", "t@example.com"]);
+            git(dir, &["config", "protocol.file.allow", "always"]);
+        }
+        std::fs::write(inner.join("a.txt"), "a\n").unwrap();
+        git(&inner, &["add", "a.txt"]);
+        git(&inner, &["commit", "-q", "-m", "a"]);
+        let url = inner.to_string_lossy().to_string();
+        git(
+            &outer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &url,
+                "lib",
+            ],
+        );
+        git(&outer, &["commit", "-q", "-m", "lib"]);
+        let path = outer.to_string_lossy().to_string();
+        let lib = outer.join("lib");
+        assert_eq!(
+            submodule_states(&path),
+            vec![("lib".to_string(), SubmoduleSync::Current)]
+        );
+        // Moved inside, it goes back to the commit recorded.
+        std::fs::write(lib.join("b.txt"), "b\n").unwrap();
+        git(&lib, &["add", "b.txt"]);
+        git(&lib, &["commit", "-q", "-m", "b"]);
+        assert_eq!(
+            submodule_states(&path),
+            vec![("lib".to_string(), SubmoduleSync::Moved)]
+        );
+        update_submodules(&path, &["lib".to_string()]).unwrap();
+        assert!(!lib.join("b.txt").exists());
+        // Taken out, it is checked out again.
+        git(&outer, &["submodule", "deinit", "-q", "-f", "lib"]);
+        assert_eq!(
+            submodule_states(&path),
+            vec![("lib".to_string(), SubmoduleSync::Missing)]
+        );
+        update_submodules(&path, &[]).unwrap();
+        assert_eq!(
+            submodule_states(&path),
+            vec![("lib".to_string(), SubmoduleSync::Current)]
+        );
+        assert!(lib.join("a.txt").exists());
+        assert!(submodule_states(&inner.to_string_lossy()).is_empty());
+        std::fs::remove_dir_all(&base).ok();
+    }
+}

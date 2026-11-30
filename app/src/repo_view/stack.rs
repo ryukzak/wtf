@@ -771,6 +771,33 @@ impl RepoView {
                                 })),
                         )
                     })
+                    // Not at the commit recorded: Update checks that out.
+                    .when(
+                        file.submodule
+                            && self.stash_view.is_none()
+                            && self.submodule_behind(file.path()),
+                        |header| {
+                            let path = file.path().to_string();
+                            let running = self.updating_submodule(&path);
+                            let tip = format!("git submodule update --init --recursive -- {path}");
+                            header.child(
+                                button(
+                                    SharedString::from(format!("update-sub-{index}")),
+                                    if running { "Updating…" } else { "Update" },
+                                )
+                                .when(running, |button| button.text_color(theme.secondary))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| crate::workspace::TabPreview(tip.clone())).into()
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.update_submodule(Some(path.clone()), cx)
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .children(staged.map(|staged| {
                         // The header says what: the buttons just what they do.
                         let label = if staged { "Unstage" } else { "Stage" };
@@ -907,6 +934,7 @@ impl RepoView {
                                     fit,
                                     self.one_column.get(),
                                     self.selected_in(file, index),
+                                    &self.found_in(file, index, theme),
                                 )
                                 .flex_1(),
                             )

@@ -7,9 +7,10 @@ use crate::workspace::{
 };
 
 use crate::repo_view::{
-    CommandPalette, Fetch, GoTo, Minimize, OpenRepository, OpenWorktreeWith, Prune, StashChanges,
-    StructuralDiff, TextDiff, ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands,
-    ToggleSidePanel, ToggleSnapshot, UndoRewrite, Zoom,
+    CommandPalette, Fetch, Find, FindNext, FindPrevious, GoTo, ManageRemotes, Minimize,
+    OpenRepository, OpenWorktreeWith, Prune, PruneRemotes, StashChanges, StructuralDiff, TextDiff,
+    ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands, ToggleSidePanel, ToggleSnapshot,
+    UndoRewrite, UpdateSubmodules, Zoom,
 };
 
 actions!(
@@ -306,6 +307,9 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
                 MenuItem::action("Command Palette…", CommandPalette),
                 MenuItem::action("Prune Stale Branches and Worktrees…", Prune),
                 MenuItem::action("Fetch All Remotes", Fetch),
+                MenuItem::action("Prune Remote Branches", PruneRemotes),
+                MenuItem::action("Remotes…", ManageRemotes),
+                MenuItem::action("Update Submodules", UpdateSubmodules),
                 MenuItem::action("Stash Changes", StashChanges),
                 MenuItem::action("Undo Last Rewrite", UndoRewrite),
                 MenuItem::action("Toggle Side Panel", ToggleSidePanel),
@@ -322,6 +326,10 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
                 MenuItem::action("Structural", StructuralDiff),
                 MenuItem::action("Text", TextDiff),
                 MenuItem::action("Snapshot", ToggleSnapshot),
+                MenuItem::separator(),
+                MenuItem::action("Find…", Find),
+                MenuItem::action("Find Next", FindNext),
+                MenuItem::action("Find Previous", FindPrevious),
             ],
         },
         Menu {

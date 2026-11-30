@@ -34,6 +34,7 @@ use crate::workspace::{self, OpenPath};
 
 mod attention_panel;
 mod commit_box;
+mod find;
 mod graph_band;
 mod header;
 mod lists;
@@ -121,6 +122,12 @@ actions!(
         CommandPalette,
         Prune,
         Fetch,
+        Find,
+        FindNext,
+        FindPrevious,
+        ManageRemotes,
+        PruneRemotes,
+        UpdateSubmodules,
         StashChanges,
         UndoRewrite,
         OpenWorktreeWith,
@@ -434,6 +441,9 @@ pub struct RepoView {
     /// The Settings' files that wrap on Auto, as last read.
     wrap_rule: wtf_core::TextDiff,
     snapshot_search_focus: FocusHandle,
+    /// Find over the review, ⌘F, and its field's focus.
+    find: find::Find,
+    find_focus: FocusHandle,
     /// The commit list's, for ↑ and ↓ through it and its ⌘A.
     commit_list_focus: FocusHandle,
     /// The last commands used to open a worktree, newest first.
@@ -707,6 +717,18 @@ pub struct RepoView {
     push_remote: Option<String>,
     /// When the remotes were last fetched.
     fetched_at: Option<i64>,
+    /// The submodules of the worktree commands run in, each with whether
+    /// it is checked out as recorded; read with every refresh.
+    submodule_states: Vec<(String, wtf_core::SubmoduleSync)>,
+    /// `git submodule update --init --recursive` under way: for one
+    /// submodule, by its path, or every one with `None`.
+    submodule_task: Option<(Option<String>, Task<()>)>,
+    /// A fetch or prune of one remote under way, by its name, or of every
+    /// remote with `None`; and its task.
+    remote_task: Option<(Option<String>, Task<()>)>,
+    /// Why the last fetch or prune of a remote failed, by its name, or of
+    /// every remote with `None`, for Settings to say.
+    remote_failure: Option<(Option<String>, String)>,
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
     diff_task: Option<Task<()>>,
@@ -772,6 +794,8 @@ impl RepoView {
             snapshot_goto: Cell::new(None),
             wrap_rule: wtf_core::TextDiff::default(),
             snapshot_search_focus: cx.focus_handle(),
+            find: Default::default(),
+            find_focus: cx.focus_handle(),
             commit_list_focus: cx.focus_handle(),
             prune: None,
             prune_folds: HashSet::new(),
@@ -915,6 +939,10 @@ impl RepoView {
             sync_task: None,
             push_remote: None,
             fetched_at: None,
+            remote_task: None,
+            remote_failure: None,
+            submodule_states: Vec::new(),
+            submodule_task: None,
             commits_task: None,
             files_task: None,
             diff_task: None,
@@ -1047,21 +1075,31 @@ impl RepoView {
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let settings = this.update(cx, |this, _| {
-                    (this.attention.clone(), this.combine_commits, this.history)
+                    (
+                        this.attention.clone(),
+                        this.combine_commits,
+                        this.history,
+                        this.command_path(),
+                    )
                 });
-                let Ok((attention, combine, history)) = settings else {
+                let Ok((attention, combine, history, command_path)) = settings else {
                     break;
                 };
                 let path = path.clone();
                 let started = std::time::Instant::now();
-                let result =
-                    cx.background_executor()
-                        .spawn(async move {
-                            wtf_core::workflow_graph(&path, &attention, combine, history)
-                        })
-                        .await;
+                let (result, submodules) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let graph = wtf_core::workflow_graph(&path, &attention, combine, history);
+                        let submodules = command_path
+                            .map(|path| wtf_core::submodule_states(&path))
+                            .unwrap_or_default();
+                        (graph, submodules)
+                    })
+                    .await;
                 let took = started.elapsed();
                 let interval = this.update(cx, |this, cx| {
+                    this.submodule_states = submodules;
                     this.apply_graph(result, cx);
                     if !this.graph.nodes.is_empty() {
                         this.apply_reveal_file(cx);
@@ -1186,13 +1224,77 @@ impl RepoView {
         cx.notify();
     }
 
-    /// The repository's remotes, to push to.
-    pub fn remotes(&self) -> &[String] {
+    /// The submodules of the worktree commands run in, each with whether
+    /// it is checked out as recorded.
+    pub fn submodule_states(&self) -> &[(String, wtf_core::SubmoduleSync)] {
+        &self.submodule_states
+    }
+
+    pub fn updating_submodules(&self) -> bool {
+        self.submodule_task.is_some()
+    }
+
+    /// Whether the submodule at `path` is being updated, alone or with
+    /// every other.
+    pub(super) fn updating_submodule(&self, path: &str) -> bool {
+        matches!(
+            &self.submodule_task,
+            Some((only, _)) if only.as_deref().is_none_or(|only| only == path)
+        )
+    }
+
+    /// The submodule at `path` is not checked out at the commit the
+    /// worktree records, so Update has something to do.
+    pub(super) fn submodule_behind(&self, path: &str) -> bool {
+        self.submodule_states
+            .iter()
+            .any(|(at, state)| at == path && *state != wtf_core::SubmoduleSync::Current)
+    }
+
+    /// Initializes and checks out every submodule, and theirs, at the
+    /// commits recorded, in the worktree commands run in; then reads the
+    /// repository again.
+    pub fn update_submodules(&mut self, cx: &mut Context<Self>) {
+        self.update_submodule(None, cx);
+    }
+
+    /// Updates the submodule at `only`, or every one with `None`.
+    pub(super) fn update_submodule(&mut self, only: Option<String>, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .command_path()
+            .filter(|_| self.submodule_task.is_none())
+        else {
+            return;
+        };
+        let paths: Vec<String> = only.iter().cloned().collect();
+        let run = cx
+            .background_executor()
+            .spawn(async move { wtf_core::update_submodules(&path, &paths) });
+        let task = cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                this.submodule_task = None;
+                // Asked for, a failure shows in the review area, as Git
+                // said it.
+                if let Err(error) = result {
+                    this.error_message = Some(message(error));
+                }
+                this.start_refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.submodule_task = Some((only, task));
+        cx.notify();
+    }
+
+    /// The repository's remotes, with where they point.
+    pub fn remotes(&self) -> &[wtf_core::Remote] {
         &self.graph.remotes
     }
 
     /// Where a push goes: the remote picked in the menu, else the one the
-    /// branch tracks, else `origin`.
+    /// branch tracks, else git's push default, else `origin`.
     pub fn push_remote(&self) -> String {
         if let Some(remote) = &self.push_remote {
             return remote.clone();
@@ -1201,7 +1303,165 @@ impl RepoView {
             .and_then(|branch| branch.upstream.as_deref())
             .and_then(|upstream| upstream.split_once('/'))
             .map(|(remote, _)| remote.to_string())
+            .or_else(|| {
+                self.graph
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.push_default)
+                    .map(|remote| remote.name.clone())
+            })
             .unwrap_or_else(|| "origin".to_string())
+    }
+
+    /// How many remote branches `remote` has here, as last fetched.
+    pub fn remote_branch_count(&self, remote: &str) -> usize {
+        let prefix = format!("{remote}/");
+        self.graph
+            .branches
+            .iter()
+            .filter(|branch| branch.remote && branch.name.starts_with(&prefix))
+            .count()
+    }
+
+    /// Adds a remote and fetches it. An error says why it could not be.
+    pub fn add_remote(
+        &mut self,
+        name: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let name = name.trim().to_string();
+        self.change_remotes(|repo| wtf_core::add_remote(repo, &name, url), cx)?;
+        self.remote_job(Some(name), false, cx);
+        Ok(())
+    }
+
+    /// Removes a remote, with its remote branches.
+    pub fn remove_remote(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.change_remotes(|repo| wtf_core::remove_remote(repo, name), cx)?;
+        if self.push_remote.as_deref() == Some(name) {
+            self.push_remote = None;
+        }
+        Ok(())
+    }
+
+    /// Renames a remote and points it at `url`.
+    pub fn edit_remote(
+        &mut self,
+        name: &str,
+        to: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let to = to.trim().to_string();
+        let changed_url = self
+            .graph
+            .remotes
+            .iter()
+            .any(|remote| remote.name == name && remote.url != url.trim());
+        self.change_remotes(
+            |repo| {
+                if changed_url {
+                    wtf_core::set_remote_url(repo, name, url)?;
+                }
+                wtf_core::rename_remote(repo, name, &to)
+            },
+            cx,
+        )?;
+        if self.push_remote.as_deref() == Some(name) {
+            self.push_remote = Some(to);
+        }
+        Ok(())
+    }
+
+    /// Makes `name` where pushes go when a branch says nothing, or with
+    /// `None` leaves it to git.
+    pub fn set_push_default(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        if let Err(error) = self.change_remotes(|repo| wtf_core::set_push_default(repo, name), cx) {
+            self.remote_failure = Some((name.map(str::to_string), error));
+        }
+    }
+
+    /// Changes the remotes in git config, then reads the repository again.
+    fn change_remotes(
+        &mut self,
+        change: impl FnOnce(&str) -> Result<(), CoreError>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(repo) = self.repo_path.clone() else {
+            return Err("No repository is open.".to_string());
+        };
+        self.remote_failure = None;
+        let result = change(&repo).map_err(message);
+        self.start_refresh(cx);
+        cx.notify();
+        result
+    }
+
+    /// Fetches one remote, pruning as the project's fetches do.
+    pub fn fetch_remote(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.remote_job(Some(name.to_string()), false, cx);
+    }
+
+    /// Drops the remote branches deleted on `name`, or on every remote
+    /// with `None`, fetching nothing.
+    pub fn prune_remote(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        self.remote_job(name.map(str::to_string), true, cx);
+    }
+
+    /// The remote a fetch or prune is under way for: `Some(None)` for
+    /// every remote.
+    pub fn remote_busy(&self) -> Option<Option<&str>> {
+        self.remote_task.as_ref().map(|(name, _)| name.as_deref())
+    }
+
+    /// Why the last change, fetch or prune of a remote failed: its name, or
+    /// `None` for every remote, and the error.
+    pub fn remote_failure(&self) -> Option<(Option<&str>, &str)> {
+        self.remote_failure
+            .as_ref()
+            .map(|(name, error)| (name.as_deref(), error.as_str()))
+    }
+
+    /// Fetches or, with `prune`, prunes one remote or, with `None`, every
+    /// one, in the background; then reads the repository again.
+    fn remote_job(&mut self, name: Option<String>, prune: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self
+            .repo_path
+            .clone()
+            .filter(|_| self.remote_task.is_none())
+        else {
+            return;
+        };
+        self.remote_failure = None;
+        let names: Vec<String> = match &name {
+            Some(name) => vec![name.clone()],
+            None => self.graph.remotes.iter().map(|r| r.name.clone()).collect(),
+        };
+        let fetch_prune = preferences::fetch_prune(&repo);
+        let run = cx.background_executor().spawn(async move {
+            names.iter().try_for_each(|name| match prune {
+                true => wtf_core::prune_remote(&repo, name),
+                false => wtf_core::fetch_remote(&repo, name, fetch_prune),
+            })
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                let (name, _) = this.remote_task.take().unzip();
+                if !prune {
+                    this.fetched_at = Some(now_seconds());
+                }
+                if let Err(error) = result {
+                    this.remote_failure = Some((name.flatten(), message(error)));
+                }
+                this.start_refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.remote_task = Some((name, task));
+        cx.notify();
     }
 
     pub fn set_push_remote(&mut self, remote: String, cx: &mut Context<Self>) {
@@ -2706,6 +2966,27 @@ impl RepoView {
                 .width;
             let widest = self.stacked_widest;
             self.track_widest(widest, f32::from(width), true, window);
+            if let Some(hit) = self.find_reveal() {
+                let side = match self.stacked_diffs.get(hit.file) {
+                    Some(Ok(diff)) => self
+                        .shown_rows(diff)
+                        .get(hit.row)
+                        .and_then(|row| diff_view::pane_side(row, hit.pane)),
+                    _ => None,
+                };
+                if let Some(side) = side {
+                    let cols = self.file_cols(hit.file);
+                    let part = Self::wrapped_part(&side.text, hit.range.start, cols);
+                    let at = self.stacked.iter().position(|item| {
+                        matches!(*item, StackItem::Row(file, row, p) if (file, row, p) == (hit.file, hit.row, part))
+                    });
+                    if let Some(at) = at {
+                        self.stacked_scroll
+                            .scroll_to_item(spacers + at, ScrollStrategy::Center);
+                    }
+                    self.reveal_diff_sideways(&side.text, &hit.range, cols);
+                }
+            }
             let list = vertical_only(uniform_list(
                 "stacked",
                 spacers + self.stacked.len(),
@@ -2839,6 +3120,20 @@ impl RepoView {
                     None => (0..self.shown_rows(diff).len()).map(|i| (i, 0)).collect(),
                 });
                 let count = lines.len();
+                if let Some(hit) = self.find_reveal() {
+                    let rows = self.shown_rows(diff);
+                    if let Some(side) = rows
+                        .get(hit.row)
+                        .and_then(|row| diff_view::pane_side(row, hit.pane))
+                    {
+                        let part = Self::wrapped_part(&side.text, hit.range.start, cols);
+                        if let Some(at) = lines.iter().position(|&line| line == (hit.row, part)) {
+                            self.diff_scroll
+                                .scroll_to_item(spacers + at, ScrollStrategy::Center);
+                        }
+                        self.reveal_diff_sideways(&side.text, &hit.range, cols);
+                    }
+                }
                 let list = vertical_only(uniform_list(
                     "diff",
                     spacers + count,
@@ -2862,6 +3157,7 @@ impl RepoView {
                                             this.fit(cols, part),
                                             one,
                                             None,
+                                            &this.found_in(0, i, &theme),
                                         )
                                         .into_any_element()
                                     })
@@ -3103,6 +3399,20 @@ impl Render for RepoView {
             .on_action(cx.listener(|this, _: &GoTo, window, cx| this.open_goto(false, window, cx)))
             .on_action(cx.listener(|this, _: &Prune, window, cx| this.open_prune(window, cx)))
             .on_action(cx.listener(|this, _: &Fetch, _, cx| this.fetch(false, cx)))
+            .on_action(cx.listener(|this, _: &PruneRemotes, _, cx| this.prune_remote(None, cx)))
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &UpdateSubmodules, _, cx| this.update_submodules(cx)))
+            .on_action(
+                cx.listener(|this, _: &FindNext, window, cx| this.find_step(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FindPrevious, window, cx| this.find_step(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ManageRemotes, _, cx| {
+                if let Some(repo) = this.repo_path.clone() {
+                    preferences::open_remotes(repo, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &UndoRewrite, _, cx| this.undo_last(cx)))
             // Stashes the changes of the worktree commands run in.
             .on_action(cx.listener(|this, _: &StashChanges, window, cx| {
@@ -3347,9 +3657,13 @@ impl Render for RepoView {
                                                 .h_full()
                                                 .child(
                                                     div()
+                                                        .relative()
                                                         .flex_1()
                                                         .min_h_0()
-                                                        .child(self.detail(&theme, window, cx)),
+                                                        .child(self.detail(&theme, window, cx))
+                                                        .children(
+                                                            self.find_bar(&theme, window, cx),
+                                                        ),
                                                 ),
                                         ),
                                 )
@@ -4303,6 +4617,17 @@ impl RepoView {
         };
         let max_x = (widest as f32 * char_width - room + 8.).max(0.);
         self.snapshot_max_x.set(max_x);
+        if let Some(hit) = self.find_reveal() {
+            self.snapshot_goto.set(Some((hit.row, None)));
+            if let (None, Some(text)) = (cols, lines.get(hit.row)) {
+                let x = self.snapshot_x.get();
+                let x = Self::reveal_sideways(text, &hit.range, x, room, char_width, max_x);
+                self.snapshot_x.set(x);
+            }
+        }
+        let hits = self.find_hits();
+        let current = self.find.current();
+        let (found, found_current) = (theme.found, theme.found_current);
         let x = self.snapshot_x.get().min(max_x);
         self.snapshot_x.set(x);
         if let Some((line, within)) = self.snapshot_goto.take() {
@@ -4360,8 +4685,26 @@ impl RepoView {
                                 a.clamp(start, end) - start..b.clamp(start, end) - start
                             })
                         });
+                        let from = hits.partition_point(|hit| hit.row < i);
+                        let marks: Vec<_> = hits[from..]
+                            .iter()
+                            .enumerate()
+                            .take_while(|(_, hit)| hit.row == i)
+                            .filter_map(|(k, hit)| {
+                                let a = hit.range.start.clamp(start, end);
+                                let b = hit.range.end.clamp(start, end);
+                                let color = match from + k == current {
+                                    true => found_current,
+                                    false => found,
+                                };
+                                (a < b).then(|| (a - start..b - start, color))
+                            })
+                            .collect();
                         let highlights = diff_view::with_selection(
-                            diff_view::covering(highlights, line.len()),
+                            diff_view::with_marks(
+                                diff_view::covering(highlights, line.len()),
+                                marks,
+                            ),
                             picked,
                             selection,
                         );
@@ -4807,7 +5150,10 @@ mod tests {
         assert_eq!(shape(short_date(now, now)), "99:99");
         assert_eq!(shape(short_date(now - 40 * 86_400, now)), "99-99 99:99");
         assert_eq!(shape(short_date(now - 400 * 86_400, now)), "9999-99-99");
-        assert_eq!(shape(full_datetime(now)).len(), "Ddd 9999-99-99 99:99:99".len());
+        assert_eq!(
+            shape(full_datetime(now)).len(),
+            "Ddd 9999-99-99 99:99:99".len()
+        );
     }
 
     #[test]

@@ -32,8 +32,8 @@ use crate::workspace::{
 };
 
 use crate::repo_view::{
-    CommandPalette, Fetch, GoTo, Minimize, OpenRepository, StashChanges, StructuralDiff, TextDiff,
-    ToggleConsole, ToggleSidePanel, ToggleSnapshot,
+    CommandPalette, Fetch, Find, FindNext, FindPrevious, GoTo, Minimize, OpenRepository,
+    StashChanges, StructuralDiff, TextDiff, ToggleConsole, ToggleSidePanel, ToggleSnapshot,
 };
 
 fn main() {
@@ -92,6 +92,9 @@ fn main() {
             KeyBinding::new("cmd-p", GoTo, None),
             KeyBinding::new("cmd-shift-p", CommandPalette, None),
             KeyBinding::new("alt-cmd-f", Fetch, None),
+            KeyBinding::new("cmd-f", Find, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
             KeyBinding::new("cmd-s", StashChanges, None),
             KeyBinding::new("ctrl-`", ToggleConsole, None),
             KeyBinding::new("alt-cmd-1", StructuralDiff, None),

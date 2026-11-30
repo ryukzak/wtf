@@ -1095,6 +1095,11 @@ pub fn open(cx: &mut App) {
                 channel_input: Field::default(),
                 channel_focus: cx.focus_handle(),
                 showing_sent: None,
+                remote_fields: Default::default(),
+                remote_focus: std::array::from_fn(|_| cx.focus_handle()),
+                remote_editing: None,
+                remote_removing: None,
+                remote_error: None,
             };
             preferences.pick(scope, cx);
             preferences
@@ -1103,6 +1108,26 @@ pub fn open(cx: &mut App) {
     if let Ok(handle) = opened {
         cx.set_global(PreferencesWindow(Some(handle)));
     }
+}
+
+/// Opens Settings at `repo`'s remotes, once the window asking is done.
+pub fn open_remotes(repo: String, cx: &mut App) {
+    cx.defer(move |cx| {
+        open(cx);
+        let Some(handle) = cx
+            .try_global::<PreferencesWindow>()
+            .and_then(|window| window.0)
+        else {
+            return;
+        };
+        handle
+            .update(cx, |preferences, _, cx| {
+                preferences.section = Section::Remotes;
+                preferences.pick(Scope::Repo(repo), cx);
+                cx.notify();
+            })
+            .ok();
+    });
 }
 
 /// Opens Settings at `repo`'s branch settings, its channels among them,
@@ -1163,6 +1188,41 @@ pub struct Preferences {
     channel_focus: FocusHandle,
     /// The request whose last sending shows under its template.
     showing_sent: Option<wtf_core::Request>,
+    /// The remote fields, by [`RemoteField`]: a new remote's name and URL,
+    /// then the one being edited's.
+    remote_fields: [Field; 4],
+    remote_focus: [FocusHandle; 4],
+    /// The remote being edited, its name and URL in fields.
+    remote_editing: Option<String>,
+    /// The remote asked about before it goes.
+    remote_removing: Option<String>,
+    /// Why the last change to the remotes failed.
+    remote_error: Option<String>,
+}
+
+/// A field of the Remotes section.
+#[derive(Clone, Copy, PartialEq)]
+enum RemoteField {
+    NewName,
+    NewUrl,
+    EditName,
+    EditUrl,
+}
+
+impl RemoteField {
+    /// The other field of its pair, which Tab goes to.
+    fn other(self) -> Self {
+        match self {
+            RemoteField::NewName => RemoteField::NewUrl,
+            RemoteField::NewUrl => RemoteField::NewName,
+            RemoteField::EditName => RemoteField::EditUrl,
+            RemoteField::EditUrl => RemoteField::EditName,
+        }
+    }
+
+    fn editing(self) -> bool {
+        matches!(self, RemoteField::EditName | RemoteField::EditUrl)
+    }
 }
 
 /// The settings window's sections, in sidebar order: the app's, then a
@@ -1179,6 +1239,7 @@ enum Section {
     Diffs,
     Messages,
     Sync,
+    Remotes,
 }
 
 impl Section {
@@ -1190,12 +1251,13 @@ impl Section {
         Section::Terminal,
     ];
 
-    const PROJECT: [Section; 5] = [
+    const PROJECT: [Section; 6] = [
         Section::Author,
         Section::Branches,
         Section::Diffs,
         Section::Messages,
         Section::Sync,
+        Section::Remotes,
     ];
 
     fn title(self) -> &'static str {
@@ -1210,6 +1272,7 @@ impl Section {
             Section::Diffs => "Diffs",
             Section::Messages => "Messages",
             Section::Sync => "Sync",
+            Section::Remotes => "Remotes",
         }
     }
 }
@@ -1318,6 +1381,25 @@ fn link(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<
         .text_xs()
         .text_color(theme.accent)
         .cursor_pointer()
+        .child(label)
+}
+
+/// A small action in a row of the Remotes section; `on` when it is set.
+fn remote_action(
+    id: SharedString,
+    label: &'static str,
+    on: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(6.))
+        .rounded(px(4.))
+        .text_xs()
+        .text_color(if on { theme.accent } else { theme.secondary })
+        .cursor_pointer()
+        .hover(|button| button.bg(theme.selection))
         .child(label)
 }
 
@@ -1698,6 +1780,12 @@ impl Preferences {
         self.scope = scope;
         self.project_menu = None;
         self.channel_input.edit.set_text("");
+        for field in &mut self.remote_fields {
+            field.edit.set_text("");
+        }
+        self.remote_editing = None;
+        self.remote_removing = None;
+        self.remote_error = None;
     }
 
     /// The project's branch settings. Its channels: for a repository, the
@@ -1903,6 +1991,443 @@ impl Preferences {
                 Some("A branch without commits for this long reads as idle, and Prune offers it."),
                 theme,
             ))
+    }
+
+    /// The tab of the repository whose settings show; none for Global.
+    fn repo_tab(&self, cx: &App) -> Option<gpui::Entity<crate::repo_view::RepoView>> {
+        match &self.scope {
+            Scope::Repo(repo) => crate::workspace::repo_view(repo, cx),
+            Scope::Global => None,
+        }
+    }
+
+    /// The repository's remotes, each with where it points and how many
+    /// remote branches it has here, to fetch, prune, edit or remove; then
+    /// fields to add one.
+    fn remotes_content(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        use RemoteField::*;
+        let Some(view) = self.repo_tab(cx) else {
+            return div().child(group(
+                Some("Remotes"),
+                [row(
+                    "Remotes belong to a repository: pick one from the project menu.",
+                    theme,
+                )],
+                None,
+                theme,
+            ));
+        };
+        let tab = view.read(cx);
+        let remotes = tab.remotes().to_vec();
+        let counts: Vec<usize> = remotes
+            .iter()
+            .map(|remote| tab.remote_branch_count(&remote.name))
+            .collect();
+        let busy = tab.remote_busy().map(|name| name.map(str::to_string));
+        let failure = tab
+            .remote_failure()
+            .map(|(name, error)| (name.map(str::to_string), error.to_string()));
+        let several = remotes.len() > 1;
+        let line = || {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_h(px(36.))
+                .px(px(12.))
+                .py(px(6.))
+        };
+        let code = |text: String| {
+            div()
+                .truncate()
+                .text_xs()
+                .font_family(code_font())
+                .text_color(theme.secondary)
+                .child(text)
+        };
+        let mut rows = Vec::new();
+        for (remote, count) in remotes.iter().zip(counts) {
+            let name = remote.name.clone();
+            let id = |what: &str| SharedString::from(format!("remote-{what}-{name}"));
+            if self.remote_editing.as_deref() == Some(name.as_str()) {
+                rows.push(
+                    line()
+                        .child(
+                            self.remote_input(EditName, "Name", window, theme, cx)
+                                .flex_none()
+                                .w(px(120.)),
+                        )
+                        .child(
+                            self.remote_input(EditUrl, "URL", window, theme, cx)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(remote_action(id("save"), "Save", true, theme).on_click(
+                            cx.listener(|this, _, window, cx| this.submit_remote(true, window, cx)),
+                        ))
+                        .child(
+                            remote_action(id("cancel"), "Cancel", false, theme).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.remote_editing = None;
+                                    this.remote_error = None;
+                                    this.focus.focus(window);
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+                continue;
+            }
+            if self.remote_removing.as_deref() == Some(name.as_str()) {
+                let question = match count {
+                    0 => format!("Remove {name}?"),
+                    1 => format!("Remove {name} and its remote branch?"),
+                    n => format!("Remove {name} and its {n} remote branches?"),
+                };
+                let view = view.clone();
+                let gone = name.clone();
+                rows.push(
+                    line()
+                        .child(
+                            div().flex_1().min_w_0().child(question).child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.secondary)
+                                    .child("Local branches stay; those tracking it stop tracking."),
+                            ),
+                        )
+                        .child(
+                            remote_action(id("remove-yes"), "Remove", true, theme).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.remote_removing = None;
+                                    this.remote_error = view
+                                        .update(cx, |view, cx| view.remove_remote(&gone, cx))
+                                        .err();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            remote_action(id("remove-no"), "Cancel", false, theme).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.remote_removing = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+                continue;
+            }
+            let working = matches!(&busy, Some(None)) || busy.as_ref() == Some(&Some(name.clone()));
+            let branches = match count {
+                0 => "no branches".to_string(),
+                1 => "1 branch".to_string(),
+                n => format!("{n} branches"),
+            };
+            let toggle_default = {
+                let (view, name, on) = (view.clone(), name.clone(), remote.push_default);
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let pick = (!on).then_some(name.as_str());
+                    view.update(cx, |view, cx| view.set_push_default(pick, cx));
+                }
+            };
+            let fetch = {
+                let (view, name) = (view.clone(), name.clone());
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    view.update(cx, |view, cx| view.fetch_remote(&name, cx));
+                }
+            };
+            let prune = {
+                let (view, name) = (view.clone(), name.clone());
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    view.update(cx, |view, cx| view.prune_remote(Some(&name), cx));
+                }
+            };
+            let edit = {
+                let remote = remote.clone();
+                cx.listener(move |this, _, window, cx| {
+                    this.remote_removing = None;
+                    this.remote_error = None;
+                    this.remote_editing = Some(remote.name.clone());
+                    this.remote_fields[EditName as usize]
+                        .edit
+                        .set_text(&remote.name);
+                    this.remote_fields[EditUrl as usize]
+                        .edit
+                        .set_text(&remote.url);
+                    this.remote_focus[EditUrl as usize].focus(window);
+                    cx.notify();
+                })
+            };
+            let remove = {
+                let name = name.clone();
+                cx.listener(move |this, _, _, cx| {
+                    this.remote_editing = None;
+                    this.remote_removing = Some(name.clone());
+                    cx.notify();
+                })
+            };
+            rows.push(
+                line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(name.clone()),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(theme.secondary).child(branches),
+                                    ),
+                            )
+                            .child(code(remote.url.clone()))
+                            .children(
+                                remote
+                                    .push_url
+                                    .as_ref()
+                                    .map(|url| code(format!("push {url}"))),
+                            ),
+                    )
+                    .when(several || remote.push_default, |row| {
+                        row.child(
+                            remote_action(
+                                id("push-default"),
+                                "Push default",
+                                remote.push_default,
+                                theme,
+                            )
+                            .when(remote.push_default, |button| {
+                                button.border_1().border_color(theme.accent)
+                            })
+                            .on_click(toggle_default),
+                        )
+                    })
+                    .when(working, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.secondary)
+                                .child("Working…"),
+                        )
+                    })
+                    .when(!working, |row| {
+                        row.child(remote_action(id("fetch"), "Fetch", false, theme).on_click(fetch))
+                            .child(
+                                remote_action(id("prune"), "Prune", false, theme).on_click(prune),
+                            )
+                    })
+                    .child(remote_action(id("edit"), "Edit", false, theme).on_click(edit))
+                    .child(remote_action(id("remove"), "✕", false, theme).on_click(remove)),
+            );
+            if let Some((Some(failed), error)) = &failure
+                && *failed == name
+            {
+                rows.push(
+                    line()
+                        .text_xs()
+                        .text_color(theme.error)
+                        .child(error.clone()),
+                );
+            }
+        }
+        let has_origin = remotes.iter().any(|remote| remote.name == "origin");
+        rows.push(
+            line()
+                .child(
+                    self.remote_input(
+                        NewName,
+                        if has_origin { "Name" } else { "origin" },
+                        window,
+                        theme,
+                        cx,
+                    )
+                    .flex_none()
+                    .w(px(120.)),
+                )
+                .child(
+                    self.remote_input(NewUrl, "Add a remote by its URL", window, theme, cx)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(
+                    remote_action("remote-add".into(), "Add", false, theme).on_click(
+                        cx.listener(|this, _, window, cx| this.submit_remote(false, window, cx)),
+                    ),
+                ),
+        );
+        let error = self.remote_error.clone().or_else(|| match &failure {
+            Some((None, error)) => Some(error.clone()),
+            _ => None,
+        });
+        let prune_all = {
+            let view = view.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                view.update(cx, |view, cx| view.prune_remote(None, cx));
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(12.))
+                    .text_xs()
+                    .text_color(theme.secondary)
+                    .child(
+                        "This repository's, kept in its git config and shared by its worktrees.",
+                    ),
+            )
+            .child(div().h(px(12.)))
+            .child(group(Some("Remotes"), rows, None, theme))
+            .children(error.map(|error| {
+                div()
+                    .px(px(12.))
+                    .pt(px(6.))
+                    .text_xs()
+                    .text_color(theme.error)
+                    .child(error)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .pt(px(6.))
+                    .child(div().flex_1().text_xs().text_color(theme.secondary).child(
+                        "Fetch brings one remote's branches. Prune drops its remote branches \
+                         deleted there, fetching nothing. Push default is where a branch that \
+                         tracks nothing pushes, git's remote.pushDefault. Enter adds or saves; \
+                         Tab goes between name and URL.",
+                    ))
+                    .when(several, |note| {
+                        note.child(link("remote-prune-all", "Prune all", theme).on_click(prune_all))
+                    }),
+            )
+    }
+
+    /// A field of the Remotes section: Enter adds or saves, Tab goes to
+    /// the other field of its pair, Escape stops editing.
+    fn remote_input(
+        &self,
+        which: RemoteField,
+        placeholder: &str,
+        window: &Window,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let k = which as usize;
+        let focus = &self.remote_focus[k];
+        let focused = focus.is_focused(window);
+        div()
+            .id(("remote-field", k))
+            .track_focus(focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => this.submit_remote(which.editing(), window, cx),
+                    "escape" if which.editing() => {
+                        this.remote_editing = None;
+                        this.remote_error = None;
+                        this.focus.focus(window);
+                    }
+                    "tab" => this.remote_focus[which.other() as usize].focus(window),
+                    _ if this.remote_fields[k].key(&event.keystroke, cx) => {}
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if focused {
+                theme.accent
+            } else {
+                theme.separator
+            })
+            .bg(theme.background)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(self.remote_fields[k].render(
+                ("remote-field-text", k),
+                placeholder,
+                focused,
+                true,
+                Vec::new(),
+                focus,
+                theme,
+                move |this: &mut Self| Some(&mut this.remote_fields[k]),
+                cx,
+            ))
+    }
+
+    /// Adds the remote typed in, or with `editing` saves the one edited.
+    /// A new remote without a name is `origin`, while there is none.
+    fn submit_remote(&mut self, editing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use RemoteField::*;
+        let Some(view) = self.repo_tab(cx) else {
+            return;
+        };
+        let text = |this: &Self, field: RemoteField| {
+            this.remote_fields[field as usize].text().trim().to_string()
+        };
+        let result = if editing {
+            let Some(name) = self.remote_editing.clone() else {
+                return;
+            };
+            let (to, url) = (text(self, EditName), text(self, EditUrl));
+            view.update(cx, |view, cx| view.edit_remote(&name, &to, &url, cx))
+        } else {
+            let (mut name, url) = (text(self, NewName), text(self, NewUrl));
+            if url.is_empty() {
+                self.remote_focus[NewUrl as usize].focus(window);
+                cx.notify();
+                return;
+            }
+            if name.is_empty() {
+                let taken = view
+                    .read(cx)
+                    .remotes()
+                    .iter()
+                    .any(|remote| remote.name == "origin");
+                if taken {
+                    self.remote_error = Some("Name the remote: origin is taken.".to_string());
+                    self.remote_focus[NewName as usize].focus(window);
+                    cx.notify();
+                    return;
+                }
+                name = "origin".to_string();
+            }
+            view.update(cx, |view, cx| view.add_remote(&name, &url, cx))
+        };
+        match result {
+            Ok(()) => {
+                self.remote_error = None;
+                let fields = match editing {
+                    true => [EditName, EditUrl],
+                    false => [NewName, NewUrl],
+                };
+                for field in fields {
+                    self.remote_fields[field as usize].edit.set_text("");
+                }
+                if editing {
+                    self.remote_editing = None;
+                    self.focus.focus(window);
+                }
+            }
+            Err(error) => self.remote_error = Some(error),
+        }
+        cx.notify();
     }
 
     /// The project's name: its folder's, or Global.
@@ -2732,6 +3257,7 @@ impl Render for Preferences {
             Section::Branches => div()
                 .child(self.scope_note(&theme))
                 .child(self.branches_content(&theme, window, cx)),
+            Section::Remotes => self.remotes_content(&theme, window, cx),
             Section::Diffs => {
                 let scope = self.scope.clone();
                 let kb = ProjectSetting::TextDiffAbove

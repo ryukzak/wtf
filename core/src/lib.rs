@@ -7,6 +7,7 @@ mod patch;
 mod pick;
 pub mod plan;
 mod project;
+mod remotes;
 mod submodule;
 mod summary;
 mod text;
@@ -27,6 +28,11 @@ pub use git::{
 };
 pub use pick::{Forecast, has_commit, has_merges, pick_forecast, pick_onto_branch, picking};
 pub use project::{ConfigScope, project_value, project_values, set_project_values};
+pub use remotes::{
+    Remote, add_remote, fetch_remote, prune_remote, push_default, remotes, remove_remote,
+    rename_remote, set_push_default, set_remote_url,
+};
+pub use submodule::{SubmoduleSync, submodule_states, update_submodules};
 pub use tools::{ToolCheck, check_tools};
 pub use workflow::{Branch, GraphNode, NodeKind, WorkflowGraph};
 

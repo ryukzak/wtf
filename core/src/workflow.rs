@@ -71,8 +71,8 @@ pub struct WorkflowGraph {
     pub tags: Vec<String>,
     /// Every stash, newest first, marked in the graph or not.
     pub stashes: Vec<crate::Stash>,
-    /// The repository's remotes, such as `origin`.
-    pub remotes: Vec<String>,
+    /// The repository's remotes, such as `origin`, with where they point.
+    pub remotes: Vec<crate::Remote>,
     /// The folder of the main worktree, which git never removes; `None` in
     /// a bare repository.
     pub main_worktree: Option<String>,
@@ -189,7 +189,8 @@ pub fn build(
     history: usize,
     now: i64,
 ) -> Result<WorkflowGraph, CoreError> {
-    let remotes = remote_names(repo_path)?;
+    let remotes = crate::remotes(repo_path)?;
+    let names: Vec<String> = remotes.iter().map(|remote| remote.name.clone()).collect();
     if git::run(repo_path, &["rev-list", "-n", "1", "--all"])?
         .trim()
         .is_empty()
@@ -198,7 +199,7 @@ pub fn build(
     }
     let channels = crate::channels::channel_patterns(repo_path);
     let (mut tips, mut branches, main_worktree) =
-        tips(repo_path, attention, now, &remotes, &channels)?;
+        tips(repo_path, attention, now, &names, &channels)?;
     // Some tip may share no history with the main branch, such as a
     // `gh-pages` branch; it is left out. Commits never change, so a tip
     // found unrelated once is left out without asking git again.
@@ -907,14 +908,6 @@ fn parse_track(track: &str) -> (u32, u32) {
     (count("ahead "), count("behind "))
 }
 
-/// The names of the remotes.
-fn remote_names(repo_path: &str) -> Result<Vec<String>, CoreError> {
-    Ok(git::run(repo_path, &["remote"])?
-        .lines()
-        .map(str::to_string)
-        .collect())
-}
-
 /// The local branch behind `origin/HEAD`, else `main` or `master`, else `HEAD`.
 fn main_branch(repo_path: &str) -> String {
     // A branch or `origin/HEAD` that isn't there is an answer, not a
@@ -951,7 +944,7 @@ type Worktrees = (Vec<(String, String, Option<String>)>, Option<String>);
 /// A repository with no commits yet: its worktree alone, on the branch its
 /// first commit will start, so the first changes can be staged and
 /// committed. A bare one shows nothing.
-fn unborn(repo_path: &str, remotes: Vec<String>) -> Result<WorkflowGraph, CoreError> {
+fn unborn(repo_path: &str, remotes: Vec<crate::Remote>) -> Result<WorkflowGraph, CoreError> {
     let (_, main_worktree) = worktrees(repo_path)?;
     let main = git::run(repo_path, &["symbolic-ref", "--short", "HEAD"])
         .map(|name| name.trim().to_string())
@@ -1614,7 +1607,9 @@ mod tests {
         assert_eq!(forked, fixture.git(".", &["rev-parse", "master"]));
         let upstream = fixture.git(".", &["rev-parse", "--abbrev-ref", "@{upstream}"]);
         assert_eq!(upstream.trim(), "origin/master");
-        assert_eq!(fixture.graph().remotes, ["fork", "origin"]);
+        let remotes = fixture.graph().remotes;
+        let names: Vec<&str> = remotes.iter().map(|remote| remote.name.as_str()).collect();
+        assert_eq!(names, ["fork", "origin"]);
     }
 
     #[test]
