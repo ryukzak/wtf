@@ -3635,8 +3635,8 @@ impl Render for RepoView {
                     })
             })
             // The review, the open sidebar and the strip at the right edge.
-            // The terminal lies over the sidebar's foot, which keeps its
-            // height, and under the review, which makes room for it.
+            // The terminal lies under the review and the sidebar, which both
+            // make room for it.
             .when(self.repo_path.is_some(), |root| {
                 let console = self.console_open(cx);
                 root.child(
@@ -3690,18 +3690,27 @@ impl Render for RepoView {
                                     view.child(div().flex_none().h(px(self.dock_height)))
                                 }),
                         )
-                        // The open sidebar's left edge resizes it.
-                        .when(self.side_panel.is_some(), |row| {
-                            // The same grip as the graph's border, standing up.
-                            row.child(side_border_handle("sidebar-border", &theme).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dragging = Some(Border::Sidebar);
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                        })
-                        .children(self.side_panel_view(&theme, window, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .h_full()
+                                .when(console, |side| side.pb(px(self.dock_height)))
+                                // The open sidebar's left edge resizes it.
+                                .when(self.side_panel.is_some(), |side| {
+                                    // The same grip as the graph's border, standing up.
+                                    side.child(
+                                        side_border_handle("sidebar-border", &theme).on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.dragging = Some(Border::Sidebar);
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .children(self.side_panel_view(&theme, window, cx)),
+                        )
                         .child(self.side_strip(&theme, window, cx))
                         .when(console, |row| {
                             row.child(
