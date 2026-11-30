@@ -256,7 +256,6 @@ enum Knob {
     Beads,
     Line,
     HoverLine,
-    IdleDays,
 }
 
 /// The values a slider runs over: evenly from one to another, or a list.
@@ -284,7 +283,6 @@ impl Knob {
             Knob::Beads => even(5., 200., 5.),
             Knob::Line => even(1., 4., 0.5),
             Knob::HoverLine => even(2., 8., 1.),
-            Knob::IdleDays => Steps::List(&IDLE_DAYS),
         }
     }
 
@@ -303,7 +301,7 @@ impl Knob {
             Knob::Beads => s.graph.beads as f32,
             Knob::Line => s.graph.line,
             Knob::HoverLine => s.graph.hover_line,
-            Knob::FetchMinutes | Knob::IdleDays => unreachable!("a project's: Knob::project"),
+            Knob::FetchMinutes => unreachable!("a project's: Knob::project"),
         }
     }
 
@@ -322,7 +320,7 @@ impl Knob {
             Knob::Beads => s.graph.beads = value as usize,
             Knob::Line => s.graph.line = value,
             Knob::HoverLine => s.graph.hover_line = value,
-            Knob::FetchMinutes | Knob::IdleDays => unreachable!("a project's: Knob::project"),
+            Knob::FetchMinutes => unreachable!("a project's: Knob::project"),
         }
     }
 
@@ -330,7 +328,6 @@ impl Knob {
     fn project(self) -> Option<ProjectSetting> {
         match self {
             Knob::FetchMinutes => Some(ProjectSetting::FetchMinutes),
-            Knob::IdleDays => Some(ProjectSetting::IdleDays),
             _ => None,
         }
     }
@@ -370,10 +367,6 @@ impl Knob {
             Knob::FetchMinutes => match value as u32 {
                 0 => "Off".to_string(),
                 n => format!("every {n} min"),
-            },
-            Knob::IdleDays => match value as u32 {
-                1 => "1 day".to_string(),
-                n => format!("{n} days"),
             },
             _ => format!("{value}"),
         }
@@ -704,6 +697,105 @@ fn set_global_channels(patterns: &[String], cx: &mut App) {
     forget(&Scope::Global);
     reload_tabs(&Scope::Global, cx);
     cx.refresh_windows();
+}
+
+/// Where a project's setting comes from, as a pill, with a link back to
+/// what it would go by without its own.
+fn origin_element(setting: ProjectSetting, scope: &Scope, theme: &Theme) -> AnyElement {
+    let scope = scope.clone();
+    let own = setting.own(&scope).is_some();
+    let from_global = scope
+        .outer()
+        .is_some_and(|outer| setting.own(&outer).is_some());
+    let none = setting.built_in().is_empty();
+    let (label, back) = match (&scope, own, from_global) {
+        (Scope::Global, true, _) if none => (pill("Set", true, theme), "Clear"),
+        (Scope::Repo(_), true, false) if none => (pill("This repo's", true, theme), "Clear"),
+        (_, false, false) if none => (pill("Not set", false, theme), ""),
+        (Scope::Global, true, _) => (pill("Custom", true, theme), "Reset to built-in"),
+        (Scope::Repo(_), true, true) => (pill("This repo's", true, theme), "Use global"),
+        (Scope::Repo(_), true, false) => (pill("This repo's", true, theme), "Reset to built-in"),
+        (Scope::Repo(_), false, true) => (pill("Global", false, theme), ""),
+        (_, false, _) => (pill("Built-in", false, theme), ""),
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(label)
+        .when(own, |aside| {
+            aside.child(
+                link(setting.key(), back, theme)
+                    .on_click(move |_, _, cx| setting.set(&scope, None, cx)),
+            )
+        })
+        .into_any_element()
+}
+
+/// How long until a branch is idle, for `repo` or with `None` every
+/// repository, as Settings and the prune dialog both show it: ‹ and › step
+/// through the times offered, the time between them.
+fn idle_days_stepper(scope: &Scope, theme: &Theme) -> gpui::Div {
+    let days: u32 = ProjectSetting::IdleDays
+        .value(scope)
+        .parse()
+        .unwrap_or(DEFAULT_IDLE_DAYS);
+    let steps: Vec<u32> = IDLE_DAYS.iter().map(|&days| days as u32).collect();
+    let shorter = steps.iter().rev().find(|&&step| step < days).copied();
+    let longer = steps.iter().find(|&&step| step > days).copied();
+    let step = |id: &'static str, label: &'static str, to: Option<u32>| {
+        let scope = scope.clone();
+        div()
+            .id(id)
+            .h_full()
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .when(to.is_none(), |button| button.text_color(theme.secondary))
+            .when(to.is_some(), |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.bg(theme.selection))
+            })
+            .on_click(move |_, _, cx| {
+                if let Some(days) = to {
+                    ProjectSetting::IdleDays.set(&scope, Some(days.to_string()), cx);
+                }
+            })
+            .child(label)
+    };
+    let label = match days {
+        1 => "1 day".to_string(),
+        n => format!("{n} days"),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(24.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(theme.separator)
+        .bg(theme.background)
+        .overflow_hidden()
+        .child(step("idle-shorter", "‹", shorter))
+        .child(div().w(px(1.)).h_full().bg(theme.separator))
+        .child(div().min_w(px(64.)).px(px(8.)).text_center().child(label))
+        .child(div().w(px(1.)).h_full().bg(theme.separator))
+        .child(step("idle-longer", "›", longer))
+}
+
+/// The idle time of `repo`'s branches, as Settings show it, for the prune
+/// dialog: the stepper, then where the time comes from and the way back.
+pub fn idle_days_control(repo: &str, theme: &Theme) -> AnyElement {
+    let scope = Scope::Repo(repo.to_string());
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(idle_days_stepper(&scope, theme))
+        .child(origin_element(ProjectSetting::IdleDays, &scope, theme))
+        .into_any_element()
 }
 
 /// A setting of a project's, as Settings show it.
@@ -1985,7 +2077,7 @@ impl Preferences {
                 [project_row(
                     "Idle after",
                     self.origin(ProjectSetting::IdleDays, theme, cx),
-                    self.slider(Knob::IdleDays, theme, cx),
+                    idle_days_stepper(&self.scope, theme),
                     theme,
                 )],
                 Some("A branch without commits for this long reads as idle, and Prune offers it."),
@@ -2640,36 +2732,8 @@ impl Preferences {
 
     /// Where the project's value of `setting` comes from, and a way back to
     /// what it would go by when it is its own.
-    fn origin(&self, setting: ProjectSetting, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let scope = self.scope.clone();
-        let own = setting.own(&scope).is_some();
-        let from_global = scope
-            .outer()
-            .is_some_and(|outer| setting.own(&outer).is_some());
-        let none = setting.built_in().is_empty();
-        let (label, back) = match (&scope, own, from_global) {
-            (Scope::Global, true, _) if none => (pill("Set", true, theme), "Clear"),
-            (Scope::Repo(_), true, false) if none => (pill("This repo's", true, theme), "Clear"),
-            (_, false, false) if none => (pill("Not set", false, theme), ""),
-            (Scope::Global, true, _) => (pill("Custom", true, theme), "Reset to built-in"),
-            (Scope::Repo(_), true, true) => (pill("This repo's", true, theme), "Use global"),
-            (Scope::Repo(_), true, false) => {
-                (pill("This repo's", true, theme), "Reset to built-in")
-            }
-            (Scope::Repo(_), false, true) => (pill("Global", false, theme), ""),
-            (_, false, _) => (pill("Built-in", false, theme), ""),
-        };
-        div()
-            .flex()
-            .gap(px(8.))
-            .child(label)
-            .when(own, |aside| {
-                aside.child(
-                    link(setting.key(), back, theme)
-                        .on_click(cx.listener(move |_, _, _, cx| setting.set(&scope, None, cx))),
-                )
-            })
-            .into_any_element()
+    fn origin(&self, setting: ProjectSetting, theme: &Theme, _: &mut Context<Self>) -> AnyElement {
+        origin_element(setting, &self.scope, theme)
     }
 
     /// A project's setting of one line, such as the author's email: its
@@ -3750,6 +3814,5 @@ mod tests {
             assert!(knob.at(0.) < knob.at(1.), "{knob:?} runs one way");
         }
         assert_eq!(Knob::CodeLine.at(Knob::CodeLine.fraction(1.6)), 1.6);
-        assert_eq!(Knob::IdleDays.at(Knob::IdleDays.fraction(14.)), 14.);
     }
 }

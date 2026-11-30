@@ -1761,7 +1761,12 @@ impl RepoView {
         if restored {
             keys = std::mem::take(&mut self.restore_keys);
         }
+        let idle_changed = self.graph.idle_days != graph.idle_days;
         self.graph = graph;
+        // The prune dialog, open as its idle time changes, lists again.
+        if idle_changed {
+            self.refresh_prune_items();
+        }
         self.graph_layout.take();
         // A plan left open in a run before comes back, while it holds;
         // else a progress branch with none open is left over, and goes.

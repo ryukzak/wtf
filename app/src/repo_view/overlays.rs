@@ -805,11 +805,12 @@ impl RepoView {
                     name: branch.name.clone(),
                     status,
                     on: status == PruneStatus::Merged,
+                    time: branch.time,
                 }
             })
             .collect();
-        // A stash goes by its branch: merged or gone, its work is likely in;
-        // else by its age.
+        // A stash goes by its age alone: its branch merged or gone says
+        // nothing of whether its changes were ever committed.
         let now = now_seconds();
         let idle = i64::from(
             self.graph
@@ -817,21 +818,57 @@ impl RepoView {
                 .unwrap_or(preferences::DEFAULT_IDLE_DAYS),
         ) * 86_400;
         items.extend(self.graph.stashes.iter().map(|stash| {
-            let status = match stash.branch.as_deref().map(status_of) {
-                Some(status @ (PruneStatus::Merged | PruneStatus::Gone)) => status,
-                _ if now - stash.time >= idle => PruneStatus::Idle,
-                _ => PruneStatus::Recent,
+            let status = match now - stash.time >= idle {
+                true => PruneStatus::Idle,
+                false => PruneStatus::Recent,
             };
             PruneItem {
                 kind: PruneKind::Stash,
                 name: stash.name.clone(),
                 status,
                 on: false,
+                time: stash.time,
             }
         }));
-        // Worktrees, branches, then stashes; in each, merged first.
-        items.sort_by_key(|item| (item.kind, item.status));
+        // Merged first, then gone, idle and recent; in each, worktrees,
+        // branches, then stashes; in a group, the one left alone longest
+        // first.
+        items.sort_by_key(|item| (item.status, item.kind, item.time));
         items
+    }
+
+    /// The prune list again, as the graph now reads, keeping what was
+    /// ticked or cleared by hand: after its idle time changes.
+    pub(super) fn refresh_prune_items(&mut self) {
+        let Some(old) = self.prune.take() else {
+            return;
+        };
+        let mut items = self.prune_items();
+        for item in &mut items {
+            if let Some(was) = old
+                .iter()
+                .find(|was| (was.kind, &was.name) == (item.kind, &item.name))
+            {
+                item.on = was.on;
+            }
+        }
+        self.prune = Some(items);
+    }
+
+    /// How long until a branch is idle, in the prune dialog, as Settings
+    /// show it: kept as this repository's own when changed here.
+    fn prune_idle_row(&self, theme: &Theme, _: &mut Context<Self>) -> Option<AnyElement> {
+        let repo = self.repo_path.as_deref()?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .text_xs()
+                .child(div().text_color(theme.secondary).child("Idle after"))
+                .child(preferences::idle_days_control(repo, theme))
+                .into_any_element(),
+        )
     }
 
     /// The worktree that has a branch the prune dialog offers checked out.
@@ -1108,92 +1145,89 @@ impl RepoView {
             bytes => format!("Delete {ticked} · frees {}", human_size(bytes)),
         };
         let now = now_seconds();
-        // A heading for each kind, there with none too, and under it one
-        // for each status; each folds with a click, as the attention
-        // panel's do.
+        // A heading for each status with anything in it, and under it one
+        // for each kind; each folds with a click, as the attention panel's
+        // do.
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (n, kind) in [PruneKind::Worktree, PruneKind::Branch, PruneKind::Stash]
-            .into_iter()
-            .enumerate()
-        {
-            let of_kind: Vec<usize> = (0..list.len()).filter(|&k| list[k].kind == kind).collect();
-            let picked = of_kind.iter().filter(|&&k| list[k].on).count();
-            let title = match kind {
-                PruneKind::Worktree => "Worktrees, with their branches",
-                PruneKind::Branch => "Branches",
-                PruneKind::Stash => "Stashes",
+        let statuses = [
+            PruneStatus::Merged,
+            PruneStatus::Gone,
+            PruneStatus::Idle,
+            PruneStatus::Recent,
+        ];
+        for status in statuses {
+            let of_status: Vec<usize> = (0..list.len())
+                .filter(|&k| list[k].status == status)
+                .collect();
+            if of_status.is_empty() {
+                continue;
+            }
+            let picked = of_status.iter().filter(|&&k| list[k].on).count();
+            let title = match status {
+                PruneStatus::Merged => "Merged",
+                PruneStatus::Gone => "Gone from the remote",
+                PruneStatus::Idle => "Idle",
+                PruneStatus::Recent => "Recent",
             };
             let count = match picked {
-                0 => of_kind.len().to_string(),
-                picked => format!("{picked} of {}", of_kind.len()),
+                0 => of_status.len().to_string(),
+                picked => format!("{picked} of {}", of_status.len()),
             };
             rows.push(self.prune_header(
-                (kind, None),
+                (status, None),
                 title.to_string(),
                 count,
-                n == 0,
-                of_kind.clone(),
+                rows.is_empty(),
+                of_status.clone(),
                 theme,
                 cx,
             ));
-            if self.prune_folds.contains(&(kind, None)) {
+            if self.prune_folds.contains(&(status, None)) {
                 continue;
             }
-            if of_kind.is_empty() {
-                rows.push(
-                    div()
-                        .pl(px(20.))
-                        .py(px(2.))
-                        .text_xs()
-                        .italic()
-                        .text_color(theme.secondary)
-                        .child(match kind {
-                            PruneKind::Worktree => "No stale worktrees",
-                            PruneKind::Branch => "No stale branches",
-                            PruneKind::Stash => "No stashes",
-                        })
-                        .into_any_element(),
-                );
-                continue;
-            }
-            for status in [
-                PruneStatus::Merged,
-                PruneStatus::Gone,
-                PruneStatus::Idle,
-                PruneStatus::Recent,
-            ] {
-                let of_status: Vec<usize> = of_kind
+            for kind in [PruneKind::Worktree, PruneKind::Branch, PruneKind::Stash] {
+                let of_kind: Vec<usize> = of_status
                     .iter()
                     .copied()
-                    .filter(|&k| list[k].status == status)
+                    .filter(|&k| list[k].kind == kind)
                     .collect();
-                if of_status.is_empty() {
+                if of_kind.is_empty() {
                     continue;
                 }
-                let title = match status {
-                    PruneStatus::Merged => "Merged",
-                    PruneStatus::Gone => "Gone from the remote",
-                    PruneStatus::Idle => "Idle",
-                    PruneStatus::Recent => "Recent",
+                let title = match kind {
+                    PruneKind::Worktree => "Worktrees, with their branches",
+                    PruneKind::Branch => "Branches",
+                    PruneKind::Stash => "Stashes",
                 };
                 rows.push(self.prune_header(
-                    (kind, Some(status)),
+                    (status, Some(kind)),
                     title.to_string(),
-                    of_status.len().to_string(),
+                    of_kind.len().to_string(),
                     false,
-                    of_status.clone(),
+                    of_kind.clone(),
                     theme,
                     cx,
                 ));
-                if self.prune_folds.contains(&(kind, Some(status))) {
+                if self.prune_folds.contains(&(status, Some(kind))) {
                     continue;
                 }
                 rows.extend(
-                    of_status
+                    of_kind
                         .into_iter()
                         .map(|k| self.prune_row(k, now, theme, cx)),
                 );
             }
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .py(px(2.))
+                    .text_xs()
+                    .italic()
+                    .text_color(theme.secondary)
+                    .child("Nothing looks stale: no merged, gone or idle worktrees, branches or stashes.")
+                    .into_any_element(),
+            );
         }
         let button = |id: &'static str, label: String| {
             div()
@@ -1228,6 +1262,7 @@ impl RepoView {
                     "Tick what goes. Worktrees go first, then their branches: merged ones as \
                  git checks them, others with their commits. Stashes are dropped.",
                 ))
+                .children(self.prune_idle_row(theme, cx))
                 .child(
                     div()
                         .id("prune-list")
@@ -2410,8 +2445,8 @@ fn menu_label(label: &popups::Label, hint: Option<String>, theme: &Theme) -> Any
     row.child(right).into_any_element()
 }
 
-/// A section of the prune dialog that folds: a kind, or a status in it.
-pub(super) type PruneFold = (PruneKind, Option<PruneStatus>);
+/// A section of the prune dialog that folds: a status, or a kind in it.
+pub(super) type PruneFold = (PruneStatus, Option<PruneKind>);
 
 /// What a stash says, as git words it less its lead: "WIP on main: 1a2b3c
 /// Fix it" reads "Fix it", "On main: try this" reads "try this".
@@ -2448,7 +2483,7 @@ pub(super) enum PruneKind {
 pub(super) enum PruneStatus {
     /// A channel has its work: safe to go.
     Merged,
-    /// Its remote branch, or for a stash its branch, is no more.
+    /// Its remote branch is no more.
     Gone,
     /// Left alone long.
     Idle,
@@ -2464,6 +2499,8 @@ pub(super) struct PruneItem {
     pub name: String,
     pub status: PruneStatus,
     pub on: bool,
+    /// When it was last worked on: its newest commit, or the stash made.
+    pub time: i64,
 }
 
 /// How long a prune is watched for its folders to go.
