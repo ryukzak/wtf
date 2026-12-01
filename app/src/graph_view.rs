@@ -865,12 +865,8 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         for &worktree in group {
             list_x[worktree] = Some(column + x);
             let node = &graph.nodes[worktree];
-            x += label_width(&worktree_label(node, WorktreeNames::Folder))
-                + AGE_WIDTH
-                + node
-                    .branch
-                    .as_deref()
-                    .map_or(0., |name| extras_width(graph, name));
+            // Its branch's standing shows on the branch's own label.
+            x += label_width(&worktree_label(node, WorktreeNames::Folder)) + AGE_WIDTH;
         }
         list = f32::max(list, x);
     }
@@ -1142,54 +1138,137 @@ fn branch_tag(
     filled: bool,
     theme: &Theme,
 ) -> gpui::Div {
-    let remote_only = graph
-        .branches
-        .iter()
-        .any(|branch| branch.name == name && branch.remote);
-    if remote_only {
-        return pill()
-            .pl(px(6.))
-            .border_1()
-            .border_dashed()
-            .border_color(color)
-            .text_color(theme.secondary)
-            .italic()
-            .child(shown.to_string());
+    BranchLook::of(graph, name).tag(shown, color, filled, theme)
+}
+
+/// What a branch's label shows besides its name, apart from the graph,
+/// so a preview can draw it later.
+#[derive(Clone)]
+struct BranchLook {
+    remote_only: bool,
+    remote: Option<Remote>,
+    faded: bool,
+    age: Option<String>,
+}
+
+impl BranchLook {
+    fn of(graph: &WorkflowGraph, name: &str) -> Self {
+        Self {
+            remote_only: graph
+                .branches
+                .iter()
+                .any(|branch| branch.name == name && branch.remote),
+            remote: remote_of(graph, name),
+            faded: stale_note(graph, name).is_some(),
+            age: idle_age(graph, name),
+        }
     }
-    let remote = remote_of(graph, name);
-    let faded = stale_note(graph, name).is_some();
-    // On a filled label, the cloud takes the label's text colour, to show.
-    let dot_color = match (faded, filled) {
-        (true, _) => theme.secondary,
-        (false, true) => theme.tag_head_text,
-        (false, false) => color,
+
+    fn tag(&self, shown: &str, color: Hsla, filled: bool, theme: &Theme) -> gpui::Div {
+        if self.remote_only {
+            return pill()
+                .pl(px(6.))
+                .border_1()
+                .border_dashed()
+                .border_color(color)
+                .text_color(theme.secondary)
+                .italic()
+                .child(shown.to_string());
+        }
+        let faded = self.faded;
+        // On a filled label, the cloud takes the label's text colour, to show.
+        let dot_color = match (faded, filled) {
+            (true, _) => theme.secondary,
+            (false, true) => theme.tag_head_text,
+            (false, false) => color,
+        };
+        let dot = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote_cloud(remote, dot_color, theme));
+        let counts = match &self.remote {
+            Some(Remote::Apart(counts)) => Some(
+                div()
+                    .ml(px(NOTE_GAP / 2.))
+                    .opacity(0.8)
+                    .child(counts.clone()),
+            ),
+            _ => None,
+        };
+        let age = self
+            .age
+            .as_ref()
+            .map(|age| div().ml(px(NOTE_GAP)).opacity(0.7).child(age.clone()));
+        let label = match faded {
+            false => tag(shown, color, filled, theme),
+            true => tag(shown, color.opacity(0.45), false, theme)
+                .italic()
+                .text_color(theme.secondary),
+        };
+        label
+            .when(self.remote == Some(Remote::Gone), |label| {
+                label.line_through()
+            })
+            .flex()
+            .items_center()
+            .children(dot)
+            .children(counts)
+            .children(age)
+    }
+}
+
+/// Whether worktree `w`'s branch has its label at its commits out of the
+/// graph's visible part, scrolled away.
+fn branch_out_of_sight(
+    graph: &WorkflowGraph,
+    layout: &Layout,
+    w: usize,
+    branch: &str,
+    scroll: &ScrollHandle,
+) -> bool {
+    let Some(&at) = graph.nodes[w]
+        .parents
+        .first()
+        .filter(|&&p| graph.nodes[p].refs.iter().any(|name| name == branch))
+    else {
+        return false;
     };
-    let dot = remote
-        .as_ref()
-        .and_then(|remote| remote_cloud(remote, dot_color, theme));
-    let counts = match &remote {
-        Some(Remote::Apart(counts)) => Some(
-            div()
-                .ml(px(NOTE_GAP / 2.))
-                .opacity(0.8)
-                .child(counts.clone()),
-        ),
-        _ => None,
-    };
-    let age = idle_age(graph, name).map(|age| div().ml(px(NOTE_GAP)).opacity(0.7).child(age));
-    let label = match faded {
-        false => tag(shown, color, filled, theme),
-        true => tag(shown, color.opacity(0.45), false, theme)
-            .italic()
-            .text_color(theme.secondary),
-    };
-    label
-        .when(remote == Some(Remote::Gone), |label| label.line_through())
-        .flex()
-        .items_center()
-        .children(dot)
-        .children(counts)
-        .children(age)
+    let view = scroll.bounds().size;
+    if view.width <= px(0.) {
+        return false;
+    }
+    let offset = scroll.offset();
+    let (left, top) = (-f32::from(offset.x), -f32::from(offset.y));
+    let (right, bottom) = (left + f32::from(view.width), top + f32::from(view.height));
+    let (_, at_end, y) = layout.nodes[at];
+    let start = at_end + style().dot / 2. + TAG_GAP;
+    let end = start + labels_width(graph, &graph.nodes[at]);
+    start < left || end > right || y < top || y > bottom
+}
+
+/// A branch's label shown on hovering its worktree, when the label itself
+/// is out of sight.
+#[derive(Clone)]
+struct BranchPreview {
+    name: String,
+    look: BranchLook,
+    color: Hsla,
+}
+
+impl Render for BranchPreview {
+    fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        div()
+            .p(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.separator)
+            .bg(theme.background)
+            .shadow_md()
+            .text_xs()
+            .whitespace_nowrap()
+            .child(self.look.tag(&self.name, self.color, true, &theme))
+    }
 }
 
 /// Room for a worktree's age after its name, as "12m".
@@ -1820,21 +1899,40 @@ pub fn render(
             .text_color(theme.secondary)
             .child(crate::repo_view::short_age(worktree.last_time, now))
             .tooltip(crate::repo_view::time_tip(worktree.last_time));
+        let branch = worktree.branch.as_deref().unwrap_or_default();
         let tags: Vec<AnyElement> = worktree
             .refs
             .first()
             .map(|name| {
-                let branch = worktree.branch.as_deref();
-                // The folder's name, with its branch's standing.
-                let tag = branch_tag(
-                    graph,
-                    branch.unwrap_or_default(),
-                    &label,
-                    color,
-                    true,
-                    theme,
-                );
-                menu_label(tag, name, worktree_target(graph, w), w, None, false, cx)
+                // The folder's name. Its branch's standing, the cloud, shows
+                // on the branch's own label; a worktree left behind fades,
+                // but never the main one.
+                let left = !main && stale_note(graph, branch).is_some();
+                let gone = left && remote_of(graph, branch) == Some(Remote::Gone);
+                let tag = match left {
+                    false => tag(&label, color, true, theme),
+                    true => tag(&label, color.opacity(0.45), false, theme)
+                        .italic()
+                        .text_color(theme.secondary),
+                }
+                .when(gone, |tag| tag.line_through());
+                let label = menu_label(tag, name, worktree_target(graph, w), w, None, false, cx);
+                // The branch's label out of sight shows on hovering this one.
+                match branch_out_of_sight(graph, layout, w, branch, scroll) {
+                    true => {
+                        let preview = BranchPreview {
+                            name: branch.to_string(),
+                            look: BranchLook::of(graph, branch),
+                            color,
+                        };
+                        div()
+                            .id(("worktree-branch", w))
+                            .tooltip(move |_, cx| cx.new(|_| preview.clone()).into())
+                            .child(label)
+                            .into_any_element()
+                    }
+                    false => label,
+                }
             })
             .into_iter()
             .collect();
@@ -2907,12 +3005,8 @@ mod tests {
                         [start - s, y - s, end + s, y + s],
                     ));
                 }
-                let width = label_width(&worktree_label(node, WorktreeNames::Folder))
-                    - LABEL_SPACING
-                    + node
-                        .branch
-                        .as_deref()
-                        .map_or(0., |name| extras_width(graph, name));
+                let width =
+                    label_width(&worktree_label(node, WorktreeNames::Folder)) - LABEL_SPACING;
                 let t = TAG_HEIGHT / 2.;
                 boxes.push((
                     format!("list tag {}", name(node)),
