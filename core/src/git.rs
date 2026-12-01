@@ -191,7 +191,13 @@ pub(crate) fn run_with_env<S: AsRef<OsStr>>(
         }
     };
     if !output.status.success() {
-        let mut error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // What it printed to both: a hook's checks often go to stdout.
+        let mut error = [&output.stdout, &output.stderr]
+            .iter()
+            .map(|out| String::from_utf8_lossy(out).trim().to_string())
+            .filter(|out| !out.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         // `git config --get…` exits with 1 and says nothing when the key
         // isn't set: an answer, not a failure, so the log shows it as one.
         // Callers still get an error, which is how they learn it's unset.
@@ -500,13 +506,17 @@ pub fn stash_files(
 }
 
 /// Commits what is staged, with the message as typed; amending rewrites the
-/// latest commit with them instead.
-pub fn commit(path: &str, message: &str, amend: bool) -> Result<(), CoreError> {
-    let args: &[&str] = match amend {
-        true => &["commit", "--amend", "--allow-empty", "-F", "-"],
-        false => &["commit", "-F", "-"],
+/// latest commit with them instead. `no_verify` skips the commit hooks.
+pub fn commit(path: &str, message: &str, amend: bool, no_verify: bool) -> Result<(), CoreError> {
+    let mut args = match amend {
+        true => vec!["commit", "--amend", "--allow-empty"],
+        false => vec!["commit"],
     };
-    run_with_input(path, args, message).map(drop)
+    if no_verify {
+        args.push("--no-verify");
+    }
+    args.extend(["-F", "-"]);
+    run_with_input(path, &args, message).map(drop)
 }
 
 /// The full message of a worktree's latest commit.
@@ -960,6 +970,32 @@ mod tests {
         assert!(entry(key).ok);
         assert!(entry(key).output.is_empty());
         assert!(!entry("--bogus-option").ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failing_hook_says_what_it_printed_and_can_be_skipped() {
+        let dir = std::env::temp_dir().join(format!("wtf-commit-hook-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        run(path, &["init", "--quiet"]).unwrap();
+        run(path, &["config", "user.name", "T"]).unwrap();
+        run(path, &["config", "user.email", "t@example.com"]).unwrap();
+        let hook = dir.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho lint on stdout\necho failed on stderr >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        run(path, &["add", "a.txt"]).unwrap();
+        let CoreError::Failed { message } = commit(path, "A", false, false).unwrap_err();
+        assert!(message.contains("lint on stdout"), "{message}");
+        assert!(message.contains("failed on stderr"), "{message}");
+        commit(path, "A", false, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 

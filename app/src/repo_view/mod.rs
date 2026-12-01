@@ -229,6 +229,8 @@ struct CommitDraft {
     typing_run: bool,
     /// The commit rewrites the worktree's latest commit instead.
     amend: bool,
+    /// The commit skips the commit hooks: `--no-verify`.
+    no_verify: bool,
     /// The model is writing a message for an empty box, and whether a
     /// commit waits for it.
     writing_message: bool,

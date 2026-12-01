@@ -9,6 +9,7 @@ impl RepoView {
             .worktree_split
             .is_some_and(|split| split < self.files.len());
         let amend = self.draft.amend;
+        let no_verify = self.draft.no_verify;
         // With no message typed, the commit waits for the model to write one
         // from what is staged.
         if message.is_empty() && staged && !amend && preferences::summaries() {
@@ -28,7 +29,7 @@ impl RepoView {
         let worktree = path.clone();
         let run = cx
             .background_executor()
-            .spawn(async move { wtf_core::commit(&path, &message, amend) });
+            .spawn(async move { wtf_core::commit(&path, &message, amend, no_verify) });
         cx.spawn(async move |this, cx| {
             let result = run.await;
             this.update(cx, |this, cx| {
@@ -43,6 +44,11 @@ impl RepoView {
                         }
                         false => drop(this.drafts.remove(&worktree)),
                     }
+                }
+                // A failed commit, a hook's checks most often, opens the
+                // terminal, where what it printed shows in full.
+                if result.is_err() {
+                    this.terminal.update(cx, |terminal, _| terminal.open = true);
                 }
                 this.after_change(result, cx);
             })
@@ -624,30 +630,66 @@ impl RepoView {
                             .text_xs()
                             .child(
                                 div()
-                                    .id("amend")
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_amend(cx)))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(12.))
-                                            .rounded(px(3.))
-                                            .border_1()
-                                            .border_color(theme.secondary)
-                                            .when(self.draft.amend, |check| {
-                                                check
-                                                    .bg(theme.accent)
-                                                    .border_color(theme.accent)
-                                                    .text_color(theme.tag_head_text)
-                                                    .child("✓")
-                                            }),
-                                    )
-                                    .child("Amend"),
+                                    .gap(px(10.))
+                                .child(
+                                    div()
+                                        .id("amend")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_amend(cx)))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(12.))
+                                                .rounded(px(3.))
+                                                .border_1()
+                                                .border_color(theme.secondary)
+                                                .when(self.draft.amend, |check| {
+                                                    check
+                                                        .bg(theme.accent)
+                                                        .border_color(theme.accent)
+                                                        .text_color(theme.tag_head_text)
+                                                        .child("✓")
+                                                }),
+                                        )
+                                        .child("Amend"),
+                                )
+                                .child(
+                                    div()
+                                        .id("no-verify")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.draft.no_verify = !this.draft.no_verify;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(12.))
+                                                .rounded(px(3.))
+                                                .border_1()
+                                                .border_color(theme.secondary)
+                                                .when(self.draft.no_verify, |check| {
+                                                    check
+                                                        .bg(theme.accent)
+                                                        .border_color(theme.accent)
+                                                        .text_color(theme.tag_head_text)
+                                                        .child("✓")
+                                                }),
+                                        )
+                                        .child("No verify"),
+                                )
                             )
                             // Puts all the changes, untracked files too,
                             // aside in a stash, named by the message box when

@@ -1942,7 +1942,13 @@ mod tests {
         // Commits run with the user's identity; the test repository has its own.
         fixture.git(".", &["config", "user.name", "Test"]);
         fixture.git(".", &["config", "user.email", "test@example.invalid"]);
-        crate::commit(&path, "Add the second line\n\nAnd a new file.", false).unwrap();
+        crate::commit(
+            &path,
+            "Add the second line\n\nAnd a new file.",
+            false,
+            false,
+        )
+        .unwrap();
         let status = crate::worktree_status(&path).unwrap();
         assert!(status.staged.is_empty() && status.unstaged.is_empty());
         let message = fixture.git(".", &["log", "-1", "--format=%B"]);
@@ -1964,7 +1970,7 @@ mod tests {
 
         // Amending takes the staged change into the latest commit.
         assert_eq!(crate::head_message(&path).unwrap(), "Second line, reworded");
-        crate::commit(&path, "Three lines", true).unwrap();
+        crate::commit(&path, "Three lines", true, false).unwrap();
         assert!(crate::worktree_status(&path).unwrap().staged.is_empty());
         assert_eq!(fixture.git(".", &["rev-list", "--count", "HEAD"]), "2");
         assert_eq!(crate::head_message(&path).unwrap(), "Three lines");
