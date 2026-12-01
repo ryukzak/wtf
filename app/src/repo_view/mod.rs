@@ -2644,7 +2644,8 @@ impl RepoView {
             })
     }
 
-    /// The panels open, by name, for the session to bring back.
+    /// The panels open and the modes away from their defaults, by name,
+    /// for the session to bring back.
     pub fn open_panels(&self, cx: &gpui::App) -> Vec<String> {
         // A plan brings its panel back itself, from where it is saved.
         let side = self.side_panel.and_then(|panel| match panel {
@@ -2653,19 +2654,43 @@ impl RepoView {
             SidePanel::Plan => None,
         });
         let console = self.console_open(cx).then_some("console");
+        let snapshot = self.snapshot_mode.then_some("snapshot");
+        let structural = (self.diff_mode == DiffMode::Structural).then_some("structural");
+        let wrap = match self.wrap {
+            WrapMode::Wrap => Some("wrap"),
+            WrapMode::Auto => None,
+            WrapMode::NoWrap => Some("nowrap"),
+        };
+        let unified = self.unified.map(|one| match one {
+            true => "one-column",
+            false => "split",
+        });
         side.into_iter()
             .chain(console)
+            .chain(snapshot)
+            .chain(structural)
+            .chain(wrap)
+            .chain(unified)
             .map(str::to_string)
             .collect()
     }
 
-    /// Opens the panels a session saved, by name.
+    /// Opens the panels and sets the modes a session saved, by name.
     pub fn restore_panels(&mut self, panels: &[String], cx: &mut Context<Self>) {
         for panel in panels {
             match panel.as_str() {
                 "attention" => self.side_panel = Some(SidePanel::Attention),
                 "files" => self.side_panel = Some(SidePanel::Files),
                 "console" => self.terminal.update(cx, |terminal, _| terminal.open = true),
+                "snapshot" => {
+                    self.snapshot_mode = true;
+                    self.side_panel = Some(SidePanel::Files);
+                }
+                "structural" => self.diff_mode = DiffMode::Structural,
+                "wrap" => self.wrap = WrapMode::Wrap,
+                "nowrap" => self.wrap = WrapMode::NoWrap,
+                "one-column" => self.unified = Some(true),
+                "split" => self.unified = Some(false),
                 _ => {}
             }
         }
