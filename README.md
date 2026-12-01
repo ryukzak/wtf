@@ -6,7 +6,7 @@ A native macOS Git client for reviewing what your AI agents did: worktrees and b
 
 **Today**: writing code is easy. Thinking is still hard. So we can think behind: choose the best code from several options, throw away what we don't like, and steer the flow of code. Time spent on a prototype doesn't matter, because it's easy to redo.
 
-The tool's purpose: understand what our agents did and why, change direction on the fly, and find the fairway.
+When several agents work in parallel, the question is no longer "what changed in this file?" but "what is happening across all my worktrees?" Traditional git clients answer the first question. wtf is built for the second: it treats the worktree, not the file, as the unit of work, so you can understand what each agent did and why, change direction on the fly, and find the fairway.
 
 Sources of ideas:
 
