@@ -24,7 +24,8 @@ mod workspace;
 use gpui::{App, Application, KeyBinding};
 
 use crate::menus::{
-    About, CheckTools, Hide, HideOthers, InstallCommand, NewWindow, OpenSettings, Quit, ShowAll,
+    About, ActualSizeText, BiggerText, CheckTools, Hide, HideOthers, InstallCommand, NewWindow,
+    OpenSettings, Quit, ShowAll, SmallerText,
 };
 use crate::workspace::{
     ClearRecent, CloseTab, CloseWindow, NewTab, NextTab, OpenPath, PreviousTab, ReopenClosedTab,
@@ -70,6 +71,9 @@ fn main() {
         // be read for the repository in front.
         cx.on_action(|_: &OpenSettings, cx| cx.defer(preferences::open));
         cx.on_action(|_: &About, cx| about::open(cx));
+        cx.on_action(|_: &BiggerText, cx| preferences::step_code_size(1., cx));
+        cx.on_action(|_: &SmallerText, cx| preferences::step_code_size(-1., cx));
+        cx.on_action(|_: &ActualSizeText, cx| preferences::reset_code_size(cx));
         cx.on_action(|_: &CheckTools, cx| tools::open(cx));
         cx.on_action(|_: &InstallCommand, cx| cli::install(cx));
         cx.on_action(|_: &Hide, cx| cx.hide());
@@ -83,6 +87,10 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-=", BiggerText, None),
+            KeyBinding::new("cmd-+", BiggerText, None),
+            KeyBinding::new("cmd--", SmallerText, None),
+            KeyBinding::new("cmd-0", ActualSizeText, None),
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("alt-cmd-h", HideOthers, None),
             KeyBinding::new("cmd-o", OpenRepository, None),

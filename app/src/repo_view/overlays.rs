@@ -1833,24 +1833,29 @@ impl RepoView {
     }
 
     /// The worktree with the branch of commit `id` checked out, where its
-    /// files are on disk, as that worktree has them now.
+    /// files are on disk, as that worktree has them now: one whose branch
+    /// ends at the commit's node, else one growing straight from it.
     fn worktree_of_commit(&self, id: &str) -> Option<String> {
-        let branch = self
-            .graph
-            .nodes
+        let nodes = &self.graph.nodes;
+        let at = nodes
             .iter()
-            .find(|node| node.commits.iter().any(|commit| commit.id == id))?
-            .branch
-            .as_deref()?;
-        self.graph.nodes.iter().find_map(|node| match &node.tip {
-            Revision::Worktree(path)
-                if node.kind == wtf_core::NodeKind::Uncommitted
-                    && node.branch.as_deref() == Some(branch) =>
-            {
-                Some(path.clone())
-            }
-            _ => None,
-        })
+            .position(|node| node.commits.iter().any(|commit| commit.id == id))?;
+        let worktrees = || {
+            nodes.iter().filter_map(|node| match &node.tip {
+                Revision::Worktree(path) if node.kind == wtf_core::NodeKind::Uncommitted => {
+                    Some((node, path))
+                }
+                _ => None,
+            })
+        };
+        let named = worktrees().find(|(node, _)| {
+            node.branch
+                .as_ref()
+                .is_some_and(|branch| nodes[at].refs.contains(branch))
+        });
+        named
+            .or_else(|| worktrees().find(|(node, _)| node.parents.contains(&at)))
+            .map(|(_, path)| path.clone())
     }
 
     fn file_command(&mut self, name: &str, path: &str, command: Command, cx: &mut Context<Self>) {

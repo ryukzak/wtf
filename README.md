@@ -94,6 +94,7 @@ To open repositories from a terminal, choose **wtf › Install 'wtf' Command…*
 | ⇧⌘[, ⇧⌘]    | Previous or next tab (⌥⌘←, ⌥⌘→ and ⌃⇧⇥, ⌃⇥ too)                         |
 | ⇧⌘N         | New window                                                              |
 | ⌘O          | Open a repository                                                       |
+| ⌘+ / ⌘- / ⌘0 | Bigger, smaller, actual size code text: diffs, the commit message      |
 | ⌘,          | Settings                                                                |
 
 ## Development

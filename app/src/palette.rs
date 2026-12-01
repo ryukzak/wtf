@@ -3,8 +3,8 @@ use wtf_core::Scope;
 
 use crate::goto::{Entry, Kind};
 use crate::menus::{
-    About, AllAuthors, NewWindow, OpenSettings, ResetBranches, SetScope, ToggleAttentionPanel,
-    ToggleRemotes, ToggleTags,
+    About, ActualSizeText, AllAuthors, BiggerText, NewWindow, OpenSettings, ResetBranches,
+    SetScope, SmallerText, ToggleAttentionPanel, ToggleRemotes, ToggleTags,
 };
 use crate::repo_view::{
     Fetch, Find, GoTo, ManageRemotes, OpenRepository, OpenWorktreeWith, Prune, PruneRemotes,
@@ -60,6 +60,9 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Reopen Closed Tab", Box::new(ReopenClosedTab)),
         ("Next Tab", Box::new(NextTab)),
         ("Previous Tab", Box::new(PreviousTab)),
+        ("Bigger Text", Box::new(BiggerText)),
+        ("Smaller Text", Box::new(SmallerText)),
+        ("Actual Size Text", Box::new(ActualSizeText)),
         ("Settings…", Box::new(OpenSettings)),
         ("About wtf", Box::new(About)),
     ]

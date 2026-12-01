@@ -21,26 +21,28 @@ pub(super) enum SearchRow {
     Line(String, u32, String),
 }
 
-/// The search's rows: files whose path has `query`, those whose name has it
-/// first; then the lines found, under their files.
+/// The search's rows: files whose path has every word of `query`, in any
+/// order; then the lines found, under their files. Files whose name has
+/// more of the words come first, then those with the words as typed, in
+/// that order, then shorter paths.
 pub(super) fn search_rows(
     files: &[String],
     query: &str,
     found: Option<&[wtf_core::Found]>,
 ) -> Vec<SearchRow> {
     let query = query.trim().to_lowercase();
-    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let mut named: Vec<&String> = files
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut named: Vec<(_, &String)> = files
         .iter()
-        .filter(|path| path.to_lowercase().contains(&query))
+        .filter_map(|path| Some((path_rank(path, &query, &words)?, path)))
         .collect();
-    named.sort_by_key(|path| (!name(path).contains(&query), path.len()));
+    named.sort_by_key(|(rank, path)| (*rank, path.len()));
     let mut rows = vec![SearchRow::Header("Files", Some(named.len()))];
     rows.extend(
         named
             .into_iter()
             .take(MAX_NAMED)
-            .map(|path| SearchRow::File(path.clone())),
+            .map(|(_, path)| SearchRow::File(path.clone())),
     );
     if query.chars().count() < MIN_TEXT_QUERY {
         return rows;
@@ -59,6 +61,28 @@ pub(super) fn search_rows(
         ));
     }
     rows
+}
+
+/// How well a path matches, lower is better: the words its name lacks,
+/// then whether it lacks the query as typed, then the words in another
+/// order; `None` when the path lacks a word.
+fn path_rank(path: &str, query: &str, words: &[&str]) -> Option<(usize, bool, bool)> {
+    let path = path.to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    if !words.iter().all(|word| path.contains(word)) {
+        return None;
+    }
+    // The words found one after another, as typed.
+    let mut rest = path.as_str();
+    let in_order = words.iter().all(|word| match rest.find(word) {
+        Some(at) => {
+            rest = &rest[at + word.len()..];
+            true
+        }
+        None => false,
+    });
+    let missing = words.iter().filter(|word| !name.contains(**word)).count();
+    Some((missing, !path.contains(query), !in_order))
 }
 
 impl RepoView {
@@ -285,6 +309,36 @@ mod tests {
         assert_eq!(
             search_rows(&files, "re", None).last(),
             Some(&SearchRow::Header("Text", None))
+        );
+    }
+
+    #[test]
+    fn words_match_in_any_order_as_typed_first() {
+        let files = [
+            "src/proto/inbox/x.rs",
+            "a/box_proto.rs",
+            "a/proto_box.rs",
+            "proto/other.rs",
+        ]
+        .map(String::from);
+        let names = |query| {
+            search_rows(&files, query, None)
+                .into_iter()
+                .filter_map(|row| match row {
+                    SearchRow::File(path) => Some(path),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Names with both words first, the order typed before the other;
+        // then the folders that have them.
+        assert_eq!(
+            names("proto box"),
+            ["a/proto_box.rs", "a/box_proto.rs", "src/proto/inbox/x.rs"]
+        );
+        assert_eq!(
+            names("box proto"),
+            ["a/box_proto.rs", "a/proto_box.rs", "src/proto/inbox/x.rs"]
         );
     }
 }

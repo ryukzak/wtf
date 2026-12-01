@@ -451,6 +451,8 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let focused = self.commit_focus.is_focused(window);
+        // The message grows and shrinks with the code text, ⌘+ and ⌘-.
+        let message_size = preferences::ui_size() * preferences::code_zoom();
         let staged = self
             .worktree_split
             .map_or(0, |split| self.files.len().saturating_sub(split));
@@ -496,8 +498,9 @@ impl RepoView {
                             .min_w_0()
                             // Four lines high whatever it holds, so the view
                             // under it stays put; a longer message scrolls.
-                            .h(px(4. * MESSAGE_LINE * preferences::ui_size() + 14.))
-                            .line_height(rems(MESSAGE_LINE))
+                            .h(px(4. * MESSAGE_LINE * message_size + 14.))
+                            .text_size(px(message_size))
+                            .line_height(px(MESSAGE_LINE * message_size))
                             .overflow_y_scroll()
                             .track_scroll(&self.message_scroll)
                             .p(px(6.))

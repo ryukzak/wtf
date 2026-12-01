@@ -1676,6 +1676,15 @@ mod tests {
             ["new.txt"]
         );
         assert!(crate::snapshot_grep(&path, &worktree, "nothing").is_empty());
+        // A line has every word, in any order.
+        std::fs::write(format!("{path}/words.txt"), "box of Proto\nproto only\n").unwrap();
+        for query in ["proto box", "box  proto"] {
+            let found = crate::snapshot_grep(&path, &worktree, query);
+            assert_eq!(
+                found.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(),
+                ["box of Proto"]
+            );
+        }
     }
 
     #[test]

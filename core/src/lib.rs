@@ -476,23 +476,29 @@ pub struct Found {
 const MAX_FOUND: usize = 300;
 const MAX_FOUND_IN_FILE: &str = "--max-count=20";
 
-/// The lines holding `query`, ignoring case, in the repository as it is at
+/// The lines holding every word of `query`, in any order, ignoring case, in the repository as it is at
 /// `revision`: a commit's tree, or a worktree's files, new ones too but not
 /// ignored ones. Binary files are left out. Read quietly, with the refresh
 /// commands.
 pub fn snapshot_grep(repo: &str, revision: &Revision, query: &str) -> Vec<Found> {
-    let base = ["grep", "-n", "-I", "-i", "-F", "-z", MAX_FOUND_IN_FILE];
+    let mut base = vec!["grep", "-n", "-I", "-i", "-F", "-z", MAX_FOUND_IN_FILE];
+    if let Revision::Worktree(_) = revision {
+        base.push("--untracked");
+    }
+    // A line with every word, in any order.
+    for (i, word) in query.split_whitespace().enumerate() {
+        if i > 0 {
+            base.push("--and");
+        }
+        base.extend(["-e", word]);
+    }
     let output = console::as_refresh(|| match revision {
         Revision::Commit(id) => {
-            let mut args = base.to_vec();
-            args.extend(["-e", query, id.as_str()]);
+            let mut args = base.clone();
+            args.push(id.as_str());
             git::run(repo, &args)
         }
-        Revision::Worktree(path) => {
-            let mut args = base.to_vec();
-            args.extend(["--untracked", "-e", query]);
-            git::run(path, &args)
-        }
+        Revision::Worktree(path) => git::run(path, &base),
     });
     // git grep fails when it finds nothing.
     let Ok(output) = output else {

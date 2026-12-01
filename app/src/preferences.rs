@@ -161,6 +161,29 @@ pub fn code_size() -> f32 {
     read().code_size
 }
 
+/// Makes the code text, in diffs, the commit message and terminals, a
+/// point bigger or smaller, within what Settings offers; saved.
+pub fn step_code_size(points: f32, cx: &mut App) {
+    change(
+        |settings| settings.code_size = (settings.code_size + points).round(),
+        cx,
+    );
+}
+
+/// How far the code text is from its default size, 1 at it: the commit
+/// message follows it.
+pub fn code_zoom() -> f32 {
+    read().code_size / Settings::default().code_size
+}
+
+/// Puts the code text back at its default size.
+pub fn reset_code_size(cx: &mut App) {
+    change(
+        |settings| settings.code_size = Settings::default().code_size,
+        cx,
+    );
+}
+
 /// The height of a line of code, such as a diff row, in points.
 pub fn code_line_height() -> f32 {
     let settings = read();

@@ -29,7 +29,10 @@ actions!(
         ResetBranches,
         ToggleRemotes,
         ToggleTags,
-        ToggleAttentionPanel
+        ToggleAttentionPanel,
+        BiggerText,
+        SmallerText,
+        ActualSizeText
     ]
 );
 
@@ -302,6 +305,10 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
                     name: "Sort Worktrees".into(),
                     items: orders,
                 }),
+                MenuItem::separator(),
+                MenuItem::action("Bigger Text", BiggerText),
+                MenuItem::action("Smaller Text", SmallerText),
+                MenuItem::action("Actual Size", ActualSizeText),
                 MenuItem::separator(),
                 MenuItem::action("Go To…", GoTo),
                 MenuItem::action("Command Palette…", CommandPalette),
