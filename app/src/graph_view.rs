@@ -1471,12 +1471,6 @@ pub fn render(
             },
         });
     }
-    // The current worktree's branch, whose label has its bar as the
-    // worktree's name in the list does.
-    let picked_branches: Vec<&str> = current
-        .and_then(|w| graph.nodes[w].branch.as_deref())
-        .into_iter()
-        .collect();
     // Hovering a line pairs a local branch with its remote one: both
     // labels are ringed, wherever they are.
     let paired: Vec<String> = hovered
@@ -1693,7 +1687,6 @@ pub fn render(
             if let Some(name) = own_row_branch(graph, &layout.detached, i) {
                 let target = label_target(graph, name, String::new());
                 let tag = branch_tag(graph, name, name, color, true, theme);
-                let tag = with_current_lines(tag, picked_branches.contains(&name), theme);
                 let tag = with_pair(tag, graph, name, &paired, theme);
                 content = content.child(
                     div()
@@ -1736,7 +1729,6 @@ pub fn render(
                 // the worktree list is.
                 let checked_out = matches!(target, Target::Worktree { .. });
                 let tag = branch_tag(graph, name, name, color, checked_out, theme);
-                let tag = with_current_lines(tag, picked_branches.contains(&name.as_str()), theme);
                 let tag = with_pair(tag, graph, name, &paired, theme);
                 menu_label(tag, name, target, i, true, cx)
             })
@@ -2370,7 +2362,7 @@ fn with_pair(
     label.relative().child(ring).children(note)
 }
 
-/// The lines marking the current worktree's labels, in the text's color, above
+/// The lines marking the current worktree's name in the list, in the text's color, above
 /// and below a label and outside its room: the label keeps its place, and
 /// nothing on its row, a commit's frame or a rail, runs into them.
 fn current_lines(theme: &Theme) -> [gpui::Div; 2] {
@@ -2387,18 +2379,6 @@ fn current_lines(theme: &Theme) -> [gpui::Div; 2] {
 }
 
 /// A label with the current worktree's lines above and below, when `on`.
-fn with_current_lines(label: gpui::Div, on: bool, theme: &Theme) -> gpui::Div {
-    match on {
-        true => div()
-            .relative()
-            .flex()
-            .items_center()
-            .children(current_lines(theme))
-            .child(label),
-        false => label,
-    }
-}
-
 /// A label's shape, as git tags, stashes and branches share it.
 fn pill() -> gpui::Div {
     div()
