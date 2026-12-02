@@ -27,6 +27,7 @@ impl RepoView {
             self.forecast_picks(false, picks, cx);
         }
         self.context_menu = Some((target, position));
+        self.context_submenu = None;
         cx.notify();
     }
 
@@ -84,6 +85,7 @@ impl RepoView {
         let ids = picks.iter().map(|(id, _)| id.clone()).collect();
         self.forecast_picks(true, ids, cx);
         self.context_menu = Some((Target::PickBranches { commits: picks }, position));
+        self.context_submenu = None;
         cx.notify();
     }
 
@@ -279,7 +281,7 @@ impl RepoView {
                     copy(firsts.join("\n"), cx)
                 }
             }
-            Command::Title => {}
+            Command::Title | Command::Submenu(_) => {}
             // Changes to history: at once when clean, else into the plan.
             Command::DropCommits => self.history_action(HistoryAction::Drop(picks), cx),
             Command::Squash => self.history_action(HistoryAction::Squash(picks), cx),
@@ -1990,25 +1992,29 @@ impl RepoView {
     pub(super) fn context_menu_view(
         &self,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (target, position) = self.context_menu.as_ref()?;
         let main = self.graph.main.as_str();
-        let mut menu = div()
-            .id("context-menu")
-            // A click on an item stays in the menu, off what is under it.
-            .occlude()
-            .flex()
-            .flex_col()
-            .min_w(px(200.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .map(|panel| floating(panel, theme))
-            .text_sm()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }));
+        // A menu taller than the window scrolls.
+        let tallest = window.viewport_size().height - px(16.);
+        let panel = |id: &'static str| {
+            div()
+                .id(id)
+                // A click on an item stays in the menu, off what is under it.
+                .occlude()
+                .flex()
+                .flex_col()
+                .min_w(px(200.))
+                .max_h(tallest)
+                .overflow_y_scroll()
+                .py(px(4.))
+                .rounded(px(6.))
+                .map(|panel| floating(panel, theme))
+                .text_sm()
+        };
+        let mut menu = panel("context-menu");
         let name = popups::attention_name(target);
         let shown = self
             .graph
@@ -2059,10 +2065,8 @@ impl RepoView {
             };
             items.insert(at, Some((Command::ToggleChannel, label)));
         }
-        // What a cherry-pick would do there, once worked out.
-        let pick_hint = |pick: Option<&PickPlace>| {
-            pick.map(|pick| pick.hint.clone().unwrap_or_else(|| "…".to_string()))
-        };
+        // Long runs into each worktree open beside the menu.
+        let (items, runs) = popups::fold_worktrees(items, popups::MENU_WORKTREES);
         for (k, item) in items.into_iter().enumerate() {
             menu = match item {
                 None => menu.child(div().h(px(1.)).my(px(4.)).bg(theme.separator)),
@@ -2076,42 +2080,99 @@ impl RepoView {
                         .text_color(theme.secondary)
                         .child(label.text.to_uppercase()),
                 ),
-                // Greyed, it says why it cannot be done, and does nothing.
-                Some((_, label)) if label.disabled => menu.child(
-                    div()
-                        .id(("context-item", k))
-                        .px(px(12.))
-                        .py(px(3.))
-                        .opacity(0.45)
-                        .child(menu_label(&label, None, theme)),
-                ),
-                Some((command, label)) => menu.child(
-                    div()
-                        .id(("context-item", k))
-                        .px(px(12.))
-                        .py(px(3.))
-                        .hover(|item| item.bg(theme.selection))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.run_command(command, window, cx)
-                        }))
-                        .child(menu_label(
-                            &label,
-                            match command {
-                                Command::CherryPick(k) => pick_hint(self.pick_places.get(k)),
-                                Command::CherryPickOnto(k) => pick_hint(self.pick_branches.get(k)),
-                                _ => copy_hint(target, command),
-                            },
-                            theme,
-                        )),
-                ),
+                Some((command, label)) => {
+                    menu.child(self.context_item(k, command, &label, target, theme, cx))
+                }
             };
         }
+        let submenu = self
+            .context_submenu
+            .and_then(|open| Some((open, runs.get(open)?)))
+            .map(|(open, run)| {
+                let mut sub = panel("context-submenu");
+                for (k, (command, label)) in run.iter().enumerate() {
+                    let k = 1000 * (open + 1) + k;
+                    sub = sub.child(self.context_item(k, *command, label, target, theme, cx));
+                }
+                sub
+            });
+        // Both columns are the menu: a click outside them closes it.
+        let menu = div()
+            .flex()
+            .items_start()
+            .gap(px(2.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                this.context_submenu = None;
+                cx.notify();
+            }))
+            .child(menu)
+            .children(submenu);
         Some(
             deferred(anchored().position(*position).snap_to_window().child(menu))
                 .with_priority(1)
                 .into_any_element(),
         )
+    }
+
+    /// One of the context menu's items, the `k`-th: greyed when it cannot
+    /// be done; one that folds a run opens it beside the menu.
+    fn context_item(
+        &self,
+        k: usize,
+        command: Command,
+        label: &popups::Label,
+        target: &Target,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = div().id(("context-item", k)).px(px(12.)).py(px(3.));
+        // Greyed, it says why it cannot be done, and does nothing.
+        if label.disabled {
+            return item
+                .opacity(0.45)
+                .child(menu_label(label, None, theme))
+                .into_any_element();
+        }
+        // What a cherry-pick would do there, once worked out.
+        let pick_hint = |pick: Option<&PickPlace>| {
+            pick.map(|pick| pick.hint.clone().unwrap_or_else(|| "…".to_string()))
+        };
+        let hint = match command {
+            Command::CherryPick(k) => pick_hint(self.pick_places.get(k)),
+            Command::CherryPickOnto(k) => pick_hint(self.pick_branches.get(k)),
+            Command::Submenu(_) => Some("›".to_string()),
+            _ => copy_hint(target, command),
+        };
+        let open = match command {
+            Command::Submenu(run) => Some(run),
+            _ => None,
+        };
+        let opened = open.is_some() && self.context_submenu == open;
+        item.hover(|item| item.bg(theme.selection))
+            .when(opened, |item| item.bg(theme.selection))
+            .cursor_pointer()
+            // In the menu itself, the pointer opens a run or leaves it.
+            .when(k < 1000, |item| {
+                item.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered && this.context_submenu != open {
+                        this.context_submenu = open;
+                        cx.notify();
+                    }
+                }))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| match open {
+                Some(_) => {
+                    this.context_submenu = open;
+                    cx.notify();
+                }
+                None => {
+                    this.context_submenu = None;
+                    this.run_command(command, window, cx)
+                }
+            }))
+            .child(menu_label(label, hint, theme))
+            .into_any_element()
     }
 
     pub(super) fn prompt_view(
@@ -2473,10 +2534,11 @@ fn menu_label(label: &popups::Label, hint: Option<String>, theme: &Theme) -> Any
     } else {
         theme.foreground
     };
+    // In a submenu of worktrees an item is its worktree alone, on the left.
     let row = div()
         .flex()
         .items_center()
-        .justify_between()
+        .when(!label.text.is_empty(), |row| row.justify_between())
         .gap(px(24.))
         .whitespace_nowrap()
         .child(div().text_color(color).child(label.text.clone()));

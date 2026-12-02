@@ -152,6 +152,8 @@ pub enum Command {
     CopyMessages,
     /// The menu's title line, which does nothing.
     Title,
+    /// Opens the k-th of the menu's folded runs, beside it.
+    Submenu(usize),
     /// Changes to the history the menu's commits are in.
     Reword,
     Edit,
@@ -265,6 +267,64 @@ fn danger(command: Command, text: impl Into<String>) -> (Command, Label) {
     let (command, mut label) = at(command, text, None);
     label.danger = true;
     (command, label)
+}
+
+/// How many worktrees a menu lists one by one; more fold into a submenu.
+pub const MENU_WORKTREES: usize = 5;
+
+/// What a run of items into each worktree does, so a long one folds into
+/// one item: checking out, or cherry-picking.
+fn worktree_run(command: &Command) -> Option<u8> {
+    match command {
+        Command::CheckoutIn(_) | Command::SelectWorktree(_) => Some(0),
+        Command::CherryPick(_) => Some(1),
+        _ => None,
+    }
+}
+
+/// The menu with each run of more than `limit` items into worktrees folded
+/// into one item, named for what they do, that opens them beside it; and
+/// the runs folded, their items naming only the worktree.
+pub fn fold_worktrees(items: Vec<Item>, limit: usize) -> (Vec<Item>, Vec<Vec<(Command, Label)>>) {
+    let mut folded: Vec<Item> = Vec::new();
+    let mut runs: Vec<Vec<(Command, Label)>> = Vec::new();
+    let mut run: Vec<(Command, Label)> = Vec::new();
+    let flush = |run: &mut Vec<(Command, Label)>,
+                 folded: &mut Vec<Item>,
+                 runs: &mut Vec<Vec<(Command, Label)>>| {
+        if run.len() <= limit {
+            folded.extend(run.drain(..).map(Some));
+            return;
+        }
+        let name = match worktree_run(&run[0].0) {
+            Some(0) => "Checkout".to_string(),
+            _ => run[0].1.text.clone(),
+        };
+        folded.push(Some(text(Command::Submenu(runs.len()), name)));
+        runs.push(
+            run.drain(..)
+                .map(|(command, mut label)| {
+                    // A worktree that has the branch already is gone to.
+                    if !matches!(command, Command::SelectWorktree(_)) {
+                        label.text.clear();
+                    }
+                    (command, label)
+                })
+                .collect(),
+        );
+    };
+    for item in items {
+        let kind = item.as_ref().and_then(|(command, _)| worktree_run(command));
+        if kind.is_none() || run.first().and_then(|(c, _)| worktree_run(c)) != kind {
+            flush(&mut run, &mut folded, &mut runs);
+        }
+        match (kind, item) {
+            (Some(_), Some(entry)) => run.push(entry),
+            (_, item) => folded.push(item),
+        }
+    }
+    flush(&mut run, &mut folded, &mut runs);
+    (folded, runs)
 }
 
 /// Groups joined by separators, the empty ones left out.
@@ -832,6 +892,43 @@ mod tests {
 
     fn has(labels: &[String], prefix: &str) -> bool {
         labels.iter().any(|label| label.starts_with(prefix))
+    }
+
+    #[test]
+    fn many_worktrees_fold_into_a_submenu() {
+        let target = Target::Commit {
+            commit: "abc".to_string(),
+            message: "m".to_string(),
+        };
+        let places: Vec<Place> = (0..7)
+            .map(|k| Place::new(&format!("wt{k}"), k == 0, false))
+            .collect();
+        let items = commands(
+            &target,
+            "master",
+            None,
+            &[],
+            true,
+            false,
+            &places,
+            &places[..2],
+        );
+        let (menu, runs) = fold_worktrees(items, MENU_WORKTREES);
+        let names: Vec<String> = menu
+            .iter()
+            .map(|item| {
+                item.as_ref()
+                    .map_or("—".to_string(), |(_, l)| l.to_string())
+            })
+            .collect();
+        // Seven checkouts fold; two cherry-picks stay as they are.
+        assert_eq!(names[0], "Checkout");
+        assert!(matches!(menu[0], Some((Command::Submenu(0), _))));
+        assert!(names.contains(&"Cherry-pick · wt1".to_string()));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].len(), 7);
+        assert_eq!(runs[0][3].1.to_string(), " · wt3");
+        assert!(matches!(runs[0][3].0, Command::CheckoutIn(3)));
     }
 
     #[test]

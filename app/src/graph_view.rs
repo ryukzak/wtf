@@ -215,6 +215,9 @@ pub struct Layout {
     pub list_x: Vec<Option<f32>>,
     /// Stashes, each on a row of its own off the commit it was made on.
     pub stashes: Vec<StashPlace>,
+    /// Release lines' bars with what their merges brought, and the row
+    /// under each where that runs.
+    pub runs: Vec<(usize, f32)>,
     pub width: f32,
     pub height: f32,
 }
@@ -238,7 +241,8 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     let (lane_of, mut step_from) = stair_lanes(graph);
     let base = step_from.len();
     // A branch growing off another branch, not the main line, goes below
-    // it too, however its lane came about: a stack reads down.
+    // it too, however its lane came about: a stack reads down. Work on a
+    // release line goes right under the line.
     for (i, node) in graph.nodes.iter().enumerate() {
         let lane = lane_of[i];
         let Some(&p) = node.parents.first() else {
@@ -247,8 +251,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         let first = node.kind != NodeKind::Uncommitted
             && lane_of[p] != lane
             && lane_of[p] != 0
-            && step_from[lane].is_none()
-            && !graph.nodes[p].channel;
+            && step_from[lane].is_none();
         if first {
             step_from[lane] = Some(lane_of[p]);
         }
@@ -391,7 +394,17 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         .copied()
         .filter(|&w| continued[graph.nodes[w].parents[0]] || graph.nodes[w].branch.is_none())
         .collect();
-    let lane_count = base + detached.len() + stash_rows.len() + framed_up.len();
+    // What merges into a release line brought runs on a row of its own
+    // right under the line.
+    let run_nodes: Vec<usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.kind != NodeKind::Uncommitted)
+        .filter(|(_, node)| release_layout(graph, node).is_some())
+        .map(|(i, _)| i)
+        .collect();
+    let lane_count = base + detached.len() + stash_rows.len() + framed_up.len() + run_nodes.len();
     // A worktree off the middle of the main line goes up; off another line,
     // down, a merged one's too: going up it would cross the main row. Without
     // the main line's history known, every one goes up.
@@ -411,9 +424,13 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             + stash_rows.len()
             + framed_up.iter().position(|&w| w == worktree).unwrap_or(0)
     };
+    let run_lane = |k: usize| base + detached.len() + stash_rows.len() + framed_up.len() + k;
     // A worktree off the middle of a line other than the main one steps
     // down from it, as a stair does: right under it, crossing no other row.
     step_from.resize(lane_count, None);
+    for (k, &i) in run_nodes.iter().enumerate() {
+        step_from[run_lane(k)] = Some(lane_of[i]);
+    }
     for (&worktree, lane) in detached
         .iter()
         .zip(base..)
@@ -447,6 +464,9 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     for &worktree in &framed_up {
         let start = xs[graph.nodes[worktree].parents[0]].1;
         widen(&mut spans, framed_lane(worktree), start, f32::INFINITY);
+    }
+    for (k, &i) in run_nodes.iter().enumerate() {
+        widen(&mut spans, run_lane(k), xs[i].0, xs[i].1);
     }
     for (k, (parent, name, tag)) in stash_rows.iter().enumerate() {
         let mark = if *tag { 0. } else { symbol() / 2. + TAG_GAP };
@@ -543,6 +563,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
                 .filter(|&k| stash_over[k].is_some())
                 .map(stash_lane),
         )
+        .chain((0..run_nodes.len()).map(run_lane))
         .filter_map(|lane| Some((lane, spans[lane]?)))
         .collect();
     // Worktree rows come right after merged branches, newest first by the chosen
@@ -778,6 +799,11 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         .enumerate()
         .map(|(i, _)| (xs[i].0, xs[i].1, row_y(lane_row(i))))
         .collect();
+    let runs: Vec<(usize, f32)> = run_nodes
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| (i, row_y(run_lane(k))))
+        .collect();
     let stashes: Vec<StashPlace> = stash_rows
         .into_iter()
         .enumerate()
@@ -878,6 +904,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         leads,
         list_x,
         stashes,
+        runs,
         width: column + list + PAD_X,
         height: PAD_Y + shift + rows.len() as f32 * style().row_height,
     }
@@ -1141,9 +1168,7 @@ fn branch_tag(
     BranchLook::of(graph, name).tag(shown, color, filled, theme)
 }
 
-/// What a branch's label shows besides its name, apart from the graph,
-/// so a preview can draw it later.
-#[derive(Clone)]
+/// What a branch's label shows besides its name.
 struct BranchLook {
     remote_only: bool,
     remote: Option<Remote>,
@@ -1217,67 +1242,28 @@ impl BranchLook {
     }
 }
 
-/// Whether worktree `w`'s branch has its label at its commits out of the
-/// graph's visible part, scrolled away.
-fn branch_out_of_sight(
+/// A local branch's cloud and how far it is from the remote, `↑1`, in
+/// `color`, for a chip naming the branch away from its label; none when
+/// it was never pushed.
+pub fn remote_notes(
     graph: &WorkflowGraph,
-    layout: &Layout,
-    w: usize,
-    branch: &str,
-    scroll: &ScrollHandle,
-) -> bool {
-    let Some(&at) = graph.nodes[w]
-        .parents
-        .first()
-        .filter(|&&p| graph.nodes[p].refs.iter().any(|name| name == branch))
-    else {
-        return false;
-    };
-    let view = scroll.bounds().size;
-    if view.width <= px(0.) {
-        return false;
-    }
-    let offset = scroll.offset();
-    let (left, top) = (-f32::from(offset.x), -f32::from(offset.y));
-    let (right, bottom) = (left + f32::from(view.width), top + f32::from(view.height));
-    let (_, at_end, y) = layout.nodes[at];
-    let start = at_end + style().dot / 2. + TAG_GAP;
-    let end = start + labels_width(graph, &graph.nodes[at]);
-    start < left || end > right || y < top || y > bottom
-}
-
-/// A branch's label shown on hovering its worktree, when the label itself
-/// is out of sight.
-#[derive(Clone)]
-struct BranchPreview {
-    name: String,
-    look: BranchLook,
+    name: &str,
     color: Hsla,
-}
-
-impl Render for BranchPreview {
-    fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
-        div()
-            .p(px(4.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.background)
-            .shadow_md()
-            .text_xs()
-            .whitespace_nowrap()
-            .child(self.look.tag(&self.name, self.color, true, &theme))
-    }
+    theme: &Theme,
+) -> Option<gpui::Div> {
+    let remote = remote_of(graph, name)?;
+    let cloud = remote_cloud(&remote, color, theme)?;
+    let counts = match remote {
+        Remote::Apart(counts) => Some(div().ml(px(NOTE_GAP / 2.)).child(counts)),
+        _ => None,
+    };
+    Some(div().flex().items_center().child(cloud).children(counts))
 }
 
 /// Room for a worktree's age after its name, as "12m".
 const AGE_WIDTH: f32 = 34.;
 /// How long a worktree goes without work before it shows quiet.
 const QUIET_AFTER: i64 = 86_400;
-
-/// How many beads past the first a release line's commits take at most.
-const RELEASE_BEADS: usize = 2;
 
 /// Whether node `i` steps down from its parent `p`, a branch stacked on
 /// another: it carries `p`'s lane on, and `p` ends a named branch. The
@@ -1345,15 +1331,68 @@ fn topological(graph: &WorkflowGraph) -> Vec<(f32, f32)> {
                 xs[p].1 + style().column.max(labels)
             })
             .fold(left_edge(graph), f32::max);
-        // A release line takes little room: its commits are not the work.
-        let beads = match node.channel {
-            true => RELEASE_BEADS,
-            false => style().beads,
+        // A release line's merges, folded into it, show as its beads, with
+        // what they brought beside them.
+        let length = match release_layout(graph, node) {
+            Some((places, _)) => places.last().copied().unwrap_or_default(),
+            None => {
+                node.commits.len().saturating_sub(1).min(style().beads) as f32
+                    * style().bead_spacing
+            }
         };
-        let length = node.commits.len().saturating_sub(1).min(beads) as f32 * style().bead_spacing;
         xs.push((start, start + length));
     }
     xs
+}
+
+/// How many beads a run of commits merged into a release line takes at
+/// most; more say how many they are.
+const RUN_BEADS: usize = 5;
+
+/// A run of commits a merge into a release line brought, on the row under
+/// the line, from `start` to `end` along its bar, rising into its merge,
+/// the bar's `merge`-th commit.
+struct ReleaseRun {
+    merge: usize,
+    start: f32,
+    end: f32,
+}
+
+/// A release line's bar whose merges brought commits the graph leaves out:
+/// each commit's place along it, oldest first, from 0; before each such
+/// merge, room for what it brought, on the row under the line, rising
+/// into it. `None` for any other bar.
+fn release_layout(graph: &WorkflowGraph, node: &GraphNode) -> Option<(Vec<f32>, Vec<ReleaseRun>)> {
+    if !node.channel
+        || !node
+            .commits
+            .iter()
+            .any(|commit| graph.merged_in.contains_key(&commit.id))
+    {
+        return None;
+    }
+    let spacing = style().bead_spacing;
+    let mut at = 0.;
+    let mut places = Vec::with_capacity(node.commits.len());
+    let mut runs = Vec::new();
+    for (k, commit) in node.commits.iter().enumerate() {
+        match graph.merged_in.get(&commit.id) {
+            Some(brought) => {
+                let length = (brought.len().min(RUN_BEADS) - 1) as f32 * spacing;
+                let start = if k == 0 { 0. } else { at + spacing };
+                runs.push(ReleaseRun {
+                    merge: k,
+                    start,
+                    end: start + length,
+                });
+                at = start + length + style().curve;
+            }
+            None if k > 0 => at += spacing,
+            None => {}
+        }
+        places.push(at);
+    }
+    Some((places, runs))
 }
 
 /// What the graph shows of the user's state.
@@ -1558,6 +1597,26 @@ pub fn render(
             },
         });
     }
+    // What a merge into a release line brought rises from its row into
+    // the merge, as a merged branch does.
+    for &(i, run_y) in &layout.runs {
+        let Some((places, runs)) = release_layout(graph, &graph.nodes[i]) else {
+            continue;
+        };
+        let (start, _, y) = layout.nodes[i];
+        for run in runs {
+            edges.push(Edge {
+                from: point(px(start + run.end), px(run_y)),
+                to: point(px(start + places[run.merge]), px(y)),
+                merge: true,
+                dashed: false,
+                strong: false,
+                current: false,
+                lane: graph.nodes[i].lane,
+                color: theme.secondary,
+            });
+        }
+    }
     // Hovering a line pairs a local branch with its remote one: both
     // labels are ringed, wherever they are.
     let paired: Vec<String> = hovered
@@ -1675,7 +1734,18 @@ pub fn render(
                 .child(diamond(color, symbol() - 2.))
         } else if end > start {
             let selection = is_selected.then_some(picked);
-            beads(i, &node.commits, end - start, color, selection, theme, cx)
+            let places = release_layout(graph, node).map(|(places, _)| places);
+            beads(
+                i,
+                i * 1000,
+                &node.commits,
+                end - start,
+                places.as_deref(),
+                color,
+                selection,
+                theme,
+                cx,
+            )
         } else {
             // A commit is an upright ellipse, as each bead of a bar is.
             let width = (end - start + size).min(bead_width() * size / style().dot);
@@ -1869,6 +1939,46 @@ pub fn render(
         );
     }
 
+    // What each merge into a release line brought: a short run of beads
+    // under the line, the merge's node selected by a click, then the
+    // commit picked.
+    for &(i, run_y) in &layout.runs {
+        let node = &graph.nodes[i];
+        let Some((_, runs)) = release_layout(graph, node) else {
+            continue;
+        };
+        let start = layout.nodes[i].0;
+        let selection = selected.contains(&i).then_some(picked);
+        for (r, run) in runs.iter().enumerate() {
+            let Some(brought) = graph.merged_in.get(&node.commits[run.merge].id) else {
+                continue;
+            };
+            let oldest_first: Vec<wtf_core::Commit> = brought.iter().rev().cloned().collect();
+            let places: Option<Vec<f32>> = (oldest_first.len() <= RUN_BEADS).then(|| {
+                (0..oldest_first.len())
+                    .map(|k| k as f32 * style().bead_spacing)
+                    .collect()
+            });
+            content = content.child(
+                div()
+                    .absolute()
+                    .left(px(start + run.start - bead_width() / 2.))
+                    .top(px(run_y - style().dot / 2.))
+                    .child(beads(
+                        i,
+                        500_000_000 + (i * 1000 + r) * 8,
+                        &oldest_first,
+                        run.end - run.start,
+                        places.as_deref(),
+                        theme.secondary,
+                        selection,
+                        theme,
+                        cx,
+                    )),
+            );
+        }
+    }
+
     // The worktree list: checked-out branches get filled tags, as Sublime Merge
     // marks HEAD.
     for (w, worktree) in graph.nodes.iter().enumerate() {
@@ -1916,23 +2026,7 @@ pub fn render(
                         .text_color(theme.secondary),
                 }
                 .when(gone, |tag| tag.line_through());
-                let label = menu_label(tag, name, worktree_target(graph, w), w, None, false, cx);
-                // The branch's label out of sight shows on hovering this one.
-                match branch_out_of_sight(graph, layout, w, branch, scroll) {
-                    true => {
-                        let preview = BranchPreview {
-                            name: branch.to_string(),
-                            look: BranchLook::of(graph, branch),
-                            color,
-                        };
-                        div()
-                            .id(("worktree-branch", w))
-                            .tooltip(move |_, cx| cx.new(|_| preview.clone()).into())
-                            .child(label)
-                            .into_any_element()
-                    }
-                    false => label,
-                }
+                menu_label(tag, name, worktree_target(graph, w), w, None, false, cx)
             })
             .into_iter()
             .collect();
@@ -2178,16 +2272,23 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
 /// each stands for the commit at its place along the node.
 /// With `selection`, the node is selected: beads for the commits picked in
 /// the commit list stand out and the others fade.
+#[allow(clippy::too_many_arguments)]
 fn beads(
     node: usize,
+    ids: usize,
     commits: &[wtf_core::Commit],
     length: f32,
+    places: Option<&[f32]>,
     color: Hsla,
     selection: Option<&[String]>,
     theme: &Theme,
     cx: &mut Context<RepoView>,
 ) -> gpui::Div {
-    let count = bead_count(commits.len(), length);
+    // Placed one by one, every commit is a bead where it is placed.
+    let count = match places {
+        Some(places) => places.len().min(commits.len()),
+        None => bead_count(commits.len(), length),
+    };
     // Newest last, as the node runs left to right.
     let ats: Vec<usize> = (0..count)
         .map(|k| match count {
@@ -2220,6 +2321,21 @@ fn beads(
         .h(px(style().dot));
     for k in 0..count {
         let commit = commits[ats[k]].id.clone();
+        let x = places.map_or(k as f32 * step, |places| places[k]);
+        // Halfway to its neighbours, where they are placed one by one.
+        let reach = match places {
+            Some(places) => {
+                let before = k.checked_sub(1).map(|j| x - places[j]);
+                let after = places.get(k + 1).map(|next| next - x);
+                before
+                    .into_iter()
+                    .chain(after)
+                    .fold(f32::INFINITY, f32::min)
+                    .min(style().bead_spacing * 2.)
+                    .max(bead_width())
+            }
+            None => step.max(bead_width()),
+        };
         // A right click on a bead offers the menu of its own commit, not
         // the bar's newest.
         let bead_commit = &commits[ats[k]];
@@ -2234,12 +2350,11 @@ fn beads(
             .filter(|picked| !picked.is_empty())
             .map(|picked| covers(k).iter().any(|commit| picked.contains(&commit.id)));
         // Each bead's click area reaches halfway to its neighbours.
-        let reach = step.max(bead_width());
         row = row.child(
             div()
-                .id(("bead", node * 1000 + k))
+                .id(("bead", ids + k))
                 .absolute()
-                .left(px(k as f32 * step + bead_width() / 2. - reach / 2.))
+                .left(px(x + bead_width() / 2. - reach / 2.))
                 .w(px(reach))
                 .h(px(HIT))
                 .top(px((style().dot - HIT) / 2.))
@@ -2265,7 +2380,7 @@ fn beads(
         row = row.child(
             div()
                 .absolute()
-                .left(px(k as f32 * step))
+                .left(px(x))
                 .w(px(bead_width()))
                 .h(px(style().dot))
                 .rounded(px(bead_width() / 2.))
@@ -2649,6 +2764,7 @@ mod tests {
             remotes: Vec::new(),
             main_worktree: None,
             on_main: Vec::new(),
+            merged_in: Default::default(),
             channels: Vec::new(),
             idle_days: None,
         };
@@ -2936,6 +3052,46 @@ mod tests {
         assert_eq!(lanes[1], 1);
         assert_eq!(from[lanes[2]], Some(1));
         assert_eq!(from[lanes[3]], Some(lanes[2]));
+    }
+
+    #[test]
+    fn what_merges_into_a_release_line_brought_runs_right_under_it() {
+        // main, a release line of three commits whose second merged in
+        // seven, and a fix forked from the line.
+        let mut line = node(1, &[0], 3, 1);
+        line.channel = true;
+        for (k, commit) in line.commits.iter_mut().enumerate() {
+            commit.id = format!("r{k}");
+        }
+        let mut fix = node(2, &[1], 2, 5);
+        fix.refs = vec!["fix".to_string()];
+        let mut graph = graph(vec![node(0, &[], 2, 0), line, fix]);
+        let brought = graph.nodes[0].commits[0].clone();
+        graph.merged_in.insert("r1".to_string(), vec![brought; 7]);
+        let (places, runs) = release_layout(&graph, &graph.nodes[1]).unwrap();
+        let spacing = style().bead_spacing;
+        // The run takes five beads' room before its merge.
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].merge, 1);
+        assert_eq!(runs[0].start, spacing);
+        assert_eq!(runs[0].end, 5. * spacing);
+        assert_eq!(
+            places,
+            [
+                0.,
+                5. * spacing + style().curve,
+                6. * spacing + style().curve
+            ]
+        );
+        let layout = layout(&graph, WorktreeOrder::ForkPoint);
+        let (_, end, line_y) = layout.nodes[1];
+        assert_eq!(end - layout.nodes[1].0, places[2], "the bar is as long");
+        let [(run_node, run_y)] = layout.runs[..] else {
+            panic!("one run row: {:?}", layout.runs);
+        };
+        assert_eq!(run_node, 1);
+        assert_eq!(run_y, line_y + style().row_height, "right under the line");
+        assert!(layout.nodes[2].2 > run_y, "the fix below the run");
     }
 
     #[test]

@@ -45,7 +45,8 @@ impl RepoView {
             let first = self.commit_rows.borrow().iter().position(|row| match row {
                 LineRow::Uncommitted { covered, .. }
                 | LineRow::Bar { covered, .. }
-                | LineRow::Commit { covered, .. } => *covered,
+                | LineRow::Commit { covered, .. }
+                | LineRow::MergedIn { covered, .. } => *covered,
                 LineRow::Detached => false,
                 LineRow::Loose(_) => true,
                 LineRow::Heading(..) => false,
@@ -66,6 +67,9 @@ impl RepoView {
                     Some(self.graph.nodes[*node].commits[*at].id.as_str()) == id
                 }
                 LineRow::Loose(loose) => *loose == index,
+                LineRow::MergedIn { node, at, k, .. } => {
+                    self.merged_in(*node, *at, *k).map(|c| c.id.as_str()) == id
+                }
                 _ => false,
             });
             if let Some(row) = row {
@@ -154,12 +158,18 @@ impl RepoView {
                 Some(self.graph.nodes[*node].commits[*at].id.clone())
             }
             LineRow::Loose(index) => self.commits.get(*index).map(|c| c.id.clone()),
+            LineRow::MergedIn { node, at, k, .. } => {
+                self.merged_in(*node, *at, *k).map(|c| c.id.clone())
+            }
             _ => None,
         };
         let steppable = |row: &LineRow| {
             matches!(
                 row,
-                LineRow::Commit { .. } | LineRow::Loose(_) | LineRow::Uncommitted { .. }
+                LineRow::Commit { .. }
+                    | LineRow::Loose(_)
+                    | LineRow::Uncommitted { .. }
+                    | LineRow::MergedIn { .. }
             )
         };
         let current = match &picked {
@@ -186,6 +196,23 @@ impl RepoView {
         match rows[next].clone() {
             LineRow::Uncommitted { node, .. } => self.select_and_reveal(node, cx),
             LineRow::Loose(index) => self.click_commit(index, Modifiers::default(), cx),
+            LineRow::MergedIn {
+                node,
+                at,
+                k,
+                covered,
+            } => {
+                let Some(id) = self.merged_in(node, at, k).map(|c| c.id.clone()) else {
+                    return;
+                };
+                match covered
+                    .then(|| self.commits.iter().position(|c| c.id == id))
+                    .flatten()
+                {
+                    Some(index) => self.click_commit(index, Modifiers::default(), cx),
+                    None => self.select_commit(node, id, cx),
+                }
+            }
             LineRow::Commit {
                 node, at, covered, ..
             } => {
@@ -203,6 +230,13 @@ impl RepoView {
         self.keep_list_scroll();
         self.commit_list_state.scroll_to_reveal_item(next);
         cx.notify();
+    }
+
+    /// The `k`-th commit the `at`-th commit of `node`, a merge into a
+    /// release line, brought in.
+    fn merged_in(&self, node: usize, at: usize, k: usize) -> Option<&Commit> {
+        let merge = self.graph.nodes.get(node)?.commits.get(at)?;
+        self.graph.merged_in.get(&merge.id)?.get(k)
     }
 
     /// The rows of the list's line.
@@ -293,14 +327,33 @@ impl RepoView {
             // A merge folds what it brought in under it, open at first.
             let side = sides.get(&index);
             let side_folded = self.folds.get(&side_key(node)).copied().unwrap_or(false);
-            rows.extend((0..node.commits.len()).rev().map(|at| LineRow::Commit {
-                node: index,
-                at,
-                covered,
-                shared: is_shared,
-                side: false,
-                merged: (at == 0 && side.is_some()).then_some(side_folded),
-            }));
+            for at in (0..node.commits.len()).rev() {
+                // A merge into a release line folds what it brought too,
+                // though the graph leaves that out.
+                let id = &node.commits[at].id;
+                let brought = self.graph.merged_in.get(id).map(Vec::len);
+                let brought_folded = self.folds.get(&merged_key(id)).copied().unwrap_or(false);
+                rows.push(LineRow::Commit {
+                    node: index,
+                    at,
+                    covered,
+                    shared: is_shared,
+                    side: false,
+                    merged: match (at == 0 && side.is_some(), brought) {
+                        (true, _) => Some(side_folded),
+                        (false, Some(_)) => Some(brought_folded),
+                        (false, None) => None,
+                    },
+                });
+                if let Some(count) = brought.filter(|_| !brought_folded) {
+                    rows.extend((0..count).map(|k| LineRow::MergedIn {
+                        node: index,
+                        at,
+                        k,
+                        covered,
+                    }));
+                }
+            }
             if let Some(side) = side.filter(|_| !side_folded) {
                 // A selected merge's diff holds what it merged.
                 for &branch in side {
@@ -445,7 +498,11 @@ impl RepoView {
                     ),
                     (false, false) => item,
                 };
+                let brought = self.graph.merged_in.get(&commit.id);
                 let fold = merged.map(|folded| {
+                    if let Some(brought) = brought {
+                        return (merged_key(&commit.id), folded, brought.len());
+                    }
                     let merge = &self.graph.nodes[node];
                     let chain = self.thread_chain();
                     let count: usize = self
@@ -460,6 +517,48 @@ impl RepoView {
                     (side_key(merge), folded, count)
                 });
                 self.commit_row(item, commit, now, fold, theme, cx)
+            }
+            LineRow::MergedIn {
+                node,
+                at,
+                k,
+                covered,
+            } => {
+                let Some(commit) = self.merged_in(node, at, k) else {
+                    return div().into_any_element();
+                };
+                let loaded = covered
+                    .then(|| self.commits.iter().position(|c| c.id == commit.id))
+                    .flatten();
+                let picked = covered
+                    && match &self.pending_commit {
+                        Some(id) => *id == commit.id,
+                        None => {
+                            self.narrowed.is_empty()
+                                || loaded.is_some_and(|i| self.narrowed.contains(&i))
+                        }
+                    };
+                let item = list_item(("line", row), picked, theme);
+                let item = match covered {
+                    true => bar(item, theme),
+                    false => dim_list_item(("line", row), theme),
+                };
+                let id = commit.id.clone();
+                let item = match loaded {
+                    Some(index) => {
+                        item.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.commit_list_focus.focus(window);
+                            this.click_commit(index, event.modifiers(), cx)
+                        }))
+                    }
+                    // The merge's node selected, its diff narrows to this.
+                    None => item.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_commit(node, id.clone(), cx);
+                        this.keep_list_scroll();
+                    })),
+                };
+                let item = item.pl(px(LIST_INDENT + SIDE_INDENT - if covered { 4. } else { 0. }));
+                self.commit_row(item, commit, now, None, theme, cx)
             }
             LineRow::Loose(index) => {
                 let commit = &self.commits[index];
@@ -1076,6 +1175,14 @@ pub(super) enum LineRow {
     },
     /// One of the diff's commits, for a selection off the graph's lines.
     Loose(usize),
+    /// The `k`-th commit a merge into a release line brought, which the
+    /// graph leaves out: under the merge, the node's `at`-th commit.
+    MergedIn {
+        node: usize,
+        at: usize,
+        k: usize,
+        covered: bool,
+    },
 }
 
 /// A short id, the author's first name and an age.
@@ -1172,6 +1279,12 @@ pub(super) fn bar_summary_key(node: &wtf_core::GraphNode) -> String {
 /// The key a merge's side branch is folded by.
 fn side_key(merge: &wtf_core::GraphNode) -> String {
     format!("side:{}", merge.key)
+}
+
+/// Where a merge into a release line keeps whether what it brought is
+/// folded.
+fn merged_key(merge: &str) -> String {
+    format!("merged:{merge}")
 }
 
 /// How much further in a merge's commits sit than the merge.

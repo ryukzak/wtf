@@ -78,6 +78,9 @@ pub struct WorkflowGraph {
     pub main_worktree: Option<String>,
     /// Which nodes the main branch's history holds, by node.
     pub on_main: Vec<bool>,
+    /// What merges into a release line brought, by the merge's id, newest
+    /// first: commits the graph leaves out, as no branch holds them.
+    pub merged_in: HashMap<String, Vec<Commit>>,
     /// The channel patterns, as git config keeps them, global and the
     /// repository's own; the main branch is a channel besides.
     pub channels: Vec<String>,
@@ -277,6 +280,23 @@ pub fn build(
         repo_path,
         &["log", "-1", LOG_FORMAT, &base],
     )?));
+    // A release line shows its own commits only: what pull requests merged
+    // into it brought, no branch holding it still, folds into the merge.
+    let merged_in = {
+        let index: HashMap<&str, usize> = log
+            .iter()
+            .enumerate()
+            .map(|(i, (commit, _))| (commit.id.as_str(), i))
+            .collect();
+        merged_into_lines(&log, &index, &tips, &branches)
+    };
+    let dropped: HashSet<&str> = merged_in
+        .values()
+        .flatten()
+        .map(|commit| commit.id.as_str())
+        .collect();
+    log.retain(|(commit, _)| !dropped.contains(commit.id.as_str()));
+    drop(dropped);
     let index: HashMap<&str, usize> = log
         .iter()
         .enumerate()
@@ -502,6 +522,7 @@ pub fn build(
         remotes,
         main_worktree,
         on_main: Vec::new(),
+        merged_in,
         tags,
         stashes,
         channels,
@@ -574,6 +595,103 @@ fn release_lines(
         .map(|i| log[i].0.id.clone())
         .collect();
     (ends, commits)
+}
+
+/// The commits release lines hold only by merging them in: reached from
+/// a line's end past a merge's first parent, off the main line, and in no
+/// other shown branch's history. By the merge that brought them, newest
+/// first.
+fn merged_into_lines(
+    log: &Log,
+    index: &HashMap<&str, usize>,
+    tips: &[Tip],
+    branches: &[Branch],
+) -> HashMap<String, Vec<Commit>> {
+    let Some(main) = tips.first() else {
+        return HashMap::new();
+    };
+    let (ends, commits) = release_lines(log, index, &main.id, branches);
+    if ends.is_empty() {
+        return HashMap::new();
+    }
+    // Each line's own commits: its first parents back to the main line.
+    let mut own = HashSet::new();
+    for end in ends.keys() {
+        let mut at = index.get(end.as_str()).copied();
+        while let Some(i) = at {
+            let id = log[i].0.id.as_str();
+            if !commits.contains(id) || !own.insert(i) {
+                break;
+            }
+            at = log[i]
+                .1
+                .first()
+                .and_then(|p| index.get(p.as_str()).copied());
+        }
+    }
+    // What other branches hold stays: from every tip but the lines', past
+    // the lines' own commits.
+    let line = |tip: &Tip| {
+        branches
+            .iter()
+            .any(|b| b.channel && b.name == tip.name && b.commit != main.id)
+    };
+    let mut held = HashSet::new();
+    let mut stack: Vec<usize> = tips
+        .iter()
+        .filter(|tip| !line(tip))
+        .filter_map(|tip| index.get(tip.id.as_str()).copied())
+        .collect();
+    while let Some(i) = stack.pop() {
+        if own.contains(&i) || !held.insert(i) {
+            continue;
+        }
+        stack.extend(
+            log[i]
+                .1
+                .iter()
+                .filter_map(|p| index.get(p.as_str()).copied()),
+        );
+    }
+    let dropped: HashSet<usize> = commits
+        .iter()
+        .filter_map(|id| index.get(id.as_str()).copied())
+        .filter(|i| !own.contains(i) && !held.contains(i))
+        .collect();
+    // Each goes to the newest merge reaching it, the log being newest first.
+    let mut merges: Vec<usize> = own
+        .iter()
+        .copied()
+        .filter(|&i| log[i].1.len() > 1)
+        .collect();
+    merges.sort_unstable();
+    let mut taken = HashSet::new();
+    let mut by_merge = HashMap::new();
+    for merge in merges {
+        let mut brought = Vec::new();
+        let mut stack: Vec<usize> = log[merge].1[1..]
+            .iter()
+            .filter_map(|p| index.get(p.as_str()).copied())
+            .collect();
+        while let Some(i) = stack.pop() {
+            if !dropped.contains(&i) || !taken.insert(i) {
+                continue;
+            }
+            brought.push(i);
+            stack.extend(
+                log[i]
+                    .1
+                    .iter()
+                    .filter_map(|p| index.get(p.as_str()).copied()),
+            );
+        }
+        if !brought.is_empty() {
+            brought.sort_unstable();
+            let commits = brought.into_iter().map(|i| log[i].0.clone()).collect();
+            by_merge.insert(log[merge].0.id.clone(), commits);
+        }
+    }
+    by_merge
 }
 
 /// Commits on `tip`'s first-parent line to show before it: those in the
@@ -1532,6 +1650,69 @@ mod tests {
         );
         let (_, master) = node(&graph, "master");
         assert!(!master.channel, "the main line is never a release line");
+    }
+
+    #[test]
+    fn a_release_line_folds_in_what_was_merged_into_it() {
+        // Release v1 forks at c2; pr, merged into it and deleted, brought
+        // p1 and p2; kept, merged too, still stands.
+        let fixture = forked();
+        let path = fixture.path();
+        fixture.git(".", &["checkout", "-q", "-b", "v1", "feature"]);
+        for (name, file) in [("pr", "p"), ("kept", "k")] {
+            fixture.git(".", &["checkout", "-q", "-b", name, "feature"]);
+            fixture.commit(".", &format!("{file}.txt"), "1\n", &format!("{file}1"));
+            fixture.commit(".", &format!("{file}.txt"), "1\n2\n", &format!("{file}2"));
+            fixture.git(".", &["checkout", "-q", "v1"]);
+            fixture.git(
+                ".",
+                &[
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "-m",
+                    &format!("merge {name}"),
+                    name,
+                ],
+            );
+        }
+        fixture.git(".", &["branch", "-q", "-D", "pr", "feature"]);
+        fixture.git(".", &["checkout", "-q", "master"]);
+        let all = |graph: &WorkflowGraph| -> Vec<String> {
+            graph
+                .nodes
+                .iter()
+                .flat_map(|node| summaries(node))
+                .map(str::to_string)
+                .collect()
+        };
+        // Without channels it is a branch like any.
+        assert!(all(&fixture.graph()).contains(&"p1".to_string()));
+
+        crate::add_channel(&path, "v[0-9]").unwrap();
+        let graph = fixture.graph();
+        let shown = all(&graph);
+        assert!(!shown.contains(&"p1".to_string()) && !shown.contains(&"p2".to_string()));
+        assert!(shown.contains(&"merge pr".to_string()));
+        // The merge keeps what it brought, for the commit list.
+        let merge = graph
+            .nodes
+            .iter()
+            .flat_map(|node| &node.commits)
+            .find(|commit| commit.summary == "merge pr")
+            .unwrap();
+        let brought: Vec<&str> = graph.merged_in[&merge.id]
+            .iter()
+            .map(|commit| commit.summary.as_str())
+            .collect();
+        assert_eq!(brought, ["p2", "p1"]);
+        assert_eq!(
+            graph.merged_in.len(),
+            1,
+            "kept's merge brought nothing hidden"
+        );
+        // A branch still there keeps its commits.
+        assert_eq!(summaries(node(&graph, "kept").1), ["k1", "k2"]);
     }
 
     #[test]

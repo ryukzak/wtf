@@ -333,7 +333,14 @@ impl RepoView {
                     false => graph_view::worktree_label(node, self.worktree_names),
                 };
                 let chevron = graph_view::chevron(left, if open { gpui::white() } else { color });
-                let text = open.then(|| div().child(name));
+                // The branch's standing, as its label shows it.
+                let notes = match left {
+                    true => node.branch.as_deref().and_then(|branch| {
+                        graph_view::remote_notes(&self.graph, branch, gpui::white(), theme)
+                    }),
+                    false => None,
+                };
+                let text = open.then(|| div().flex().items_center().child(name).children(notes));
                 div()
                     .id(("edge-arrow", w * 2 + usize::from(left)))
                     .absolute()

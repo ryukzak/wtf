@@ -405,6 +405,8 @@ pub struct RepoView {
     worktree_names: WorktreeNames,
     worktree_order: WorktreeOrder,
     context_menu: Option<(Target, Point<Pixels>)>,
+    /// The context menu's folded run open beside it.
+    context_submenu: Option<usize>,
     prompt: Option<Prompt>,
     prompt_focus: FocusHandle,
     /// The prompt's caret shows; it blinks while the prompt is open.
@@ -780,6 +782,7 @@ impl RepoView {
             worktree_names: WorktreeNames::FolderAndBranch,
             worktree_order: WorktreeOrder::ForkPoint,
             context_menu: None,
+            context_submenu: None,
             prompt: None,
             prompt_focus: cx.focus_handle(),
             caret_on: true,
@@ -3785,7 +3788,7 @@ impl Render for RepoView {
                         }),
                 )
             })
-            .children(self.context_menu_view(&theme, cx))
+            .children(self.context_menu_view(&theme, window, cx))
             .children(self.notice_view(&theme, cx))
             .children(self.toast_view(&theme, cx))
             .children(self.dropdown_view(&theme, cx))
