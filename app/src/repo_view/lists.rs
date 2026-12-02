@@ -396,9 +396,15 @@ impl RepoView {
                 let loaded = covered
                     .then(|| self.commits.iter().position(|c| c.id == commit.id))
                     .flatten();
+                // A commit stepped to is the one picked while it loads.
                 let picked = covered
-                    && (self.narrowed.is_empty()
-                        || loaded.is_some_and(|i| self.narrowed.contains(&i)));
+                    && match &self.pending_commit {
+                        Some(id) => *id == commit.id,
+                        None => {
+                            self.narrowed.is_empty()
+                                || loaded.is_some_and(|i| self.narrowed.contains(&i))
+                        }
+                    };
                 let item = list_item(("line", row), picked, theme);
                 let item = match (covered, shared) {
                     (true, _) => bar(item, theme),
@@ -510,7 +516,8 @@ impl RepoView {
                 .summaries
                 .get(&bar_summary_key(node))
                 .is_some_and(|summary| matches!(summary, Some(Ok(_))) && preferences::summaries());
-        let item = list_item(("bar", index), covered && self.narrowed.is_empty(), theme);
+        let whole = self.narrowed.is_empty() && self.pending_commit.is_none();
+        let item = list_item(("bar", index), covered && whole, theme);
         let item = indented(
             match covered {
                 true => bar(item, theme),

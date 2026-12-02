@@ -456,7 +456,7 @@ impl RepoView {
             }
             Command::CheckoutIn(k) => {
                 if let Some((path, _)) = self.checkout_worktrees(&target).get(k).cloned() {
-                    self.check_out(&target, &path, window, cx);
+                    self.check_out(&target, &path, cx);
                 }
             }
             Command::DeleteWithCommits => {
@@ -1903,26 +1903,36 @@ impl RepoView {
 
     /// Checks `target` out in the worktree at `path`: a commit detached, a
     /// branch by its name.
-    fn check_out(
-        &mut self,
-        target: &Target,
-        path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let line = match target {
-            Target::Commit { commit, .. } => popups::switch_detached(path, commit),
+    fn check_out(&mut self, target: &Target, path: &str, cx: &mut Context<Self>) {
+        let (to, detach) = match target {
+            Target::Commit { commit, .. } => (commit.clone(), true),
             // By its name alone, git makes a local branch tracking it.
-            Target::Remote { branch, .. } => popups::switch(path, branch),
-            Target::Branch { name, .. } => popups::switch(path, name),
+            Target::Remote { branch, .. } => (branch.clone(), false),
+            Target::Branch { name, .. } => (name.clone(), false),
             _ => return,
         };
-        self.run_in_terminal(line, window, cx);
+        let path = path.to_string();
+        let run = cx
+            .background_executor()
+            .spawn(async move { wtf_core::switch(&path, &to, detach) });
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                // Refused, changes in the way most often: the terminal opens,
+                // where what git said shows in full.
+                if result.is_err() {
+                    this.terminal.update(cx, |terminal, _| terminal.open = true);
+                }
+                this.after_change(result, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Checks `target` out in the current worktree, as a double click on a
     /// label or a commit does; nothing when it is already there.
-    pub fn check_out_here(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn check_out_here(&mut self, target: &Target, cx: &mut Context<Self>) {
         let Some(here) = self.command_path() else {
             return;
         };
@@ -1933,7 +1943,7 @@ impl RepoView {
             // Not one with the branch already.
             .find(|(path, place)| path.trim_end_matches('/') == here && !place.has);
         if let Some((path, _)) = found {
-            self.check_out(target, &path, window, cx);
+            self.check_out(target, &path, cx);
         }
     }
 

@@ -154,7 +154,7 @@ fn symbol_step() -> f32 {
 }
 
 /// Beads are narrow ellipses, a little over half a dot wide.
-fn bead_width() -> f32 {
+pub fn bead_width() -> f32 {
     style().dot * 0.6
 }
 
@@ -925,6 +925,16 @@ fn tags_start(node: usize, xs: &[(f32, f32)]) -> f32 {
     xs[node].1 + style().dot / 2. + TAG_GAP
 }
 
+/// A branch as the arrows see it, from side to side: its node's last bead
+/// and the labels after it, of nodes as laid out.
+pub fn branch_span(graph: &WorkflowGraph, nodes: &[(f32, f32, f32)], node: usize) -> (f32, f32) {
+    let end = nodes[node].1;
+    (
+        end - bead_width() / 2.,
+        end + style().dot / 2. + TAG_GAP + labels_width(graph, &graph.nodes[node]),
+    )
+}
+
 /// How wide a label is, roughly, with the room after it.
 fn label_width(name: &str) -> f32 {
     name.chars().count() as f32 * LABEL_CHAR + LABEL_EXTRA + LABEL_SPACING
@@ -1614,6 +1624,9 @@ pub fn render(
         // or the accent, would vanish on lanes of a like colour.
         // Framed by a selected clean worktree, whose frame is drawn, the line
         // goes under the outermost frame, clear of it, as wide as the frame.
+        // With only the branch's last commit picked, the line starts at the
+        // last bead and runs on under the branch's labels, where they point.
+        let mut label_line = None;
         if is_selected {
             let frames = layout
                 .framed
@@ -1626,16 +1639,30 @@ pub fn render(
                 (false, 0) => style().dot / 2.,
                 (false, n) => style().dot / 2. + FRAME_PAD + (n - 1) as f32 * FRAME_STEP,
             };
-            content = content.child(
-                div()
-                    .absolute()
-                    .left(px(start - half))
-                    .top(px(y + half + 3.))
-                    .w(px(end - start + 2. * half))
-                    .h(px(2.5))
-                    .rounded(px(1.5))
-                    .bg(theme.foreground),
-            );
+            let tip = node.commits.last().map(|commit| &commit.id);
+            let tip_in = picked.is_empty() || tip.is_some_and(|tip| picked.contains(tip));
+            let tip_only = frames == 0
+                && end > start
+                && tip_in
+                && !picked.is_empty()
+                && node
+                    .commits
+                    .iter()
+                    .filter(|c| picked.contains(&c.id))
+                    .count()
+                    == 1;
+            let left = match tip_only {
+                true => end - bead_width() / 2.,
+                false => start - half,
+            };
+            let line = (left, y + half + 3., end + half - left);
+            // A whole bar keeps its line to itself; a lone commit, or the
+            // last one picked alone, shares it with the labels.
+            let lone = tip_only || end == start && tip_in;
+            match !worktree && lone && !node.refs.is_empty() {
+                true => label_line = Some(line),
+                false => content = content.child(underline(line, theme)),
+            }
         }
         content =
             content.child(
@@ -1664,9 +1691,9 @@ pub fn render(
                             },
                         };
                         dot.on_mouse_down(MouseButton::Right, open_menu(target.clone(), cx))
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                 match event.click_count() {
-                                    2 => this.check_out_here(&target, window, cx),
+                                    2 => this.check_out_here(&target, cx),
                                     _ => this.click_node(i, event.modifiers().platform, cx),
                                 }
                             }))
@@ -1696,7 +1723,7 @@ pub fn render(
                         .flex()
                         .whitespace_nowrap()
                         .text_xs()
-                        .child(menu_label(tag, name, target, i, true, cx)),
+                        .child(menu_label(tag, name, target, i, None, true, cx)),
                 );
             }
             continue;
@@ -1724,26 +1751,44 @@ pub fn render(
                     Revision::Commit(id) => id.clone(),
                     Revision::Worktree(_) => String::new(),
                 };
+                // A branch points at its group's last commit: its label
+                // selects that commit, as the last bead does.
+                let tip = (node.commits.len() > 1 && !commit.is_empty()).then(|| commit.clone());
                 let target = label_target(graph, name, commit);
                 // A branch checked out in a worktree is filled, as its tag in
                 // the worktree list is.
                 let checked_out = matches!(target, Target::Worktree { .. });
                 let tag = branch_tag(graph, name, name, color, checked_out, theme);
                 let tag = with_pair(tag, graph, name, &paired, theme);
-                menu_label(tag, name, target, i, true, cx)
+                menu_label(tag, name, target, i, tip, true, cx)
             })
             .collect();
+        let (tags_x, tags_y) = (tags_start(i, &xs), y - TAG_HEIGHT / 2.);
+        // From the commits on under the labels, as wide as they are.
+        let label_line = match (label_line, branches.is_empty()) {
+            (Some(line), true) => {
+                content = content.child(underline(line, theme));
+                None
+            }
+            (Some(line), false) => Some(
+                underline((line.0 - tags_x, line.1 - tags_y, line.2), theme)
+                    .w_auto()
+                    .right_0(),
+            ),
+            (None, _) => None,
+        };
         content = content.child(
             div()
                 .absolute()
-                .left(px(tags_start(i, &xs)))
-                .top(px(y - TAG_HEIGHT / 2.))
+                .left(px(tags_x))
+                .top(px(tags_y))
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .whitespace_nowrap()
                 .text_xs()
-                .children(branches),
+                .children(branches)
+                .children(label_line),
         );
     }
 
@@ -1791,7 +1836,7 @@ pub fn render(
                     true,
                     theme,
                 );
-                menu_label(tag, name, worktree_target(graph, w), w, false, cx)
+                menu_label(tag, name, worktree_target(graph, w), w, None, false, cx)
             })
             .into_iter()
             .collect();
@@ -2104,7 +2149,7 @@ fn beads(
                 .top(px((style().dot - HIT) / 2.))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Right, open_menu(menu.clone(), cx))
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     let modifiers = event.modifiers();
                     // Cmd or Shift on a selected node's bead picks commits as
                     // in the commit list; elsewhere Cmd adds the node.
@@ -2115,7 +2160,7 @@ fn beads(
                     }
                     cx.stop_propagation();
                     match event.click_count() {
-                        2 => this.check_out_here(&menu, window, cx),
+                        2 => this.check_out_here(&menu, cx),
                         _ if picked => {}
                         _ => this.click_bead(node, commit.clone(), cx),
                     }
@@ -2181,23 +2226,34 @@ fn bead_count(commits: usize, length: f32) -> usize {
     commits.min(fits).max(2)
 }
 
-/// The node nearest a point at `x`, `y` the way an arrow `key` points, of
-/// nodes as laid out: what lies off to the side counts three times what
-/// lies ahead, so a row or lane is followed before others are reached.
-pub fn nearest(nodes: &[(f32, f32, f32)], x: f32, y: f32, key: &str) -> Option<usize> {
+/// The node nearest node `from` the way an arrow `key` points, of nodes as
+/// laid out: what lies off to the side counts three times what lies ahead,
+/// so a row or lane is followed before others are reached. Left and right
+/// go only to nodes wholly past `from`'s end that way: a bar that starts
+/// further left but runs on past `from`'s start is beside it, not left of it.
+/// Up and down count side to side as the gap between the spans, none where
+/// they overlap, nearer middles first among those.
+pub fn nearest(nodes: &[(f32, f32, f32)], from: (f32, f32, f32), key: &str) -> Option<usize> {
+    let (from_start, from_end, y) = from;
     nodes
         .iter()
         .enumerate()
         .filter_map(|(i, &(start, end, row))| {
-            let (dx, dy) = ((start + end) / 2. - x, row - y);
+            let dy = row - y;
+            let gap = (start - from_end).max(from_start - end).max(0.)
+                + 0.01 * ((start + end) / 2. - (from_start + from_end) / 2.).abs();
             let (ahead, aside) = match key {
-                "left" => (-dx, dy),
-                "right" => (dx, dy),
-                "up" => (-dy, dx),
-                "down" => (dy, dx),
+                "left" => (from_start - end, dy),
+                "right" => (start - from_end, dy),
+                "up" => (-dy, gap),
+                "down" => (dy, gap),
                 _ => return None,
             };
-            (ahead > 1.).then_some((i, ahead + 3. * aside.abs()))
+            let past = match key {
+                "left" | "right" => ahead > 0.,
+                _ => ahead > 1.,
+            };
+            past.then_some((i, ahead + 3. * aside.abs()))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
@@ -2229,13 +2285,14 @@ fn with_menu(
 
 /// A label with its menu on a right-click only. A left click, when the
 /// label has nothing else to do on one (`select`), selects node `hover`, as
-/// a click on the node does, and a double click checks it out in the
-/// current worktree. Hovering it hovers that node too.
+/// a click on the node does, or only its `tip` commit, and a double click
+/// checks it out in the current worktree. Hovering it hovers that node too.
 fn menu_label(
     tag: gpui::Div,
     name: &str,
     target: Target,
     hover: usize,
+    tip: Option<String>,
     select: bool,
     cx: &mut Context<RepoView>,
 ) -> AnyElement {
@@ -2248,15 +2305,18 @@ fn menu_label(
         )
         .on_mouse_down(MouseButton::Right, open_menu(target.clone(), cx))
         .when(select, |label| {
-            label.cursor_pointer().on_click(cx.listener(
-                move |this, event: &ClickEvent, window, cx| {
+            label
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     match event.click_count() {
-                        2 => this.check_out_here(&target, window, cx),
-                        _ => this.click_node(hover, event.modifiers().platform, cx),
+                        2 => this.check_out_here(&target, cx),
+                        _ => match (&tip, event.modifiers().platform) {
+                            (Some(tip), false) => this.select_commit(hover, tip.clone(), cx),
+                            _ => this.click_node(hover, event.modifiers().platform, cx),
+                        },
                     }
-                },
-            ))
+                }))
         })
         .child(tag)
         .into_any_element()
@@ -2379,6 +2439,19 @@ fn current_lines(theme: &Theme) -> [gpui::Div; 2] {
 }
 
 /// A label with the current worktree's lines above and below, when `on`.
+/// The line under what is selected, at `left`, `top`, `width`, in the
+/// text's color.
+fn underline((left, top, width): (f32, f32, f32), theme: &Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width))
+        .h(px(2.5))
+        .rounded(px(1.5))
+        .bg(theme.foreground)
+}
+
 /// A label's shape, as git tags, stashes and branches share it.
 fn pill() -> gpui::Div {
     div()
@@ -2498,15 +2571,41 @@ mod tests {
             (20., 30., 20.),
             (200., 210., 20.),
         ];
-        assert_eq!(nearest(&nodes, 5., 50., "right"), Some(1), "along the row");
-        assert_eq!(nearest(&nodes, 45., 50., "left"), Some(0));
+        assert_eq!(nearest(&nodes, nodes[0], "right"), Some(1), "along the row");
+        assert_eq!(nearest(&nodes, nodes[1], "left"), Some(0));
         assert_eq!(
-            nearest(&nodes, 5., 50., "up"),
+            nearest(&nodes, nodes[0], "up"),
             Some(2),
             "the nearer one above"
         );
-        assert_eq!(nearest(&nodes, 25., 20., "down"), Some(0));
-        assert_eq!(nearest(&nodes, 5., 50., "left"), None, "nothing that way");
+        assert_eq!(nearest(&nodes, nodes[2], "down"), Some(0));
+        assert_eq!(nearest(&nodes, nodes[0], "left"), None, "nothing that way");
+    }
+
+    #[test]
+    fn left_goes_past_a_bar_beside_to_the_one_forked_from() {
+        // A long bar on the main row; two branches fork off its end, the
+        // lower one longer, so its middle is left of the upper one's.
+        let nodes = [(70., 290., 40.), (360., 480., 90.), (360., 440., 140.)];
+        assert_eq!(nearest(&nodes, nodes[1], "left"), Some(0));
+        assert_eq!(nearest(&nodes, nodes[2], "left"), Some(0));
+    }
+
+    #[test]
+    fn up_and_down_go_from_branch_to_branch() {
+        // An old commit and a long bar on the main row; a branch forks off
+        // the bar's end, another below it.
+        let nodes = [
+            (85., 85., 35.),
+            (160., 380., 35.),
+            (450., 575., 82.),
+            (450., 530., 130.),
+        ];
+        assert_eq!(nearest(&nodes, nodes[2], "up"), Some(1));
+        assert_eq!(nearest(&nodes, nodes[2], "down"), Some(3));
+        assert_eq!(nearest(&nodes, nodes[3], "up"), Some(2));
+        // From the main bar's last commit, the branch forking right there.
+        assert_eq!(nearest(&nodes, (380., 380., 35.), "down"), Some(2));
     }
 
     #[test]

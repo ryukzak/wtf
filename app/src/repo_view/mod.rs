@@ -2325,12 +2325,14 @@ impl RepoView {
 
     /// Selects a commit from elsewhere, such as Go To: its node, then the
     /// commit once the node's commits are loaded.
-    fn select_commit(&mut self, node: usize, commit: String, cx: &mut Context<Self>) {
+    pub fn select_commit(&mut self, node: usize, commit: String, cx: &mut Context<Self>) {
         if self.selected_nodes == [node] && !self.commits.is_empty() {
             self.narrow_to(&commit, cx);
         } else {
             self.set_selection(vec![node], cx);
             self.pending_commit = Some(commit);
+            // The node's files would show only until the commit's come.
+            self.files_task = None;
         }
         // From outside the graph: the graph goes to it.
         self.reveal.set(Some(node));
@@ -3595,6 +3597,36 @@ impl Render for RepoView {
                         || (alt && !modifiers.shift && this.focus.is_focused(window)))
                 {
                     this.step_list(keystroke.key == "down", cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // ← in the list gives the graph the keys back, on the
+                // selected branch's last commit, as a click on its label.
+                if keystroke.key == "left"
+                    && !modifiers.modified()
+                    && this.context_menu.is_none()
+                    && this.commit_list_focus.is_focused(window)
+                {
+                    this.focus.focus(window);
+                    if let Some(&node) = this.selected_nodes.last() {
+                        match &this.graph.nodes[node].commits[..] {
+                            [_, .., tip] => this.select_commit(node, tip.id.clone(), cx),
+                            _ => this.click_node(node, false, cx),
+                        }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                // ↩ on a branch, a bar's last commit picked alone, checks it
+                // out here, as a double click on its label does.
+                if keystroke.key == "enter"
+                    && !modifiers.modified()
+                    && this.focus.is_focused(window)
+                    && this.context_menu.is_none()
+                    && let Some(target) = this.selected_branch()
+                {
+                    this.check_out_here(&target, cx);
                     cx.stop_propagation();
                     return;
                 }

@@ -519,6 +519,16 @@ pub fn commit(path: &str, message: &str, amend: bool, no_verify: bool) -> Result
     run_with_input(path, &args, message).map(drop)
 }
 
+/// Checks a branch out in a worktree, or with `detach` a commit on no
+/// branch. A remote branch's name alone makes a local branch tracking it.
+pub fn switch(path: &str, to: &str, detach: bool) -> Result<(), CoreError> {
+    match detach {
+        true => run(path, &["switch", "--detach", to]),
+        false => run(path, &["switch", to]),
+    }
+    .map(drop)
+}
+
 /// The full message of a worktree's latest commit.
 pub fn head_message(path: &str) -> Result<String, CoreError> {
     Ok(run(path, &["log", "-1", "--format=%B"])?

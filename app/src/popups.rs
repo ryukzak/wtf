@@ -663,22 +663,6 @@ pub fn new_branch(repo: &str, name: &str, commit: &str) -> String {
     )
 }
 
-/// Checks a branch out in a worktree; git refuses when changes are in the way
-/// or another worktree has it.
-pub fn switch(worktree: &str, branch: &str) -> String {
-    format!("git -C {} switch {}", quote(worktree), quote(branch))
-}
-
-/// Checks a commit out in a worktree, on no branch; git refuses when changes
-/// are in the way.
-pub fn switch_detached(worktree: &str, commit: &str) -> String {
-    format!(
-        "git -C {} switch --detach {}",
-        quote(worktree),
-        quote(commit)
-    )
-}
-
 pub fn stash_apply(worktree: &str, stash: &str, pop: bool) -> String {
     let verb = if pop { "pop" } else { "apply" };
     format!("git -C {} stash {verb} {}", quote(worktree), quote(stash))
@@ -1070,10 +1054,6 @@ mod tests {
                 .map(|item| item.map_or("—".to_string(), |(_, label)| label.to_string()))
                 .collect();
         assert_eq!(labels[2], "Checkout · wtf");
-        assert_eq!(
-            switch_detached("/my repo", "abc123"),
-            "git -C '/my repo' switch --detach abc123"
-        );
         assert_eq!(worktree_path("/src/wtf", "agent/fix"), "/src/wtf-agent-fix");
         assert_eq!(
             add_worktree_at("/src/wtf", "/src/wtf-x", "x", "abc"),

@@ -408,6 +408,7 @@ impl RepoView {
         };
         let node = self.graph.nodes.get(index)?;
         (self.narrowed.is_empty()
+            && self.pending_commit.is_none()
             && !self.snapshot_mode
             && node.kind != wtf_core::NodeKind::Uncommitted
             && node.commits.len() >= 2)
@@ -429,6 +430,19 @@ impl RepoView {
         // step waits to narrow to its commit, so the message changes once.
         if self.snapshot_mode && (self.commits_task.is_some() || self.pending_commit.is_some()) {
             return self.snapshot.header.borrow().clone();
+        }
+        // A commit stepped to heads the diff at once, from the graph, before
+        // its node's commits load.
+        if let Some(id) = &self.pending_commit {
+            return self
+                .graph
+                .nodes
+                .iter()
+                .flat_map(|node| &node.commits)
+                .find(|commit| commit.id == *id)
+                .cloned()
+                .into_iter()
+                .collect();
         }
         let commits: Vec<Commit> = match (self.narrowed.iter().min(), self.narrowed.iter().max()) {
             (Some(&newest), Some(&oldest)) => self
