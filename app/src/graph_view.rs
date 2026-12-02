@@ -547,7 +547,6 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         .collect();
     // Worktree rows come right after merged branches, newest first by the chosen
     // commit; other lanes follow by where they start.
-    let mut worktree_lane = vec![false; lane_count];
     let mut times: Vec<Option<(i64, i64)>> = vec![None; lane_count];
     for (i, node) in graph
         .nodes
@@ -564,7 +563,6 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         }
         let parent = &graph.nodes[node.parents[0]];
         let lane = lane_row(i);
-        worktree_lane[lane] = true;
         times[lane].get_or_insert((parent.last_time, parent.last_time));
     }
 
@@ -576,13 +574,13 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         }
     };
     // Merged branches come first, named or not: their way back to the main
-    // row then crosses no other row.
-    let group = |lane: usize| match (worktree_lane[lane], touches_main[lane], named[lane]) {
-        (false, true, _) if returns[lane] => 0,
-        (false, true, false) => 0,
-        (true, _, _) => 1,
-        (false, true, true) => 2,
-        (false, false, _) => 3,
+    // row then crosses no other row. Branches come next, checked out in a
+    // worktree or not, so a checkout leaves the rows where they were.
+    let group = |lane: usize| match (touches_main[lane], named[lane]) {
+        (true, _) if returns[lane] => 0,
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, _) => 3,
     };
     // A lane's name, by the refs at its newest node, to keep lanes the rest
     // can't tell apart in a set order.
@@ -619,14 +617,14 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
                 // Off the main row and back: the one that ends first nearest
                 // it, so a lane inside another's run crosses it neither going
                 // out nor coming back.
-                (0 | 2, _) if returns[a] || returns[b] => a_span
+                (0, _) if returns[a] || returns[b] => a_span
                     .1
                     .total_cmp(&b_span.1)
                     .then_with(|| a_span.0.total_cmp(&b_span.0)),
                 // Off it for good: where it ends crosses nothing. One that
                 // starts further left goes further down, its way down
                 // passing no row above.
-                (0 | 2, _) => b_span.0.total_cmp(&a_span.0),
+                (0, _) => b_span.0.total_cmp(&a_span.0),
                 _ => a_span.0.total_cmp(&b_span.0),
             })
             .then_with(|| tie(a, b))
@@ -2560,6 +2558,31 @@ mod tests {
             on_main: graph.main_history(),
             ..graph
         }
+    }
+
+    #[test]
+    fn checking_a_branch_out_leaves_the_rows_where_they_were() {
+        let branch = |lane: usize, time: i64, name: &str| {
+            let mut node = node(lane, &[1], 3, time);
+            node.refs = vec![name.to_string()];
+            node
+        };
+        // A worktree shares its branch's lane, as the graph gives it.
+        let rows = |on: usize| {
+            let mut worktree = node(on - 1, &[on], 0, 30);
+            worktree.kind = NodeKind::Uncommitted;
+            worktree.branch = Some(["newer", "older"][on - 2].to_string());
+            let graph = graph(vec![
+                node(0, &[], 1, 0),
+                node(0, &[0], 5, 1),
+                branch(1, 20, "newer"),
+                branch(2, 10, "older"),
+                worktree,
+            ]);
+            let layout = layout(&graph, WorktreeOrder::LastCommit);
+            (layout.nodes[2].2, layout.nodes[3].2)
+        };
+        assert_eq!(rows(2), rows(3));
     }
 
     #[test]
