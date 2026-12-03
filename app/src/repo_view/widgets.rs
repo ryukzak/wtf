@@ -61,7 +61,7 @@ pub(super) fn side_border_handle(id: &'static str, theme: &Theme) -> Stateful<gp
 /// Where the commit list's text starts, and inside a bar of several
 /// commits, with room for its chevron.
 pub(super) const LIST_PADDING: f32 = 10.;
-pub(super) const LIST_INDENT: f32 = 18.;
+pub(super) const LIST_INDENT: f32 = 28.;
 
 pub(super) fn list_item(
     id: impl Into<gpui::ElementId>,

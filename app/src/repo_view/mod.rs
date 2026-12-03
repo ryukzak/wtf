@@ -453,6 +453,8 @@ pub struct RepoView {
     find_focus: FocusHandle,
     /// The commit list's, for ↑ and ↓ through it and its ⌘A.
     commit_list_focus: FocusHandle,
+    /// Whether the commit list had the keys when the tab was left.
+    list_had_keys: bool,
     /// The last commands used to open a worktree, newest first.
     open_with: Vec<String>,
     /// Shell commands run from the palette, newest first.
@@ -628,6 +630,9 @@ pub struct RepoView {
     commit_rows: RefCell<Vec<lists::LineRow>>,
     /// The selection the commit list last scrolled to.
     commit_list_selection: RefCell<Vec<usize>>,
+    /// The line the commit list last showed, by its top node's key: on
+    /// another, the list starts at its top again.
+    commit_list_line: RefCell<Option<String>>,
     /// A listed commit to scroll to once the list is drawn.
     scroll_to_commit: Cell<Option<usize>>,
     /// The key of the node the commit list's line starts at.
@@ -688,6 +693,12 @@ pub struct RepoView {
     /// The selection saved when the repository was last open, by node keys,
     /// for its first graph to show again.
     restore_keys: Vec<String>,
+    /// The worktree and the commit picked when the repository was last
+    /// open, to come back with its selection.
+    restore_worktree: Option<String>,
+    restore_pick: Option<String>,
+    /// The selection as last saved, so it is written only as it changes.
+    saved_view: String,
     /// The worktree work goes to: the last one selected, the tab's own until
     /// one is. Pull, Push, the palette and Stash act on it; selecting commits
     /// to look at them leaves it.
@@ -805,6 +816,7 @@ impl RepoView {
             find: Default::default(),
             find_focus: cx.focus_handle(),
             commit_list_focus: cx.focus_handle(),
+            list_had_keys: false,
             prune: None,
             prune_folds: HashSet::new(),
             prune_focus: cx.focus_handle(),
@@ -899,6 +911,7 @@ impl RepoView {
             commit_list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
             commit_rows: RefCell::new(Vec::new()),
             commit_list_selection: RefCell::new(Vec::new()),
+            commit_list_line: RefCell::new(None),
             scroll_to_commit: Cell::new(None),
             thread: None,
             folds: HashMap::new(),
@@ -931,6 +944,9 @@ impl RepoView {
             show_all_commands: false,
             window_active: true,
             restore_keys: Vec::new(),
+            restore_worktree: None,
+            restore_pick: None,
+            saved_view: String::new(),
             current_worktree: None,
             awaiting_stash: None,
             log_seq: 0,
@@ -990,6 +1006,14 @@ impl RepoView {
 
     /// The current worktree's path, when one was chosen and the graph still
     /// has it; `None` for the tab's own.
+    /// The node of the worktree at `path`.
+    pub fn worktree_node(&self, path: &str) -> Option<usize> {
+        let path = path.trim_end_matches('/');
+        self.graph.nodes.iter().position(
+            |node| matches!(&node.tip, Revision::Worktree(p) if p.trim_end_matches('/') == path),
+        )
+    }
+
     pub(super) fn current_worktree_path(&self) -> Option<&str> {
         let path = self.current_worktree.as_deref()?;
         let tab = self.repo_path.as_deref().map(|p| p.trim_end_matches('/'));
@@ -1014,6 +1038,12 @@ impl RepoView {
     /// to the front catches up at once.
     pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let was_refreshing = self.active && self.window_active;
+        let was_active = self.active;
+        // The list keeps the keys it had when its tab or window was left.
+        let list = self.commit_list_focus.is_focused(window);
+        if !active {
+            self.list_had_keys = list;
+        }
         self.active = active;
         self.window_active = window.is_window_active();
         if active {
@@ -1022,7 +1052,10 @@ impl RepoView {
             self.log_seq = wtf_core::log_since(self.log_seq)
                 .last()
                 .map_or(self.log_seq, |entry| entry.seq);
-            self.focus.focus(window);
+            match list || (!was_active && self.list_had_keys) {
+                true => self.commit_list_focus.focus(window),
+                false => self.focus.focus(window),
+            }
             self.menus_for = None;
             self.update_menus(cx);
             if !was_refreshing {
@@ -1065,7 +1098,18 @@ impl RepoView {
         self.files.clear();
         self.select_file(None, cx);
         self.attention = Attention::load(&path);
-        self.restore_keys = saved_selection(&path);
+        let saved = saved_selection(&path);
+        self.restore_worktree = saved
+            .iter()
+            .find_map(|field| field.strip_prefix(SAVED_WORKTREE).map(str::to_string));
+        self.restore_pick = saved
+            .iter()
+            .find_map(|field| field.strip_prefix(SAVED_PICK).map(str::to_string));
+        self.restore_keys = saved
+            .into_iter()
+            .filter(|field| !field.starts_with(SAVED_WORKTREE) && !field.starts_with(SAVED_PICK))
+            .collect();
+        self.saved_view.clear();
         (self.folded, self.unfolded) = saved_folds(&path);
         self.current_worktree = None;
         recent::remember(&path);
@@ -1906,7 +1950,16 @@ impl RepoView {
             self.keep_place = same;
             // Shown while the saved one waits, it is not saved over it.
             self.fallback = !waiting.is_empty();
+            // Come back to, the worktree worked in then and the commit
+            // picked in the selection.
+            let pick = match restored && waiting.is_empty() {
+                true => self.restore_saved_worktree(&selected),
+                false => None,
+            };
             self.set_selection(selected, cx);
+            if pick.is_some() {
+                self.pending_commit = pick;
+            }
             self.keep_place = false;
             self.fallback = false;
         } else {
@@ -2150,6 +2203,57 @@ impl RepoView {
             .position(|node| node.stashes.iter().any(|stash| stash == name))
     }
 
+    /// Makes the worktree saved with the selection the current one again,
+    /// when it is still there, and gives the commit then picked when the
+    /// selection holds it.
+    fn restore_saved_worktree(&mut self, selected: &[usize]) -> Option<String> {
+        if let Some(path) = self.restore_worktree.take()
+            && self.worktree_node(&path).is_some()
+        {
+            self.current_worktree = Some(path);
+        }
+        let pick = self.restore_pick.take()?;
+        selected
+            .iter()
+            .filter_map(|&i| self.graph.nodes.get(i))
+            .any(|node| node.commits.iter().any(|commit| commit.id == pick))
+            .then_some(pick)
+    }
+
+    /// Saves the selection, the worktree worked in and the commit picked,
+    /// as they change, for the repository's next opening. Not while a saved
+    /// one still waits for its history, nor before there is any.
+    fn save_view(&mut self) {
+        let Some(repo) = self.repo_path.clone() else {
+            return;
+        };
+        if self.fallback || !self.restore_keys.is_empty() || self.selected_nodes.is_empty() {
+            return;
+        }
+        let picked = self.pending_commit.clone().or_else(|| match self.narrowed[..] {
+            [index] => self.commits.get(index).map(|commit| commit.id.clone()),
+            _ => None,
+        });
+        let fields: Vec<String> = self
+            .selected_nodes
+            .iter()
+            .filter_map(|&i| self.graph.nodes.get(i))
+            .map(|node| node.key.clone())
+            .chain(
+                self.current_worktree
+                    .as_ref()
+                    .map(|path| format!("{SAVED_WORKTREE}{path}")),
+            )
+            .chain(picked.map(|id| format!("{SAVED_PICK}{id}")))
+            .collect();
+        let view = fields.join("\t");
+        if view != self.saved_view {
+            let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+            save_selection(&repo, &fields);
+            self.saved_view = view;
+        }
+    }
+
     fn set_selection(&mut self, selected: Vec<usize>, cx: &mut Context<Self>) {
         // A selection made gives up one waiting to come back.
         self.restore_keys.clear();
@@ -2168,14 +2272,6 @@ impl RepoView {
                 })
         {
             self.current_worktree = Some(path);
-        }
-        if let Some(repo) = self.repo_path.as_ref().filter(|_| !self.fallback) {
-            let keys: Vec<&str> = selected
-                .iter()
-                .filter_map(|&i| self.graph.nodes.get(i))
-                .map(|node| node.key.as_str())
-                .collect();
-            save_selection(repo, &keys);
         }
         self.worktree_split = None;
         self.line_selection = None;
@@ -3427,6 +3523,7 @@ impl Render for RepoView {
         }
         let theme = Theme::for_appearance(window.appearance());
         window.set_window_title(&self.title());
+        self.save_view();
         self.request_summary(cx);
         self.sync_snapshot(cx);
         self.sync_log(cx);
@@ -3802,6 +3899,11 @@ impl Render for RepoView {
 /// What each repository had selected, by node keys: a line a repository,
 /// its path then its keys, tab-separated.
 const SELECTIONS: &str = "selections";
+
+/// Among a saved selection's keys, the worktree worked in and the commit
+/// picked, after these.
+const SAVED_WORKTREE: &str = "@worktree=";
+const SAVED_PICK: &str = "@pick=";
 
 fn saved_selection(repo: &str) -> Vec<String> {
     recent::load_list(SELECTIONS)

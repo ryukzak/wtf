@@ -2520,8 +2520,15 @@ fn menu_label(
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    match event.click_count() {
-                        2 => this.check_out_here(&target, cx),
+                    // A branch checked out in a worktree goes to that
+                    // worktree, as a click on the worktree's own label.
+                    let worktree = match &target {
+                        Target::Worktree { path, .. } => this.worktree_node(path),
+                        _ => None,
+                    };
+                    match (event.click_count(), worktree) {
+                        (2, _) => this.check_out_here(&target, cx),
+                        (_, Some(w)) => this.click_node(w, event.modifiers().platform, cx),
                         _ => match (&tip, event.modifiers().platform) {
                             (Some(tip), false) => this.select_commit(hover, tip.clone(), cx),
                             _ => this.click_node(hover, event.modifiers().platform, cx),

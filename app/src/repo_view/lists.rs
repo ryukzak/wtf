@@ -38,6 +38,19 @@ impl RepoView {
             }
             *self.commit_rows.borrow_mut() = rows;
         }
+        // Another worktree or branch starts at the top, at its changes.
+        let line = self
+            .thread_chain()
+            .first()
+            .map(|&top| self.graph.nodes[top].key.clone());
+        if *self.commit_list_line.borrow() != line {
+            *self.commit_list_line.borrow_mut() = line;
+            *self.commit_list_selection.borrow_mut() = self.selected_nodes.clone();
+            self.commit_list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        }
         // A new selection starts at the top of the panel, with the heading
         // over it.
         if self.commit_list_selection.borrow().as_slice() != self.selected_nodes.as_slice() {
@@ -47,13 +60,15 @@ impl RepoView {
                 | LineRow::Bar { covered, .. }
                 | LineRow::Commit { covered, .. }
                 | LineRow::MergedIn { covered, .. } => *covered,
-                LineRow::Detached => false,
                 LineRow::Loose(_) => true,
-                LineRow::Heading(..) => false,
+                LineRow::Detached(_) | LineRow::Heading(..) | LineRow::Unpushed { .. } => false,
             });
             if let Some(first) = first {
                 let rows = self.commit_rows.borrow();
-                let heading = matches!(rows.get(first.wrapping_sub(1)), Some(LineRow::Heading(..)));
+                let heading = matches!(
+                    rows.get(first.wrapping_sub(1)),
+                    Some(LineRow::Heading(..) | LineRow::Unpushed { .. })
+                );
                 self.commit_list_state.scroll_to(gpui::ListOffset {
                     item_ix: first - usize::from(heading),
                     offset_in_item: px(0.),
@@ -239,6 +254,133 @@ impl RepoView {
         self.graph.merged_in.get(&merge.id)?.get(k)
     }
 
+    /// The local branch the line's top is on, and where it stands with its
+    /// upstream: which of the line's commits are not pushed.
+    fn line_sync(&self, chain: &[usize]) -> Option<LineSync> {
+        let nodes = &self.graph.nodes;
+        let &top = chain.first()?;
+        let local = |name: &String| {
+            self.graph
+                .branches
+                .iter()
+                .find(|b| b.name == *name && !b.remote)
+        };
+        let branch = match &nodes[top].branch {
+            Some(name) => local(name),
+            None => nodes[top].refs.iter().find_map(local),
+        }?;
+        let tip = branch.upstream.as_ref().and_then(|upstream| {
+            self.graph
+                .branches
+                .iter()
+                .find(|b| b.name == *upstream && b.remote)
+                .map(|b| b.commit.as_str())
+        });
+        let shared = |index: usize| {
+            self.graph.on_main.get(index).copied().unwrap_or(false) || nodes[index].channel
+        };
+        let on_main = branch.name == self.graph.main || branch.channel;
+        // The line's commits, newest first, down to the upstream's tip.
+        let commits = chain.iter().flat_map(|&index| {
+            nodes[index]
+                .commits
+                .iter()
+                .rev()
+                .map(move |commit| (index, commit.id.as_str()))
+        });
+        let order: Vec<String> = match tip {
+            Some(tip) if commits.clone().any(|(_, id)| id == tip) => commits
+                .take_while(|&(_, id)| id != tip)
+                .map(|(_, id)| id.to_string())
+                .collect(),
+            // The upstream's tip off the line: as many as git counts.
+            Some(_) => commits
+                .take(branch.ahead as usize)
+                .map(|(_, id)| id.to_string())
+                .collect(),
+            // Never pushed: all its own, when there is a remote to push to.
+            None if on_main || self.graph.remotes.is_empty() => Vec::new(),
+            None => commits
+                .take_while(|&(index, _)| !shared(index))
+                .map(|(_, id)| id.to_string())
+                .collect(),
+        };
+        let count = match branch.ahead {
+            0 => order.len(),
+            ahead => ahead as usize,
+        };
+        Some(LineSync {
+            branch: branch.name.clone(),
+            upstream: branch.upstream.clone(),
+            ahead: branch.ahead,
+            behind: branch.behind,
+            unpushed: order.iter().cloned().collect(),
+            order,
+            count,
+        })
+    }
+
+    /// Under the line's changes: its worktree, its branch, and how far it
+    /// is from its upstream.
+    fn line_info(&self, chain: &[usize], sync: Option<&LineSync>) -> String {
+        let Some(node) = chain.first().map(|&top| &self.graph.nodes[top]) else {
+            return String::new();
+        };
+        let worktree = (node.kind == wtf_core::NodeKind::Uncommitted)
+            .then(|| graph_view::worktree_label(node, self.worktree_names))
+            .filter(|label| !label.is_empty());
+        let branch = match sync {
+            Some(sync) => sync.branch.clone(),
+            None => node
+                .branch
+                .clone()
+                .or_else(|| node.refs.first().cloned())
+                .unwrap_or_default(),
+        };
+        let note = match sync {
+            None => String::new(),
+            Some(LineSync { upstream: None, .. }) if self.graph.remotes.is_empty() => String::new(),
+            Some(LineSync { upstream: None, .. }) => "not on a remote".into(),
+            Some(LineSync {
+                upstream: Some(upstream),
+                ahead,
+                behind,
+                ..
+            }) => {
+                let remote = upstream.split('/').next().unwrap_or(upstream);
+                match (ahead, behind) {
+                    (0, 0) => format!("in step with {remote}"),
+                    (ahead, 0) => format!("{remote} ↑{ahead}"),
+                    (0, behind) => format!("{remote} ↓{behind}"),
+                    (ahead, behind) => format!("{remote} ↑{ahead} ↓{behind}"),
+                }
+            }
+        };
+        // A worktree's label may name its branch already.
+        let branch = (!branch.is_empty()
+            && !worktree
+                .as_ref()
+                .is_some_and(|label| label.contains(&branch)))
+        .then_some(branch);
+        worktree
+            .map(|label| format!("⌂ {label}"))
+            .into_iter()
+            .chain(branch)
+            .chain((!note.is_empty()).then_some(note))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// The upstream of local branch `name`, else the name itself.
+    fn upstream_or(&self, name: &str) -> String {
+        self.graph
+            .branches
+            .iter()
+            .find(|b| b.name == name && !b.remote)
+            .and_then(|b| b.upstream.clone())
+            .unwrap_or_else(|| name.to_string())
+    }
+
     /// The rows of the list's line.
     fn line_rows(&self) -> Vec<LineRow> {
         let nodes = &self.graph.nodes;
@@ -266,68 +408,53 @@ impl RepoView {
             self.graph.on_main.get(index).copied().unwrap_or(false) || nodes[index].channel
         };
         let now = now_seconds();
+        let sync = self.line_sync(&chain);
+        let info = self.line_info(&chain, sync.as_ref());
         // A line no worktree is on says so where the changes would be.
         if chain
             .first()
             .is_some_and(|&top| nodes[top].kind != wtf_core::NodeKind::Uncommitted)
         {
-            rows.push(LineRow::Heading("Uncommitted".to_string(), String::new()));
-            rows.push(LineRow::Detached);
+            rows.push(LineRow::Detached(info.clone()));
         }
-        let (mut own_seen, mut shared_seen) = (false, false);
+        let unpushed = |id: &str| sync.as_ref().is_some_and(|s| s.unpushed.contains(id));
+        let line_branch = sync.as_ref().map(|s| s.branch.clone());
+        // The sections met so far, in order: not pushed, the branch's own
+        // on its upstream, and what it shares with the line it grew from.
+        let (mut unpushed_seen, mut own_seen, mut shared_seen) = (false, false, false);
         for (at, &index) in chain.iter().enumerate() {
             let node = &nodes[index];
             let covered = (from..=to).contains(&at);
             if node.kind == wtf_core::NodeKind::Uncommitted {
-                rows.push(LineRow::Heading("Uncommitted".to_string(), String::new()));
                 rows.push(LineRow::Uncommitted {
                     node: index,
                     covered,
+                    info: info.clone(),
+                    synced: sync
+                        .as_ref()
+                        .is_some_and(|s| s.upstream.is_some() && s.unpushed.is_empty()),
                 });
                 continue;
             }
             let is_shared = shared(index);
-            if is_shared && !shared_seen {
-                shared_seen = true;
-                let name = match self.graph.on_main.get(index) {
-                    Some(true) => self.graph.main.clone(),
-                    _ => node
-                        .refs
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "Earlier".into()),
-                };
-                let note = match (own_seen, node.commits.last()) {
-                    (true, Some(fork)) => format!("forked {}", ago(fork.time, now)),
-                    _ => String::new(),
-                };
-                rows.push(LineRow::Heading(name, note));
-            } else if !is_shared && !own_seen {
-                own_seen = true;
-                let name = chain
-                    .first()
-                    .and_then(|&top| nodes[top].branch.clone())
-                    .or_else(|| node.refs.first().cloned())
-                    .unwrap_or_else(|| "Commits".into());
-                rows.push(LineRow::Heading(name, String::new()));
-            }
-            // A bar of several commits has a header: a click selects them
-            // all, and folded, its summary stands for them.
-            if node.commits.len() >= 2 {
-                let folded = self.folds.get(&node.key).copied().unwrap_or(false);
-                rows.push(LineRow::Bar {
-                    node: index,
-                    covered,
-                    folded,
+            // Its newest commits not on the upstream lead the list, each on
+            // its own; the rest stay a bar.
+            let cut = (0..node.commits.len())
+                .rev()
+                .take_while(|&at| unpushed(&node.commits[at].id))
+                .last()
+                .unwrap_or(node.commits.len());
+            if cut < node.commits.len() && !unpushed_seen {
+                unpushed_seen = true;
+                let sync = sync.as_ref();
+                rows.push(LineRow::Unpushed {
+                    count: sync.map_or(0, |s| s.count),
+                    key: sync.map(|s| s.order.join(",")).unwrap_or_default(),
                 });
-                if folded {
-                    continue;
-                }
             }
-            // A merge folds what it brought in under it, open at first.
             let side = sides.get(&index);
             let side_folded = self.folds.get(&side_key(node)).copied().unwrap_or(false);
-            for at in (0..node.commits.len()).rev() {
+            let commit_rows = |rows: &mut Vec<LineRow>, at: usize| {
                 // A merge into a release line folds what it brought too,
                 // though the graph leaves that out.
                 let id = &node.commits[at].id;
@@ -338,6 +465,7 @@ impl RepoView {
                     at,
                     covered,
                     shared: is_shared,
+                    unpushed: at >= cut,
                     side: false,
                     merged: match (at == 0 && side.is_some(), brought) {
                         (true, _) => Some(side_folded),
@@ -353,6 +481,64 @@ impl RepoView {
                         covered,
                     }));
                 }
+            };
+            for at in (cut..node.commits.len()).rev() {
+                commit_rows(&mut rows, at);
+            }
+            if cut > 0 {
+                if is_shared && !shared_seen {
+                    shared_seen = true;
+                    let name = match self.graph.on_main.get(index) {
+                        Some(true) => self.graph.main.clone(),
+                        _ => node
+                            .refs
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "Earlier".into()),
+                    };
+                    // The line's own branch is on its upstream; another's
+                    // is where it forked.
+                    let (title, note) = match (&line_branch, own_seen, node.commits.last()) {
+                        (Some(branch), _, _) if *branch == name => {
+                            (format!("On {}", self.upstream_or(&name)), String::new())
+                        }
+                        (_, true, Some(fork)) => (
+                            format!("Forked from {name}"),
+                            format!("forked {}", ago(fork.time, now)),
+                        ),
+                        _ => (name, String::new()),
+                    };
+                    rows.push(LineRow::Heading(title, note));
+                } else if !is_shared && !own_seen {
+                    own_seen = true;
+                    let name = chain
+                        .first()
+                        .and_then(|&top| nodes[top].branch.clone())
+                        .or_else(|| node.refs.first().cloned())
+                        .unwrap_or_else(|| "Commits".into());
+                    let title = match sync.as_ref().and_then(|s| s.upstream.clone()) {
+                        Some(upstream) => format!("On {upstream}"),
+                        None => name,
+                    };
+                    rows.push(LineRow::Heading(title, String::new()));
+                }
+                // A bar of several commits has a caption: a click selects
+                // them all, and folded, its summary stands for them.
+                if cut >= 2 {
+                    let folded = self.folds.get(&node.key).copied().unwrap_or(false);
+                    rows.push(LineRow::Bar {
+                        node: index,
+                        count: cut,
+                        covered,
+                        folded,
+                    });
+                    if folded {
+                        continue;
+                    }
+                }
+                for at in (0..cut).rev() {
+                    commit_rows(&mut rows, at);
+                }
             }
             if let Some(side) = side.filter(|_| !side_folded) {
                 // A selected merge's diff holds what it merged.
@@ -366,6 +552,7 @@ impl RepoView {
                                 at,
                                 covered,
                                 shared: is_shared,
+                                unpushed: false,
                                 side: true,
                                 merged: None,
                             }),
@@ -383,41 +570,152 @@ impl RepoView {
         let now = now_seconds();
         match line_row {
             LineRow::Heading(text, note) => heading_with(text, note, theme).into_any_element(),
+            LineRow::Unpushed { count, key } => {
+                // What the model makes of them, under the title.
+                let size = (preferences::ui_size() * 0.7).round();
+                let (title, waiting) = match self.summaries.get(&key) {
+                    Some(Some(Ok(summary))) if preferences::summaries() => {
+                        (summary.header.clone(), false)
+                    }
+                    Some(None) => (
+                        self.replaced_summaries
+                            .get(&key)
+                            .filter(|_| preferences::summaries())
+                            .map(|old| old.header.clone())
+                            .unwrap_or_default(),
+                        true,
+                    ),
+                    _ => (String::new(), false),
+                };
+                let mark = match waiting {
+                    true => working_mark("summarizing-unpushed", size, theme).into_any_element(),
+                    false => ai_mark(size, None, theme).into_any_element(),
+                };
+                // Waiting on the first one, a shimmer says what is coming.
+                let text = match title.is_empty() {
+                    true => shimmer(
+                        "summarizing-unpushed-text",
+                        format!("Summarizing {count} commits…"),
+                        theme.secondary,
+                        theme.foreground,
+                    )
+                    .into_any_element(),
+                    false => div().truncate().child(title.clone()).into_any_element(),
+                };
+                let summary = (waiting || !title.is_empty()).then(|| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(LIST_PADDING))
+                        .pr(px(10.))
+                        .pb(px(6.))
+                        .text_sm()
+                        .text_color(theme.secondary)
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+                        .child(mark)
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        heading_with(format!("Not pushed · {count}"), String::new(), theme)
+                            .text_color(theme.lanes[3]),
+                    )
+                    .children(summary)
+                    .into_any_element()
+            }
             LineRow::Uncommitted {
                 node: index,
                 covered,
+                info,
+                synced,
             } => {
                 let node = &self.graph.nodes[index];
-                let label = graph_view::worktree_label(node, self.worktree_names);
-                let detail = match (node.added, node.removed) {
-                    (0, 0) => format!("{label} · no changes"),
-                    (added, removed) => format!("{label} · +{added} −{removed}"),
+                let (added, removed) = (node.added, node.removed);
+                let clean = added == 0 && removed == 0;
+                let orange = theme.lanes[3];
+                let green = theme.lanes[4];
+                let line = div().flex().items_center().gap(px(8.));
+                let card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .text_sm();
+                let card = match (clean, covered) {
+                    (_, true) => card.border_color(theme.accent).bg(theme.selection),
+                    (true, false) => card
+                        .border_dashed()
+                        .border_color(theme.secondary.opacity(0.6))
+                        .text_color(theme.secondary),
+                    (false, false) => card
+                        .border_color(orange.opacity(0.45))
+                        .bg(orange.opacity(0.08)),
                 };
-                let item = list_item(("uncommitted", index), covered, theme);
+                let check = || div().flex_none().text_color(green).child("✓");
+                let line = match clean {
+                    true => line
+                        .child(check())
+                        .child(div().flex_1().truncate().child("No uncommitted changes"))
+                        .when(synced, |card| {
+                            card.child(check())
+                                .child(div().flex_none().child("Nothing to push"))
+                        }),
+                    false => line
+                        .child(div().flex_none().text_xs().text_color(orange).child("◆"))
+                        .child(div().flex_1().truncate().child("Uncommitted changes"))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.lanes[4])
+                                .child(format!("+{added}")),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.error)
+                                .child(format!("−{removed}")),
+                        ),
+                };
+                let card = card.child(line).when(!info.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .truncate()
+                            .pl(px(20.))
+                            .text_xs()
+                            .text_color(theme.secondary)
+                            .child(info),
+                    )
+                });
+                let item = div()
+                    .id(("uncommitted", index))
+                    .px(px(LIST_PADDING))
+                    .pt(px(8.))
+                    .pb(px(4.))
+                    .cursor_pointer();
                 let item = match covered {
-                    true => bar(item, theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.show_all_commits(cx))),
-                    false => hoverable(item, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    true => item.on_click(cx.listener(|this, _, _, cx| this.show_all_commits(cx))),
+                    false => item.on_click(cx.listener(move |this, _, _, cx| {
                         this.select_and_reveal(index, cx);
                         this.keep_list_scroll();
                     })),
                 };
-                item.child(div().truncate().child("Uncommitted changes"))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.secondary)
-                            .child(detail),
-                    )
-                    .into_any_element()
+                item.child(card).into_any_element()
             }
             LineRow::Bar {
                 node: index,
+                count,
                 covered,
                 folded,
-            } => self.bar_header(index, covered, folded, theme, cx),
-            LineRow::Detached => {
+            } => self.bar_header(index, count, covered, folded, theme, cx),
+            LineRow::Detached(info) => {
                 let current = self.current_worktree_node();
                 let label = current
                     .map(|node| {
@@ -425,15 +723,41 @@ impl RepoView {
                     })
                     .map(|label| format!("{label} is elsewhere · click to go back"))
                     .unwrap_or_default();
-                hoverable(list_item("detached", false, theme), theme)
-                    .text_color(theme.secondary)
+                div()
+                    .id("detached")
+                    .px(px(LIST_PADDING))
+                    .pt(px(8.))
+                    .pb(px(4.))
                     .when_some(current, |item, node| {
-                        item.on_click(
+                        item.cursor_pointer().on_click(
                             cx.listener(move |this, _, _, cx| this.select_and_reveal(node, cx)),
                         )
                     })
-                    .child(div().truncate().child("Detached from worktree"))
-                    .child(div().truncate().text_xs().child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(theme.secondary.opacity(0.6))
+                            .text_sm()
+                            .text_color(theme.secondary)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(div().flex_none().child("Detached from worktree"))
+                                    .child(div().flex_1().truncate().text_xs().child(label)),
+                            )
+                            .when(!info.is_empty(), |card| {
+                                card.child(div().truncate().text_xs().child(info))
+                            }),
+                    )
                     .into_any_element()
             }
             LineRow::Commit {
@@ -441,6 +765,7 @@ impl RepoView {
                 at,
                 covered,
                 shared,
+                unpushed,
                 side,
                 merged,
             } => {
@@ -478,25 +803,12 @@ impl RepoView {
                         this.keep_list_scroll();
                     })),
                 };
-                // Under a bar's header, a guide down to its last commit.
-                let item = match (side, self.graph.nodes[node].commits.len() >= 2) {
-                    (true, _) => {
-                        item.pl(px(LIST_INDENT + SIDE_INDENT - if covered { 4. } else { 0. }))
-                    }
-                    (false, false) if merged.is_some() => indented(item, covered),
-                    (false, true) => guide(
-                        indented(item, covered),
-                        covered,
-                        false,
-                        // A merge's own chevron ends the line above it.
-                        match (at == 0, merged.is_some()) {
-                            (true, true) => Some(LIST_ITEM_HEIGHT - 6.),
-                            (true, false) => Some(8.),
-                            _ => None,
-                        },
-                        theme,
-                    ),
-                    (false, false) => item,
+                // Under a bar's caption, set in under its chevron; not
+                // pushed, marked down the left.
+                let item = match (side, unpushed) {
+                    (true, _) => item.pl(px(LIST_INDENT + SIDE_INDENT - edge(covered))),
+                    (false, true) => unpushed_edge(indented(item, covered), theme),
+                    (false, false) => indented(item, covered),
                 };
                 let brought = self.graph.merged_in.get(&commit.id);
                 let fold = merged.map(|folded| {
@@ -557,28 +869,28 @@ impl RepoView {
                         this.keep_list_scroll();
                     })),
                 };
-                let item = item.pl(px(LIST_INDENT + SIDE_INDENT - if covered { 4. } else { 0. }));
+                let item = item.pl(px(LIST_INDENT + SIDE_INDENT - edge(covered)));
                 self.commit_row(item, commit, now, None, theme, cx)
             }
             LineRow::Loose(index) => {
                 let commit = &self.commits[index];
                 let picked = self.narrowed.is_empty() || self.narrowed.contains(&index);
-                let item = bar(list_item(("loose", index), picked, theme), theme).on_click(
-                    cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let item = indented(bar(list_item(("loose", index), picked, theme), theme), true)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.commit_list_focus.focus(window);
                         this.click_commit(index, event.modifiers(), cx)
-                    }),
-                );
+                    }));
                 self.commit_row(item, commit, now, None, theme, cx)
             }
         }
     }
 
-    /// A bar's header: a chevron that folds it, then its summary, or what
-    /// stands for one, over its count and age.
+    /// A bar's caption, on one line: a chevron that folds it, its summary
+    /// or what stands for one, then its count and age.
     fn bar_header(
         &self,
         index: usize,
+        count: usize,
         covered: bool,
         folded: bool,
         theme: &Theme,
@@ -586,8 +898,10 @@ impl RepoView {
     ) -> AnyElement {
         let node = &self.graph.nodes[index];
         let key = node.key.clone();
-        let count = node.commits.len();
-        let age = short_age(node.last_time, now_seconds());
+        let time = node.commits[..count]
+            .last()
+            .map_or(node.last_time, |commit| commit.time);
+        let age = short_age(time, now_seconds());
         let (title, waiting) = match self.summaries.get(&bar_summary_key(node)) {
             Some(Some(Ok(summary))) if preferences::summaries() => (summary.header.clone(), false),
             // Asked for again: the old one until the new one comes.
@@ -609,14 +923,21 @@ impl RepoView {
                 .cloned()
                 .unwrap_or_else(|| format!("{count} commits")),
         };
-        let detail = format!("{count} commits · {age}");
+        let detail = format!("{count} · {age}");
         let summarized = !waiting
             && self
                 .summaries
                 .get(&bar_summary_key(node))
                 .is_some_and(|summary| matches!(summary, Some(Ok(_))) && preferences::summaries());
         let whole = self.narrowed.is_empty() && self.pending_commit.is_none();
-        let item = list_item(("bar", index), covered && whole, theme);
+        let item = list_item(("bar", index), covered && whole, theme)
+            .h(px(BAR_CAPTION_HEIGHT))
+            .flex_row()
+            .justify_start()
+            .items_center()
+            .gap(px(6.))
+            .text_xs()
+            .text_color(theme.secondary);
         let item = indented(
             match covered {
                 true => bar(item, theme),
@@ -632,13 +953,9 @@ impl RepoView {
             (false, true) => Some(ai_mark(size, None, theme).into_any_element()),
             _ => None,
         };
-        let item = match folded {
-            true => item,
-            false => guide(item, covered, true, None, theme),
-        };
         // Its menu acts on all its commits; what takes one, such as a
         // checkout, takes its newest.
-        let menu = match &node.commits[..] {
+        let menu = match &node.commits[..count] {
             [] => None,
             [only] => Some(Target::Commit {
                 commit: only.id.clone(),
@@ -686,48 +1003,34 @@ impl RepoView {
             }
             this.keep_list_scroll();
         }))
+        // The chevron hangs in the padding, so the title lines up with
+        // the commits' summaries.
         .child(
             div()
+                .id(("fold", index))
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                // The chevron hangs in the padding, on the title's line.
-                .child(
-                    div()
-                        .id(("fold", index))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(12.))
-                        .ml(px(-15.))
-                        .mr(px(-3.))
-                        .cursor_pointer()
-                        .child(chevron(!folded, theme.secondary, 10.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.folds.insert(key.clone(), !folded);
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .children(mark),
+                .justify_center()
+                .w(px(12.))
+                .ml(px(-HANG))
+                .mr(px(HANG - 12. - 6.))
+                .cursor_pointer()
+                .child(chevron(!folded, theme.secondary, 10.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.folds.insert(key.clone(), !folded);
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
         )
+        .child(div().flex_1().min_w_0().truncate().child(title))
+        .children(mark)
         .child(
             div()
                 .id(("bar-detail", index))
-                .truncate()
-                .text_xs()
-                .text_color(theme.secondary)
+                .flex_none()
                 .child(detail)
-                .tooltip(time_tip(node.last_time)),
+                .tooltip(time_tip(time)),
         )
         .into_any_element()
     }
@@ -744,6 +1047,15 @@ impl RepoView {
         if self.bar_summary_running || !preferences::summaries() {
             return;
         }
+        // What is not pushed first, when the list has it.
+        let unpushed = self.commit_rows.borrow().iter().find_map(|row| match row {
+            LineRow::Unpushed { key, .. } if !key.is_empty() => Some(key.clone()),
+            _ => None,
+        });
+        if let Some(key) = unpushed.filter(|key| !self.summaries.contains_key(key)) {
+            self.request_unpushed_summary(key, cx);
+            return;
+        }
         let next = self.summary_wanted.borrow().iter().copied().find(|&node| {
             self.graph
                 .nodes
@@ -756,15 +1068,55 @@ impl RepoView {
     }
 
     pub(super) fn request_bar_summary(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (Some(node), Some(repo)) = (self.graph.nodes.get(index), self.repo_path.clone()) else {
+        let Some(node) = self.graph.nodes.get(index) else {
             return;
         };
         let key = bar_summary_key(node);
+        let commits: Vec<Commit> = node.commits.iter().rev().cloned().collect();
+        let (base, tip) = (node.base.clone(), node.tip.clone());
+        self.summarize_list_commits(key, commits, base, tip, cx);
+    }
+
+    /// Sums up the commits not pushed, keyed as a selection of them is:
+    /// their ids, newest first.
+    fn request_unpushed_summary(&mut self, key: String, cx: &mut Context<Self>) {
+        let by_id: HashMap<&str, &Commit> = self
+            .graph
+            .nodes
+            .iter()
+            .flat_map(|node| &node.commits)
+            .map(|commit| (commit.id.as_str(), commit))
+            .collect();
+        let Some(commits) = key
+            .split(',')
+            .map(|id| by_id.get(id).map(|&commit| commit.clone()))
+            .collect::<Option<Vec<Commit>>>()
+        else {
+            return;
+        };
+        let (Some(newest), Some(oldest)) = (commits.first(), commits.last()) else {
+            return;
+        };
+        let (base, tip) = (oldest.parent.clone(), Revision::Commit(newest.id.clone()));
+        self.summarize_list_commits(key, commits, base, tip, cx);
+    }
+
+    /// Asks the model to sum up `commits`, newest first, and keeps what it
+    /// says by `key`.
+    fn summarize_list_commits(
+        &mut self,
+        key: String,
+        commits: Vec<Commit>,
+        base: Option<String>,
+        tip: Revision,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repo_path.clone() else {
+            return;
+        };
         if !preferences::summaries() || self.summaries.contains_key(&key) {
             return;
         }
-        let commits: Vec<Commit> = node.commits.iter().rev().cloned().collect();
-        let (base, tip) = (node.base.clone(), node.tip.clone());
         self.summaries.insert(key.clone(), None);
         self.bar_summary_running = true;
         let prompt = preferences::summary_template(&repo);
@@ -810,8 +1162,8 @@ impl RepoView {
                 .items_center()
                 .justify_center()
                 .w(px(12.))
-                .ml(px(-15.))
-                .mr(px(3.))
+                .ml(px(-HANG))
+                .mr(px(HANG - 12.))
                 .cursor_pointer()
                 .child(chevron(!folded, theme.secondary, 10.))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1152,24 +1504,40 @@ const VIEW_ROWS: usize = 30;
 pub(super) enum LineRow {
     /// A section title and a note on its right.
     Heading(String, String),
-    /// A worktree's changes; `covered` when the diff shows them.
-    Uncommitted { node: usize, covered: bool },
+    /// The section of commits not on the upstream: how many, and the key
+    /// their summary is kept by.
+    Unpushed { count: usize, key: String },
+    /// A worktree's changes, with its worktree, branch and upstream under
+    /// them; `covered` when the diff shows them, `synced` when nothing
+    /// waits to be pushed either.
+    Uncommitted {
+        node: usize,
+        covered: bool,
+        info: String,
+        synced: bool,
+    },
     /// A graph node's commit, by its place in the node.
     Commit {
         node: usize,
         at: usize,
         covered: bool,
         shared: bool,
+        /// Not on the branch's upstream yet.
+        unpushed: bool,
         /// On a branch merged into the line, under its merge.
         side: bool,
         /// On a merge that brought commits in: whether they are folded.
         merged: Option<bool>,
     },
-    /// In place of a worktree's changes on a line no worktree is on.
-    Detached,
+    /// In place of a worktree's changes on a line no worktree is on, with
+    /// the line's branch and upstream.
+    Detached(String),
     /// The header of a bar of several commits.
     Bar {
         node: usize,
+        /// How many of its commits, oldest first, it heads: those past
+        /// them are in the section not pushed.
+        count: usize,
         covered: bool,
         folded: bool,
     },
@@ -1185,6 +1553,20 @@ pub(super) enum LineRow {
     },
 }
 
+/// Where the list's line stands with its upstream.
+struct LineSync {
+    branch: String,
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+    /// The line's commits not on the upstream, by id.
+    unpushed: HashSet<String>,
+    /// The same, newest first.
+    order: Vec<String>,
+    /// How many commits the upstream lacks, as git counts them.
+    count: usize,
+}
+
 /// A short id, the author's first name and an age.
 fn commit_detail(commit: &Commit, now: i64) -> String {
     let author = commit.author.split_whitespace().next().unwrap_or_default();
@@ -1197,14 +1579,35 @@ fn commit_detail(commit: &Commit, now: i64) -> String {
 
 /// A row the diff covers: a bar along its left edge.
 fn bar(item: Stateful<gpui::Div>, theme: &Theme) -> Stateful<gpui::Div> {
-    item.border_l(px(4.))
+    item.border_l(px(EDGE))
         .border_color(theme.accent)
-        .pl(px(LIST_PADDING - 4.))
+        .pl(px(LIST_PADDING - EDGE))
 }
 
-/// A bar's header or one of its commits, set in under its chevron.
+/// How much of a row's padding the diff's edge takes.
+fn edge(covered: bool) -> f32 {
+    if covered { EDGE } else { 0. }
+}
+
+/// The width of the edge down the rows the diff covers.
+const EDGE: f32 = 2.;
+
+/// A bar's commit, set in under its chevron.
 fn indented(item: Stateful<gpui::Div>, covered: bool) -> Stateful<gpui::Div> {
-    item.pl(px(LIST_INDENT - if covered { 4. } else { 0. }))
+    item.pl(px(LIST_INDENT - edge(covered)))
+}
+
+/// A commit not pushed: an orange edge under the section's title.
+fn unpushed_edge(item: Stateful<gpui::Div>, theme: &Theme) -> Stateful<gpui::Div> {
+    item.relative().child(
+        div()
+            .absolute()
+            .left(px(LIST_PADDING))
+            .top(px(5.))
+            .bottom(px(5.))
+            .w(px(EDGE))
+            .bg(theme.lanes[3]),
+    )
 }
 
 /// A section title with a note on the right.
@@ -1213,50 +1616,27 @@ fn heading_with(text: String, note: String, theme: &Theme) -> gpui::Div {
         .flex_none()
         .pl(px(LIST_PADDING))
         .pr(px(10.))
-        .pt(px(8.))
-        .pb(px(2.))
+        .pt(px(14.))
+        .pb(px(4.))
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.secondary)
         .flex()
         .justify_between()
         .gap(px(8.))
-        .child(div().truncate().child(text))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(text.to_uppercase()),
+        )
         .child(
             div()
                 .flex_none()
                 .font_weight(gpui::FontWeight::NORMAL)
                 .child(note),
         )
-}
-
-/// A line down the gutter under a bar's chevron, through its commits: from
-/// under the chevron on the header, and ending short on the last commit.
-/// Not on the selected bar, which its blue edge marks.
-fn guide(
-    item: Stateful<gpui::Div>,
-    covered: bool,
-    header: bool,
-    end: Option<f32>,
-    theme: &Theme,
-) -> Stateful<gpui::Div> {
-    // A selected bar has its blue edge to show where it ends.
-    if covered {
-        return item;
-    }
-    let left = LIST_INDENT - 9.;
-    let top = if header { 26. } else { 0. };
-    // On the last row, how far short of its bottom the line stops.
-    let bottom = end.unwrap_or(0.);
-    item.relative().child(
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .h(px(LIST_ITEM_HEIGHT - top - bottom))
-            .w(px(1.))
-            .bg(theme.secondary.opacity(0.5)),
-    )
 }
 
 /// A row outside the diff on the branch's own line: a click selects it.
@@ -1286,6 +1666,13 @@ fn side_key(merge: &wtf_core::GraphNode) -> String {
 fn merged_key(merge: &str) -> String {
     format!("merged:{merge}")
 }
+
+/// How far a chevron hangs out to the left of what it folds: back to the
+/// list's edge, in line with the section titles.
+const HANG: f32 = LIST_INDENT - LIST_PADDING;
+
+/// A bar's caption, a line shorter than a commit's two.
+const BAR_CAPTION_HEIGHT: f32 = 26.;
 
 /// How much further in a merge's commits sit than the merge.
 const SIDE_INDENT: f32 = 12.;
