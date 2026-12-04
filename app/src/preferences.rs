@@ -236,6 +236,12 @@ pub fn fetch_prune(repo: &str) -> bool {
     git_bool(&ProjectSetting::Prune.value(&Scope::Repo(repo.to_string())))
 }
 
+/// Whether Markdown and JSON files of `repo` show as they read, unless one
+/// is switched.
+pub fn preview_files(repo: &str) -> bool {
+    git_bool(&ProjectSetting::Preview.value(&Scope::Repo(repo.to_string())))
+}
+
 /// The option the Pull (`false`) or Push (`true`) button runs in `repo`.
 pub fn sync_option(push: bool, repo: &str) -> usize {
     let setting = match push {
@@ -587,6 +593,7 @@ struct Own {
     idle_days: Option<String>,
     fetch_minutes: Option<String>,
     prune: Option<String>,
+    preview: Option<String>,
     /// The Pull and Push buttons' options, as places in their lists.
     pull: Option<String>,
     push: Option<String>,
@@ -629,6 +636,7 @@ fn own(scope: &Scope) -> Own {
         idle_days: value(ProjectSetting::IdleDays),
         fetch_minutes: value(ProjectSetting::FetchMinutes),
         prune: value(ProjectSetting::Prune).map(|on| git_bool(&on).to_string()),
+        preview: value(ProjectSetting::Preview).map(|on| git_bool(&on).to_string()),
         pull: pull_option(config).map(|at| at.to_string()),
         push,
         name: value(ProjectSetting::Name),
@@ -836,6 +844,7 @@ enum ProjectSetting {
     Push,
     Name,
     Email,
+    Preview,
 }
 
 impl ProjectSetting {
@@ -851,6 +860,7 @@ impl ProjectSetting {
             ProjectSetting::IdleDays => "wtf.idleDays",
             ProjectSetting::FetchMinutes => "wtf.fetchMinutes",
             ProjectSetting::Prune => "fetch.prune",
+            ProjectSetting::Preview => "wtf.preview",
             ProjectSetting::Pull => "pull.rebase",
             ProjectSetting::Push => "wtf.push",
             ProjectSetting::Name => "user.name",
@@ -872,6 +882,8 @@ impl ProjectSetting {
             // branches deleted on the remote go; Pull fast-forwards only,
             // where git's would merge.
             ProjectSetting::Prune => "true".to_string(),
+            // Markdown and JSON show as written until a file is switched.
+            ProjectSetting::Preview => "false".to_string(),
             ProjectSetting::Pull => "1".to_string(),
             ProjectSetting::Push => "0".to_string(),
             // Git has none: commits fail until one is set.
@@ -891,6 +903,7 @@ impl ProjectSetting {
             ProjectSetting::IdleDays => own.idle_days,
             ProjectSetting::FetchMinutes => own.fetch_minutes,
             ProjectSetting::Prune => own.prune,
+            ProjectSetting::Preview => own.preview,
             ProjectSetting::Pull => own.pull,
             ProjectSetting::Push => own.push,
             ProjectSetting::Name => own.name,
@@ -3387,6 +3400,37 @@ impl Render for Preferences {
                     ))
                     .child(self.project_field(ProjectSetting::TextDiff, &theme, window, cx))
                     .child(self.project_field(ProjectSetting::Wrap, &theme, window, cx))
+                    .child({
+                        let scope = self.scope.clone();
+                        let preview = git_bool(&ProjectSetting::Preview.value(&scope));
+                        group(
+                            None,
+                            [project_row(
+                                "Markdown and JSON",
+                                self.origin(ProjectSetting::Preview, &theme, cx),
+                                segmented(
+                                    "preview-files",
+                                    &[("Raw", false), ("Preview", true)],
+                                    preview,
+                                    move |on: bool, cx| {
+                                        ProjectSetting::Preview.set(
+                                            &scope,
+                                            Some(on.to_string()),
+                                            cx,
+                                        )
+                                    },
+                                    &theme,
+                                ),
+                                &theme,
+                            )],
+                            Some(
+                                "How Markdown and JSON files show at first: as written, or \
+                                 as they read, Markdown as a page and JSON as a tree to \
+                                 fold. Each file's header switches it.",
+                            ),
+                            &theme,
+                        )
+                    })
             }
             Section::Messages => div()
                 .child(self.scope_note(&theme))

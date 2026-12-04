@@ -40,6 +40,7 @@ mod header;
 mod lists;
 mod overlays;
 mod plan_panel;
+mod previews;
 mod search;
 mod stack;
 mod staging;
@@ -51,6 +52,7 @@ mod widgets;
 use attention_panel::*;
 use header::*;
 use plan_panel::*;
+use previews::*;
 use time::*;
 use trees::*;
 use widgets::*;
@@ -259,6 +261,8 @@ enum StackItem {
     /// A binary file's sizes, in place of its rows: which of its
     /// `diff_view::binary_rows()` rows.
     Binary(usize, usize),
+    /// A Markdown file's preview, in place of its rows: which of its lines.
+    Preview(usize, usize),
     /// The row a section's or file's header reaches up into: headers are
     /// two rows tall.
     HeaderPad,
@@ -555,6 +559,23 @@ pub struct RepoView {
     /// holds, which the wrapped all-files view is laid out at.
     diff_width: Cell<(f32, f32)>,
     wrap_cols: Option<usize>,
+    /// Markdown files show as they read, not as their source.
+    /// Files switched to show as they read, or as written, by path; the
+    /// rest go by the project's setting.
+    previewed: HashMap<String, bool>,
+    /// The project's setting as the stack was last laid out by.
+    preview_default: bool,
+    /// Each file the all-files view previews, by its index: Markdown read
+    /// into blocks, JSON into a tree.
+    previews: HashMap<usize, Rc<Preview>>,
+    /// JSON trees' objects and arrays folded or opened by hand, by tree and
+    /// pointer.
+    json_folds: HashMap<String, bool>,
+    /// How tall each preview drew last, by its file's path: it takes as
+    /// many rows of the list.
+    preview_heights: Rc<RefCell<HashMap<String, f32>>>,
+    /// The Snapshot's preview scrolls on its own.
+    preview_scroll: gpui::ScrollHandle,
     /// Files whose lines wrap whatever is chosen, by their place in `files`.
     wrapped_files: Vec<bool>,
     /// Rows of files' diffs shown by hand beyond the context of changes, by
@@ -873,6 +894,12 @@ impl RepoView {
             scroll_room: Cell::new((0., 0.)),
             diff_width: Cell::new((-1., -1.)),
             wrap_cols: None,
+            previewed: HashMap::new(),
+            preview_default: false,
+            previews: HashMap::new(),
+            json_folds: HashMap::new(),
+            preview_heights: Rc::default(),
+            preview_scroll: gpui::ScrollHandle::new(),
             wrapped_files: Vec::new(),
             revealed_rows: HashMap::new(),
             stacked: Vec::new(),
@@ -2230,10 +2257,13 @@ impl RepoView {
         if self.fallback || !self.restore_keys.is_empty() || self.selected_nodes.is_empty() {
             return;
         }
-        let picked = self.pending_commit.clone().or_else(|| match self.narrowed[..] {
-            [index] => self.commits.get(index).map(|commit| commit.id.clone()),
-            _ => None,
-        });
+        let picked = self
+            .pending_commit
+            .clone()
+            .or_else(|| match self.narrowed[..] {
+                [index] => self.commits.get(index).map(|commit| commit.id.clone()),
+                _ => None,
+            });
         let fields: Vec<String> = self
             .selected_nodes
             .iter()
@@ -2775,6 +2805,12 @@ impl RepoView {
             .chain(wrap)
             .chain(unified)
             .map(str::to_string)
+            // Each file shown as it reads, by its path.
+            .chain(
+                self.previewed
+                    .iter()
+                    .map(|(path, on)| format!("{PREVIEW_PANEL}{}{path}", u8::from(*on))),
+            )
             .collect()
     }
 
@@ -2790,6 +2826,13 @@ impl RepoView {
                     self.side_panel = Some(SidePanel::Files);
                 }
                 "structural" => self.diff_mode = DiffMode::Structural,
+                _ if panel.starts_with(PREVIEW_PANEL) => {
+                    let rest = &panel[PREVIEW_PANEL.len()..];
+                    if let Some(path) = rest.get(1..) {
+                        self.previewed
+                            .insert(path.to_string(), rest.starts_with('1'));
+                    }
+                }
                 "wrap" => self.wrap = WrapMode::Wrap,
                 "nowrap" => self.wrap = WrapMode::NoWrap,
                 "one-column" => self.unified = Some(true),
@@ -3128,13 +3171,22 @@ impl RepoView {
                 spacers + self.stacked.len(),
                 cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                     let theme = Theme::for_appearance(window.appearance());
+                    // A preview is drawn whole from its first row shown,
+                    // over the rows under it, left empty.
+                    let mut previewed = HashSet::new();
                     range
                         .filter_map(|index| match index.checked_sub(spacers) {
                             None => Some(spacer()),
-                            Some(index) => this
-                                .stacked
-                                .get(index)
-                                .map(|item| this.stack_row(item, &theme, cx)),
+                            Some(index) => this.stacked.get(index).map(|item| match *item {
+                                StackItem::Preview(file, _) if !previewed.insert(file) => div()
+                                    .w_full()
+                                    .h(px(diff_view::row_height()))
+                                    .into_any_element(),
+                                StackItem::Preview(file, line) => {
+                                    this.preview_rows(file, line, &theme, cx)
+                                }
+                                _ => this.stack_row(item, &theme, cx),
+                            }),
                         })
                         .collect()
                 }),
@@ -4286,6 +4338,8 @@ impl RepoView {
             .as_ref()
             .map_or((false, false), |(o, n, _, _)| (o.is_some(), n.is_some()));
         let menu = this_path_menu(path.to_string(), cx);
+        let switch = previews::previewable(path)
+            .then(|| self.preview_switch("snapshot-preview", path, theme, cx));
         let button = |id: &'static str, label: &'static str, on: bool, older: bool| {
             div()
                 .id(id)
@@ -4325,6 +4379,7 @@ impl RepoView {
                     .on_mouse_down(MouseButton::Right, menu)
                     .child(path.to_string()),
             )
+            .children(switch)
             .children(steps.as_ref().map(|(_, _, at, of)| {
                 div().text_xs().text_color(theme.secondary).child(match at {
                     0 => "not added yet".to_string(),
@@ -4801,6 +4856,40 @@ impl RepoView {
         );
         let char_width = stack::code_char_width(window).max(1.);
         let room = (width - diff_view::gutter_width()).max(0.);
+        // JSON, previewed: a tree to fold.
+        if self.shows_preview(&path) && crate::json_view::is_json(&path) {
+            let root = crate::json_view::file_tree(&text);
+            let tree = format!("snapshot:{path}");
+            return div()
+                .id("snapshot-json")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.preview_scroll)
+                .child(
+                    div()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .child(self.json_page(&tree, &root, false, theme, cx)),
+                )
+                .into_any_element();
+        }
+        // Markdown, previewed: as it reads, the blocks changed marked.
+        if self.shows_preview(&path) && crate::markdown::is_markdown(&path) {
+            let blocks = crate::markdown::file_doc(&text, &|n| changed.contains(&n));
+            return div()
+                .id("snapshot-preview")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.preview_scroll)
+                .child(
+                    div()
+                        .max_w(px(PREVIEW_WIDTH))
+                        .px(px(32.))
+                        .py(px(24.))
+                        .child(crate::markdown::render(&blocks, theme)),
+                )
+                .into_any_element();
+        }
         let cols = (wraps && room > 0.).then(|| ((room / char_width).floor() as usize).max(1));
         let rows: Rc<Vec<SnapshotRow>> = Rc::new(snapshot_rows(&lines, cols));
         self.snapshot_rows.replace(rows.clone());
@@ -4954,6 +5043,12 @@ impl RepoView {
         .into_any_element()
     }
 }
+
+/// A saved panel naming a file shown as it reads, before its path.
+const PREVIEW_PANEL: &str = "preview=";
+
+/// How wide a Markdown preview reads at most, as GitHub's page.
+pub(super) const PREVIEW_WIDTH: f32 = 980.;
 
 /// A row of the Snapshot file: line `line`'s bytes `start..end`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -5383,6 +5478,7 @@ mod tests {
                 StackItem::Note(text) => text.clone(),
                 StackItem::Binary(file, 0) => format!("B{file}"),
                 StackItem::Binary(..) => "b".to_string(),
+                StackItem::Preview(file, line) => format!("P{file}:{line}"),
                 StackItem::HeaderPad => " ".to_string(),
             })
             .collect()

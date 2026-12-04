@@ -1,0 +1,956 @@
+//! Markdown shown as GitHub shows a file: headings, paragraphs, lists,
+//! quotes, code, tables. In a diff, the blocks it changed are marked as
+//! GitHub's rich diff marks them: green where added or changed, and what
+//! they replaced or removed in red.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use gpui::{
+    AnyElement, Div, FontStyle, FontWeight, Hsla, StrikethroughStyle, StyledText, TextRun, div,
+    prelude::*, px,
+};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use wtf_core::FileDiff;
+
+use crate::preferences;
+use crate::theme::Theme;
+
+/// Whether `path` is a Markdown file, which can show as a preview.
+pub fn is_markdown(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    [".md", ".markdown", ".mdx", ".mdown", ".mkd"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+/// A run of text with one style.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub link: bool,
+    pub strike: bool,
+    /// An image, by its alt text.
+    pub image: bool,
+}
+
+/// How a block of a diff's preview changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Change {
+    Same,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    Heading(u8, Vec<Span>),
+    Paragraph(Vec<Span>),
+    Code {
+        language: String,
+        text: String,
+    },
+    Quote(Vec<Block>),
+    /// Its first number when ordered, and its items.
+    List {
+        start: Option<u64>,
+        items: Vec<Item>,
+    },
+    Table {
+        head: Vec<Vec<Span>>,
+        rows: Vec<Row>,
+    },
+    Rule,
+    Html(String),
+}
+
+/// A table's row: its cells, its source line, and how a diff changed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub cells: Vec<Vec<Span>>,
+    pub line: usize,
+    pub change: Change,
+}
+
+/// A list item: its task box, checked or not, when it has one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub task: Option<bool>,
+    pub blocks: Vec<Block>,
+}
+
+/// A block, with the source lines it came from, 0-based.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub kind: Kind,
+    pub lines: Range<usize>,
+    pub change: Change,
+}
+
+/// What is being read: the document, a quote, a list or an item, each
+/// from where it started.
+enum Open {
+    Root,
+    Quote(usize),
+    List(Option<u64>, Vec<Item>, usize),
+    Item(Option<bool>),
+}
+
+/// A table being read: its header, its rows, the row being read and its
+/// line, and where it started.
+type Table = (Vec<Vec<Span>>, Vec<Row>, Vec<Vec<Span>>, usize, usize);
+
+fn push(open: &mut [(Open, Vec<Block>)], block: Block) {
+    if let Some((_, blocks)) = open.last_mut() {
+        blocks.push(block);
+    }
+}
+
+fn block(kind: Kind, lines: Range<usize>) -> Block {
+    Block {
+        kind,
+        lines,
+        change: Change::Same,
+    }
+}
+
+/// Reads `text` into blocks.
+pub fn parse(text: &str) -> Vec<Block> {
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_of = |offset: usize| {
+        starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    };
+    let lines = |range: Range<usize>| {
+        let end = range.end.max(range.start + 1);
+        line_of(range.start)..line_of(end - 1) + 1
+    };
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    // Open containers, each with the blocks read inside it.
+    let mut open: Vec<(Open, Vec<Block>)> = vec![(Open::Root, Vec::new())];
+    // Text being read for a paragraph, heading or cell, and its style.
+    let mut spans: Vec<Span> = Vec::new();
+    let mut style = Span::default();
+    let mut started: Vec<usize> = Vec::new();
+    // Text straight inside an item, as a tight list has it: a paragraph
+    // without its tag, from where it started.
+    let mut loose: Option<usize> = None;
+    let mut code: Option<(String, String, usize)> = None;
+    let mut html: Option<(String, usize)> = None;
+    let mut table: Option<Table> = None;
+    // Text read loose in an item ends as a paragraph.
+    let end_loose = |open: &mut Vec<(Open, Vec<Block>)>,
+                     spans: &mut Vec<Span>,
+                     loose: &mut Option<usize>,
+                     at: usize| {
+        if let Some(from) = loose.take() {
+            let text = std::mem::take(spans);
+            if !text.is_empty() {
+                push(
+                    open,
+                    block(Kind::Paragraph(text), lines(from..at.max(from + 1))),
+                );
+            }
+        }
+    };
+
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        let span = |text: &str, style: &Span| Span {
+            text: text.to_string(),
+            ..style.clone()
+        };
+        match event {
+            Event::Start(tag) => {
+                let inline = matches!(
+                    tag,
+                    Tag::Emphasis
+                        | Tag::Strong
+                        | Tag::Strikethrough
+                        | Tag::Link { .. }
+                        | Tag::Image { .. }
+                );
+                if !inline {
+                    end_loose(&mut open, &mut spans, &mut loose, range.start);
+                }
+                match tag {
+                    Tag::Paragraph | Tag::Heading { .. } | Tag::TableCell => {
+                        spans.clear();
+                        style = Span::default();
+                        started.push(range.start);
+                    }
+                    Tag::BlockQuote(_) => open.push((Open::Quote(range.start), Vec::new())),
+                    Tag::List(start) => {
+                        open.push((Open::List(start, Vec::new(), range.start), Vec::new()))
+                    }
+                    Tag::Item => open.push((Open::Item(None), Vec::new())),
+                    Tag::CodeBlock(kind) => {
+                        let language = match kind {
+                            CodeBlockKind::Fenced(language) => {
+                                language.split_whitespace().next().unwrap_or("").to_string()
+                            }
+                            CodeBlockKind::Indented => String::new(),
+                        };
+                        code = Some((language, String::new(), range.start));
+                    }
+                    Tag::MetadataBlock(_) => {
+                        code = Some(("yaml".into(), String::new(), range.start))
+                    }
+                    Tag::HtmlBlock => html = Some((String::new(), range.start)),
+                    Tag::Table(_) => {
+                        table = Some((Vec::new(), Vec::new(), Vec::new(), 0, range.start))
+                    }
+                    Tag::TableHead | Tag::TableRow => {
+                        if let Some((_, _, row, line, _)) = &mut table {
+                            row.clear();
+                            *line = line_of(range.start);
+                        }
+                    }
+                    Tag::Emphasis => style.italic = true,
+                    Tag::Strong => style.bold = true,
+                    Tag::Strikethrough => style.strike = true,
+                    Tag::Link { .. } => style.link = true,
+                    Tag::Image { .. } => {
+                        style.image = true;
+                        spans.push(span("▣ ", &style));
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(tag) => match tag {
+                TagEnd::Paragraph => {
+                    let from = started.pop().unwrap_or(range.start);
+                    let text = std::mem::take(&mut spans);
+                    push(
+                        &mut open,
+                        block(Kind::Paragraph(text), lines(from..range.end)),
+                    );
+                }
+                TagEnd::Heading(level) => {
+                    let from = started.pop().unwrap_or(range.start);
+                    let text = std::mem::take(&mut spans);
+                    push(
+                        &mut open,
+                        block(Kind::Heading(level as u8, text), lines(from..range.end)),
+                    );
+                }
+                TagEnd::TableCell => {
+                    started.pop();
+                    let cell = std::mem::take(&mut spans);
+                    if let Some((_, _, row, _, _)) = &mut table {
+                        row.push(cell);
+                    }
+                }
+                TagEnd::TableHead => {
+                    if let Some((head, _, row, _, _)) = &mut table {
+                        *head = std::mem::take(row);
+                    }
+                }
+                TagEnd::TableRow => {
+                    if let Some((_, rows, row, line, _)) = &mut table {
+                        rows.push(Row {
+                            cells: std::mem::take(row),
+                            line: *line,
+                            change: Change::Same,
+                        });
+                    }
+                }
+                TagEnd::Table => {
+                    if let Some((head, rows, _, _, from)) = table.take() {
+                        push(
+                            &mut open,
+                            block(Kind::Table { head, rows }, lines(from..range.end)),
+                        );
+                    }
+                }
+                TagEnd::CodeBlock | TagEnd::MetadataBlock(_) => {
+                    if let Some((language, text, from)) = code.take() {
+                        let text = text.trim_end_matches('\n').to_string();
+                        push(
+                            &mut open,
+                            block(Kind::Code { language, text }, lines(from..range.end)),
+                        );
+                    }
+                }
+                TagEnd::HtmlBlock => {
+                    if let Some((text, from)) = html.take() {
+                        let text = text.trim_end().to_string();
+                        push(&mut open, block(Kind::Html(text), lines(from..range.end)));
+                    }
+                }
+                TagEnd::Item => {
+                    end_loose(&mut open, &mut spans, &mut loose, range.end);
+                    if let Some((Open::Item(task), blocks)) = open.pop()
+                        && let Some((Open::List(_, items, _), _)) = open.last_mut()
+                    {
+                        items.push(Item { task, blocks });
+                    }
+                }
+                TagEnd::List(_) => {
+                    if let Some((Open::List(start, items, from), _)) = open.pop() {
+                        push(
+                            &mut open,
+                            block(Kind::List { start, items }, lines(from..range.end)),
+                        );
+                    }
+                }
+                TagEnd::BlockQuote(_) => {
+                    end_loose(&mut open, &mut spans, &mut loose, range.end);
+                    if let Some((Open::Quote(from), blocks)) = open.pop() {
+                        push(
+                            &mut open,
+                            block(Kind::Quote(blocks), lines(from..range.end)),
+                        );
+                    }
+                }
+                TagEnd::Emphasis => style.italic = false,
+                TagEnd::Strong => style.bold = false,
+                TagEnd::Strikethrough => style.strike = false,
+                TagEnd::Link => style.link = false,
+                TagEnd::Image => style.image = false,
+                _ => {}
+            },
+            Event::Text(text) => match (&mut code, &mut html) {
+                (Some((_, code, _)), _) => code.push_str(&text),
+                (_, Some((html, _))) => html.push_str(&text),
+                _ => {
+                    // Text straight in an item starts a paragraph of it.
+                    if started.is_empty() && loose.is_none() {
+                        loose = Some(range.start);
+                    }
+                    spans.push(span(&text, &style));
+                }
+            },
+            Event::Code(text) => {
+                if started.is_empty() && loose.is_none() {
+                    loose = Some(range.start);
+                }
+                spans.push(Span {
+                    text: text.to_string(),
+                    code: true,
+                    ..style.clone()
+                });
+            }
+            Event::Html(text) => match &mut html {
+                Some((html, _)) => html.push_str(&text),
+                None => spans.push(span(&text, &style)),
+            },
+            Event::InlineHtml(text) => spans.push(span(&text, &style)),
+            Event::SoftBreak => spans.push(span(" ", &style)),
+            Event::HardBreak => spans.push(span("\n", &style)),
+            Event::Rule => {
+                end_loose(&mut open, &mut spans, &mut loose, range.start);
+                push(&mut open, block(Kind::Rule, lines(range)));
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some((Open::Item(task), _)) = open.last_mut() {
+                    *task = Some(checked);
+                }
+            }
+            _ => {}
+        }
+    }
+    end_loose(&mut open, &mut spans, &mut loose, text.len());
+    open.into_iter()
+        .next()
+        .map(|(_, blocks)| blocks)
+        .unwrap_or_default()
+}
+
+/// Marks the blocks touching `changed` lines: the innermost ones, so a
+/// list marks its items and a quote what it quotes.
+fn mark(blocks: &mut [Block], changed: &HashSet<usize>, change: Change) {
+    for block in blocks {
+        if !block.lines.clone().any(|line| changed.contains(&line)) {
+            continue;
+        }
+        match &mut block.kind {
+            Kind::Quote(inner) => mark(inner, changed, change),
+            Kind::List { items, .. } => {
+                for item in items {
+                    mark(&mut item.blocks, changed, change);
+                }
+            }
+            // A table marks its rows; a header changed, all of it.
+            Kind::Table { rows, .. } if !header_changed(&block.lines, changed) => {
+                for row in rows.iter_mut().filter(|row| changed.contains(&row.line)) {
+                    row.change = change;
+                }
+            }
+            _ => block.change = change,
+        }
+    }
+}
+
+/// Whether a table's header or the line under it is among `changed`.
+fn header_changed(lines: &Range<usize>, changed: &HashSet<usize>) -> bool {
+    changed.contains(&lines.start) || changed.contains(&(lines.start + 1))
+}
+
+/// A file as it reads, with the blocks holding `changed` lines, 1-based,
+/// marked; none when every line is, as in a file just added.
+pub fn file_doc(text: &str, changed: &dyn Fn(u32) -> bool) -> Vec<Block> {
+    let mut blocks = parse(text);
+    let count = text.lines().count();
+    let changed: HashSet<usize> = (0..count).filter(|&n| changed(n as u32 + 1)).collect();
+    if changed.len() < count {
+        mark(&mut blocks, &changed, Change::Added);
+    }
+    blocks
+}
+
+/// A diff as its new side reads, the blocks it changed marked, and before
+/// them, the old side's blocks it removed or replaced. A file added or
+/// deleted shows plain.
+pub fn diff_doc(diff: &FileDiff) -> Vec<Block> {
+    let side_text = |left: bool| crate::diff_view::side_text(diff, left);
+    let has_old = diff.rows.iter().any(|row| row.left.is_some());
+    let has_new = diff.rows.iter().any(|row| row.right.is_some());
+    if !has_old || !has_new {
+        return parse(&side_text(!has_new));
+    }
+    let changed = |side: Option<&wtf_core::DiffSide>, whole: bool| {
+        side.filter(|side| whole || !side.changes.is_empty())
+            .map(|side| side.line_number as usize - 1)
+    };
+    let (mut added, mut removed) = (HashSet::new(), HashSet::new());
+    // Where each old line falls in the new side: after the new lines seen
+    // before it.
+    let mut place: Vec<(usize, usize)> = Vec::new();
+    let mut new_line = 0;
+    for row in &diff.rows {
+        let both = row.left.is_some() && row.right.is_some();
+        added.extend(changed(row.right.as_ref(), !both));
+        removed.extend(changed(row.left.as_ref(), !both));
+        if let Some(left) = &row.left {
+            place.push((left.line_number as usize - 1, new_line));
+        }
+        if let Some(right) = &row.right {
+            new_line = right.line_number as usize;
+        }
+    }
+    let mut blocks = parse(&side_text(false));
+    mark(&mut blocks, &added, Change::Added);
+    let (mut gone, mut gone_rows) = (Vec::new(), Vec::new());
+    collect_removed(
+        &parse(&side_text(true)),
+        &removed,
+        &place,
+        &mut gone,
+        &mut gone_rows,
+    );
+    // A table's rows removed go back into the table where they were, if
+    // it is still there; else the old table shows with them.
+    for (at, row, old) in gone_rows {
+        let table = blocks.iter_mut().find_map(|block| match &mut block.kind {
+            Kind::Table { rows, .. } if (block.lines.start + 2..=block.lines.end).contains(&at) => {
+                Some(rows)
+            }
+            _ => None,
+        });
+        match table {
+            Some(rows) => {
+                let k = rows.partition_point(|row| row.line < at);
+                rows.insert(k, Row { line: at, ..row });
+            }
+            None => gone.push((at, old)),
+        }
+    }
+    gone.sort_by_key(|(at, _)| *at);
+    gone.dedup_by(|a, b| a.1 == b.1);
+    // Each old block goes before the first new block from where it was on.
+    let mut out = Vec::with_capacity(blocks.len() + gone.len());
+    let mut gone = gone.into_iter().peekable();
+    for block in blocks {
+        while let Some((_, old)) = gone.next_if(|(at, _)| *at <= block.lines.start) {
+            out.push(old);
+        }
+        out.push(block);
+    }
+    out.extend(gone.map(|(_, old)| old));
+    out
+}
+
+/// The old side's innermost blocks holding `removed` lines, with the new
+/// line each goes before.
+fn collect_removed(
+    blocks: &[Block],
+    removed: &HashSet<usize>,
+    place: &[(usize, usize)],
+    out: &mut Vec<(usize, Block)>,
+    rows_out: &mut Vec<(usize, Row, Block)>,
+) {
+    let new_at = |old: usize| {
+        place
+            .iter()
+            .find(|(line, _)| *line == old)
+            .map_or(0, |&(_, new)| new)
+    };
+    for block in blocks {
+        if !block.lines.clone().any(|line| removed.contains(&line)) {
+            continue;
+        }
+        match &block.kind {
+            Kind::Quote(inner) => collect_removed(inner, removed, place, out, rows_out),
+            Kind::List { items, .. } => {
+                for item in items {
+                    collect_removed(&item.blocks, removed, place, out, rows_out);
+                }
+            }
+            Kind::Table { head, rows } if !header_changed(&block.lines, removed) => {
+                for row in rows.iter().filter(|row| removed.contains(&row.line)) {
+                    let row = Row {
+                        change: Change::Removed,
+                        ..row.clone()
+                    };
+                    // Shown alone, should its table be gone.
+                    let alone = Block {
+                        kind: Kind::Table {
+                            head: head.clone(),
+                            rows: vec![row.clone()],
+                        },
+                        lines: block.lines.clone(),
+                        change: Change::Removed,
+                    };
+                    rows_out.push((new_at(row.line), row, alone));
+                }
+            }
+            _ => {
+                let at = place
+                    .iter()
+                    .find(|(old, _)| *old == block.lines.start)
+                    .map_or(0, |&(_, new)| new);
+                out.push((
+                    at,
+                    Block {
+                        change: Change::Removed,
+                        ..block.clone()
+                    },
+                ));
+            }
+        }
+    }
+}
+
+/// Sizes and colors of a preview, after GitHub's.
+struct Style {
+    size: f32,
+    text: Hsla,
+    muted: Hsla,
+    border: Hsla,
+    shade: Hsla,
+    link: Hsla,
+    added: Hsla,
+    added_edge: Hsla,
+    removed: Hsla,
+    removed_edge: Hsla,
+}
+
+impl Style {
+    fn new(theme: &Theme) -> Self {
+        let green = theme.lanes[4];
+        Self {
+            size: preferences::code_size(),
+            text: theme.foreground,
+            muted: theme.secondary,
+            border: match theme.dark {
+                true => gpui::hsla(0., 0., 1., 0.14),
+                false => gpui::hsla(210. / 360., 0.18, 0.84, 1.),
+            },
+            shade: match theme.dark {
+                true => gpui::hsla(0., 0., 1., 0.05),
+                false => gpui::hsla(210. / 360., 0.29, 0.97, 1.),
+            },
+            link: theme.accent,
+            added: green.opacity(0.12),
+            added_edge: green,
+            removed: theme.error.opacity(0.09),
+            removed_edge: theme.error,
+        }
+    }
+
+    /// The height of a line of text.
+    fn line(&self) -> f32 {
+        self.size * 1.5
+    }
+}
+
+/// About how tall `blocks` draw, before they are first measured: a line
+/// of text for each source line, and the space between blocks.
+pub fn estimate(blocks: &[Block]) -> f32 {
+    let size = preferences::code_size();
+    blocks
+        .iter()
+        .map(|block| (block.lines.len() as f32 + 1.) * size * 1.5)
+        .sum()
+}
+
+/// `blocks` drawn as a page.
+pub fn render(blocks: &[Block], theme: &Theme) -> Div {
+    let style = Style::new(theme);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .font_family(preferences::ui_font())
+        .font_weight(FontWeight::NORMAL)
+        .text_size(px(style.size))
+        .line_height(px(style.line()))
+        .text_color(style.text)
+        .whitespace_normal()
+        .children(
+            blocks
+                .iter()
+                .enumerate()
+                .map(|(k, block)| render_block(block, k == 0, &style)),
+        )
+}
+
+/// A block, the space above it, and its mark when changed.
+fn render_block(block: &Block, first: bool, style: &Style) -> AnyElement {
+    let size = style.size;
+    let gap = match (&block.kind, first) {
+        (_, true) => 0.,
+        (Kind::Heading(..), _) => size * 1.5,
+        _ => size,
+    };
+    let inner = match &block.kind {
+        Kind::Heading(level, spans) => {
+            let (scale, rule) = match level {
+                1 => (2., true),
+                2 => (1.5, true),
+                3 => (1.25, false),
+                4 => (1., false),
+                5 => (0.875, false),
+                _ => (0.85, false),
+            };
+            let color = match level {
+                6 => style.muted,
+                _ => style.text,
+            };
+            div()
+                .text_size(px(size * scale))
+                .line_height(px(size * scale * 1.25))
+                .when(rule, |title| {
+                    title
+                        .pb(px(size * 0.3))
+                        .border_b_1()
+                        .border_color(style.border)
+                })
+                .child(text(spans, style, color, true))
+                .into_any_element()
+        }
+        Kind::Paragraph(spans) => div()
+            .child(text(spans, style, style.text, false))
+            .into_any_element(),
+        Kind::Code { text: code, .. } => {
+            let code_size = size;
+            div()
+                .w_full()
+                .p(px(size))
+                .rounded(px(6.))
+                .bg(style.shade)
+                .overflow_hidden()
+                .font_family(preferences::code_font())
+                .text_size(px(code_size))
+                .line_height(px(code_size * 1.45))
+                .children(code.lines().map(|line| {
+                    div()
+                        .whitespace_nowrap()
+                        .h(px(code_size * 1.45))
+                        .child(line.replace('\t', "    "))
+                }))
+                .into_any_element()
+        }
+        Kind::Quote(blocks) => div()
+            .pl(px(size))
+            .border_l_4()
+            .border_color(style.border)
+            .text_color(style.muted)
+            .flex()
+            .flex_col()
+            .children(
+                blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(k, block)| render_block(block, k == 0, style)),
+            )
+            .into_any_element(),
+        Kind::List { start, items } => div()
+            .flex()
+            .flex_col()
+            .gap(px(size * 0.25))
+            .children(items.iter().enumerate().map(|(k, item)| {
+                let marker = match (item.task, start) {
+                    (Some(true), _) => "☑".to_string(),
+                    (Some(false), _) => "☐".to_string(),
+                    (None, Some(start)) => format!("{}.", start + k as u64),
+                    (None, None) => "•".to_string(),
+                };
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(size * 2.))
+                            .pr(px(size * 0.5))
+                            .flex()
+                            .justify_end()
+                            .text_color(match item.task {
+                                Some(_) => style.muted,
+                                None => style.text,
+                            })
+                            .child(marker),
+                    )
+                    .child(div().flex_1().min_w_0().flex().flex_col().children(
+                        item.blocks.iter().enumerate().map(|(k, block)| {
+                            // A list inside an item sits right under it.
+                            let nested = matches!(block.kind, Kind::List { .. });
+                            render_block(block, k == 0 || nested, style)
+                        }),
+                    ))
+            }))
+            .into_any_element(),
+        Kind::Table { head, rows } => {
+            let columns = head
+                .len()
+                .max(rows.iter().map(|row| row.cells.len()).max().unwrap_or(0));
+            // Columns as wide as their text asks, within reason.
+            let widths: Vec<f32> = (0..columns)
+                .map(|k| {
+                    let chars = std::iter::once(head)
+                        .chain(rows.iter().map(|row| &row.cells))
+                        .filter_map(|cells| cells.get(k))
+                        .map(|cell| {
+                            cell.iter()
+                                .map(|span| span.text.chars().count())
+                                .sum::<usize>()
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    (chars.clamp(3, 48) as f32) * size * 0.55 + size * 1.6
+                })
+                .collect();
+            let row = |cells: &[Vec<Span>], header: bool, bg: Option<Hsla>| {
+                div()
+                    .flex()
+                    .when(!header, |row| row.border_t_1().border_color(style.border))
+                    .when_some(bg, |row, bg| row.bg(bg))
+                    .children((0..columns).map(|k| {
+                        let cell = cells.get(k).map(Vec::as_slice).unwrap_or(&[]);
+                        div()
+                            .flex_none()
+                            .w(px(widths[k]))
+                            .px(px(size * 0.8))
+                            .py(px(size * 0.35))
+                            .when(k > 0, |cell| cell.border_l_1().border_color(style.border))
+                            .child(text(cell, style, style.text, header))
+                    }))
+            };
+            div()
+                .flex()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .border_1()
+                        .border_color(style.border)
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .child(row(head, true, None))
+                        .children(rows.iter().enumerate().map(|(k, r)| {
+                            // Rows a diff changed show so; others shade in
+                            // turn, as GitHub's do.
+                            let bg = match r.change {
+                                Change::Added => Some(style.added),
+                                Change::Removed => Some(style.removed),
+                                Change::Same => (k % 2 == 1).then_some(style.shade),
+                            };
+                            row(&r.cells, false, bg)
+                        })),
+                )
+                .into_any_element()
+        }
+        Kind::Rule => div()
+            .h(px(4.))
+            .my(px(size * 0.5))
+            .rounded(px(2.))
+            .bg(style.border)
+            .into_any_element(),
+        Kind::Html(html) => div()
+            .font_family(preferences::code_font())
+            .text_size(px(size * 0.85))
+            .text_color(style.muted)
+            .children(html.lines().map(|line| div().child(line.to_string())))
+            .into_any_element(),
+    };
+    let (bg, edge) = match block.change {
+        Change::Same => return div().mt(px(gap)).child(inner).into_any_element(),
+        Change::Added => (style.added, style.added_edge),
+        Change::Removed => (style.removed, style.removed_edge),
+    };
+    div()
+        .mt(px(gap))
+        .bg(bg)
+        .border_l_4()
+        .border_color(edge)
+        .pl(px(size * 0.6))
+        .ml(px(-size * 0.6 - 4.))
+        .py(px(2.))
+        .child(inner)
+        .into_any_element()
+}
+
+/// Spans as one wrapping text, each in its style; `bold` for all of it.
+fn text(spans: &[Span], style: &Style, color: Hsla, bold: bool) -> StyledText {
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    for span in spans.iter().filter(|span| !span.text.is_empty()) {
+        text.push_str(&span.text);
+        let mut font = gpui::font(match span.code {
+            true => preferences::code_font(),
+            false => preferences::ui_font(),
+        });
+        font.weight = match (bold, span.bold) {
+            (true, _) => FontWeight::SEMIBOLD,
+            (_, true) => FontWeight::BOLD,
+            _ => FontWeight::NORMAL,
+        };
+        if span.italic || span.image {
+            font.style = FontStyle::Italic;
+        }
+        runs.push(TextRun {
+            len: span.text.len(),
+            font,
+            color: match () {
+                _ if span.link => style.link,
+                _ if span.image => style.muted,
+                _ => color,
+            },
+            background_color: span.code.then_some(style.muted.opacity(0.18)),
+            underline: None,
+            strikethrough: span.strike.then_some(StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            }),
+        });
+    }
+    // Nothing still takes a line.
+    if text.is_empty() {
+        text.push(' ');
+        runs.push(TextRun {
+            len: 1,
+            font: gpui::font(preferences::ui_font()),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    StyledText::new(text).with_runs(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(spans: &[Span]) -> String {
+        spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn reads_blocks_with_their_lines() {
+        let text = "# Title\n\nSome **bold** and `code`\nwraps here.\n\n- one\n- [x] two\n\n> quoted\n\n```rust\nlet a = 1;\n```\n\n| a | b |\n|---|---|\n| c | d |\n";
+        let blocks = parse(text);
+        assert!(matches!(&blocks[0].kind, Kind::Heading(1, spans) if plain(spans) == "Title"));
+        assert_eq!(blocks[0].lines, 0..1);
+        match &blocks[1].kind {
+            Kind::Paragraph(spans) => {
+                assert_eq!(plain(spans), "Some bold and code wraps here.");
+                assert!(spans.iter().any(|span| span.bold && span.text == "bold"));
+                assert!(spans.iter().any(|span| span.code && span.text == "code"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(blocks[1].lines, 2..4);
+        match &blocks[2].kind {
+            Kind::List { start: None, items } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[1].task, Some(true));
+                assert!(
+                    matches!(&items[0].blocks[0].kind, Kind::Paragraph(spans) if plain(spans) == "one")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&blocks[3].kind, Kind::Quote(inner) if inner.len() == 1));
+        assert!(
+            matches!(&blocks[4].kind, Kind::Code { language, text } if language == "rust" && text == "let a = 1;")
+        );
+        match &blocks[5].kind {
+            Kind::Table { head, rows } => {
+                assert_eq!(head.len(), 2);
+                assert_eq!(rows.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_table_marks_its_rows() {
+        let old = "| a | b |\n|---|---|\n| one | 1 |\n| two | 2 |\n";
+        let new = "| a | b |\n|---|---|\n| one | 1 |\n| two | 3 |\n";
+        let diff = wtf_core::text_diff(old.as_bytes(), new.as_bytes());
+        let blocks = diff_doc(&diff);
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0].kind {
+            Kind::Table { rows, .. } => {
+                let shown: Vec<(String, Change)> = rows
+                    .iter()
+                    .map(|row| (plain(&row.cells[1]), row.change))
+                    .collect();
+                assert_eq!(
+                    shown,
+                    [
+                        ("1".to_string(), Change::Same),
+                        ("2".to_string(), Change::Removed),
+                        ("3".to_string(), Change::Added),
+                    ]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_diff_marks_what_changed_and_shows_what_went() {
+        let old = "# Title\n\nKept.\n\nOld words.\n\nGone.\n";
+        let new = "# Title\n\nKept.\n\nNew words.\n";
+        let diff = wtf_core::text_diff(old.as_bytes(), new.as_bytes());
+        let shown: Vec<(String, Change)> = diff_doc(&diff)
+            .iter()
+            .map(|block| match &block.kind {
+                Kind::Heading(_, spans) | Kind::Paragraph(spans) => (plain(spans), block.change),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Title".to_string(), Change::Same),
+                ("Kept.".to_string(), Change::Same),
+                ("Old words.".to_string(), Change::Removed),
+                ("New words.".to_string(), Change::Added),
+                ("Gone.".to_string(), Change::Removed),
+            ]
+        );
+    }
+}

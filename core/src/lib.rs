@@ -14,6 +14,7 @@ mod text;
 mod tools;
 
 pub use text::carry_line;
+pub use text::diff as text_diff;
 mod workflow;
 
 use std::path::Path;

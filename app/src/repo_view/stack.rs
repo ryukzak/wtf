@@ -102,6 +102,7 @@ impl RepoView {
             },
             self.one_column.get(),
         );
+        self.preview_stack();
         // Only changed rows shown count: folded files, the lines between
         // hunks and the unchanged ones around changes do not.
         self.stacked_widest = self
@@ -119,6 +120,196 @@ impl RepoView {
             .map(|row| diff_view::widest_changed(std::slice::from_ref(row)))
             .max()
             .unwrap_or(0);
+    }
+
+    /// Markdown files open in the all-files view show as they read: their
+    /// page in place of their rows, hunks and gaps, over as many rows as it
+    /// is tall.
+    fn preview_stack(&mut self) {
+        self.previews.clear();
+        for (file, diff) in self.stacked_diffs.iter().enumerate() {
+            let Some(path) = self
+                .files
+                .get(file)
+                .filter(|file| !file.submodule && self.shows_preview(file.path()))
+                .map(|file| file.path().to_string())
+            else {
+                continue;
+            };
+            if let Ok(diff) = diff
+                && diff.binary.is_none()
+                && let Some(preview) = Preview::of_diff(&path, diff)
+            {
+                self.previews.insert(file, Rc::new(preview));
+            }
+        }
+        if self.previews.is_empty() {
+            return;
+        }
+        let mut items = Vec::with_capacity(self.stacked.len());
+        let mut after_header = None;
+        for item in std::mem::take(&mut self.stacked) {
+            let previewed = |file: usize| self.previews.contains_key(&file);
+            match item {
+                StackItem::Row(file, ..) | StackItem::Hunk(file, ..) | StackItem::Gap(file, ..)
+                    if previewed(file) => {}
+                // "No visible changes" under a previewed file: it shows.
+                StackItem::Note(_) if after_header.is_some() => {}
+                StackItem::Header(file) if previewed(file) => {
+                    items.push(StackItem::Header(file));
+                    let count = self.preview_row_count(file);
+                    items.extend((0..count).map(|line| StackItem::Preview(file, line)));
+                    after_header = Some(file);
+                    continue;
+                }
+                item => items.push(item),
+            }
+            after_header = None;
+        }
+        self.stacked = items;
+    }
+
+    /// How many rows file `file`'s preview takes: as it drew last, or as
+    /// it is guessed to before it has.
+    pub(super) fn preview_row_count(&self, file: usize) -> usize {
+        let (Some(preview), Some(path)) = (
+            self.previews.get(&file),
+            self.files.get(file).map(|file| file.path()),
+        ) else {
+            return 0;
+        };
+        // A tree's rows are its lines.
+        let blocks = match &**preview {
+            Preview::Json(root) => return self.json_rows(path, root, true) + 1,
+            Preview::Markdown(blocks) => blocks,
+        };
+        let measured = self
+            .files
+            .get(file)
+            .and_then(|file| self.preview_heights.borrow().get(file.path()).copied());
+        let height =
+            measured.unwrap_or_else(|| crate::markdown::estimate(blocks)) + 2. * PREVIEW_PAD;
+        (height / diff_view::row_height()).ceil().max(1.) as usize
+    }
+
+    /// File `file`'s preview, drawn from its row `line`, the first shown,
+    /// over the rows after it; its height noted as it lays out.
+    pub(super) fn preview_rows(
+        &self,
+        file: usize,
+        line: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let height = diff_view::row_height();
+        let (Some(preview), Some(path)) = (
+            self.previews.get(&file).cloned(),
+            self.files.get(file).map(|file| file.path().to_string()),
+        ) else {
+            return div().w_full().h(px(height)).into_any_element();
+        };
+        let page = match &*preview {
+            Preview::Json(root) => self.json_page(&path, root, true, theme, cx),
+            Preview::Markdown(blocks) => crate::markdown::render(blocks, theme),
+        };
+        let heights = self.preview_heights.clone();
+        let rows = self.preview_row_count(file);
+        let measure = gpui::canvas(
+            move |bounds, window, _| {
+                let drawn = f32::from(bounds.size.height);
+                let mut heights = heights.borrow_mut();
+                let was = heights.insert(path.clone(), drawn);
+                // A new height lays the list out again, for its rows.
+                if was.is_none_or(|was| (was - drawn).abs() > 1.) {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .relative()
+            .w_full()
+            .h(px(height))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-(line as f32) * height))
+                    .left(px(diff_view::gutter_width()))
+                    .right(px(24.))
+                    .h(px(rows as f32 * height))
+                    .child(
+                        div()
+                            .relative()
+                            .max_w(px(super::PREVIEW_WIDTH))
+                            .child(page)
+                            .child(measure),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Whether file `path` shows as it reads: as switched, else as the
+    /// project sets.
+    pub(super) fn shows_preview(&self, path: &str) -> bool {
+        previews::previewable(path)
+            && self.previewed.get(path).copied().unwrap_or_else(|| {
+                self.repo_path
+                    .as_deref()
+                    .is_some_and(preferences::preview_files)
+            })
+    }
+
+    /// Shows file `path` as it reads, or as written.
+    pub(super) fn set_preview(&mut self, path: &str, on: bool, cx: &mut Context<Self>) {
+        self.previewed.insert(path.to_string(), on);
+        self.restack();
+        cx.notify();
+    }
+
+    /// The Raw | Preview switch of a file that has a preview, as the
+    /// strip's switches look, laid level.
+    pub(super) fn preview_switch(
+        &self,
+        id: &str,
+        path: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let on = self.shows_preview(path);
+        let option = |label: &'static str, selected: bool, preview: bool| {
+            let path = path.to_string();
+            div()
+                .id(SharedString::from(format!("{id}-{label}")))
+                .px(px(8.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|option| option.bg(theme.selection.opacity(0.5)))
+                .when(selected, |option| option.bg(theme.selection))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_preview(&path, preview, cx)
+                }))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.separator)
+            .font_family(crate::preferences::ui_font())
+            .font_weight(gpui::FontWeight::NORMAL)
+            .text_size(px(crate::preferences::code_size() * 0.95))
+            .line_height(px(crate::preferences::code_size() * 1.5))
+            .child(option("Raw", !on, false))
+            .child(option("Preview", on, true))
     }
 
     /// A diff's rows as they show now: split or in one column.
@@ -214,7 +405,23 @@ impl RepoView {
             cx.notify();
         }
         let cols = self.wrap_cols_for(widths.0, true, window);
-        if cols != self.wrap_cols {
+        // A preview drawn to another height takes other rows.
+        let previews_moved = self.previews.keys().any(|&file| {
+            let shown = self
+                .stacked
+                .iter()
+                .filter(|item| matches!(item, StackItem::Preview(f, _) if *f == file))
+                .count();
+            shown > 0 && shown != self.preview_row_count(file)
+        });
+        // The project's setting changed in Settings.
+        let preview_default = self
+            .repo_path
+            .as_deref()
+            .is_some_and(preferences::preview_files);
+        let default_changed = preview_default != self.preview_default;
+        self.preview_default = preview_default;
+        if cols != self.wrap_cols || previews_moved || default_changed {
             self.wrap_cols = cols;
             self.restack();
         }
@@ -582,6 +789,9 @@ impl RepoView {
         };
         match *item {
             StackItem::Header(file) | StackItem::Binary(file, _) => rows(file).is_some(),
+            StackItem::Preview(file, line) => {
+                rows(file).is_some() && line < self.preview_row_count(file)
+            }
             StackItem::Row(file, index, _) => rows(file).is_some_and(|n| index < n),
             StackItem::Hunk(file, _, end) => rows(file).is_some_and(|n| end <= n),
             _ => true,
@@ -760,6 +970,17 @@ impl RepoView {
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(file.path().to_string()),
+                    )
+                    .when(
+                        !file.submodule && previews::previewable(file.path()),
+                        |header| {
+                            header.child(self.preview_switch(
+                                &format!("preview-{index}"),
+                                file.path(),
+                                theme,
+                                cx,
+                            ))
+                        },
                     )
                     .when(file.submodule, |header| {
                         let open = file.path().to_string();
@@ -1045,6 +1266,7 @@ impl RepoView {
                     .into_any_element()
             }
             &StackItem::Gap(file, start, end) => self.gap_row(file, start, end, theme, cx),
+            &StackItem::Preview(file, line) => self.preview_rows(file, line, theme, cx),
             StackItem::HeaderPad => row().into_any_element(),
             StackItem::Note(text) => row()
                 .pl(px(48.))
@@ -1232,6 +1454,9 @@ pub(super) fn stack_items(
     }
     items
 }
+
+/// The room above and below a Markdown preview in the all-files view.
+const PREVIEW_PAD: f32 = 16.;
 
 /// The width of a character of code, in its monospaced font.
 pub(super) fn code_char_width(window: &Window) -> f32 {

@@ -648,6 +648,26 @@ pub fn binary_summary(
     }
 }
 
+/// A side of a diff as the file read: its lines, by their numbers, old on
+/// the left, new on the right.
+pub fn side_text(diff: &FileDiff, left: bool) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for row in &diff.rows {
+        let side = match left {
+            true => row.left.as_ref(),
+            false => row.right.as_ref(),
+        };
+        if let Some(side) = side.filter(|side| side.line_number > 0) {
+            let k = side.line_number as usize;
+            if lines.len() < k {
+                lines.resize(k, "");
+            }
+            lines[k - 1] = &side.text;
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use wtf_core::{DiffSide, TextRange};
