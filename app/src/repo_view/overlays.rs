@@ -2673,6 +2673,19 @@ fn stash_index(name: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Shows the worktree's folder: selected in the Finder, or opened in the
+/// file manager elsewhere, since `xdg-open` cannot select one.
+fn reveal(path: &str) -> std::io::Result<std::process::Child> {
+    if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(path).spawn()
+    }
+}
+
 #[cfg(test)]
 mod prune_tests {
     use super::{human_size, stash_words};
@@ -2692,18 +2705,5 @@ mod prune_tests {
         );
         assert_eq!(stash_words("On feature/x: try this"), "try this");
         assert_eq!(stash_words("something else"), "something else");
-    }
-}
-
-/// Shows the worktree's folder: selected in the Finder, or opened in the
-/// file manager elsewhere, since `xdg-open` cannot select one.
-fn reveal(path: &str) -> std::io::Result<std::process::Child> {
-    if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(path).spawn()
     }
 }

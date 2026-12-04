@@ -35,6 +35,12 @@ It also puts the `wtf` command on your PATH: `wtf .` opens the repository you ar
 
 Or download `wtf-macos-arm64.dmg` from the [latest release](https://github.com/ryukzak/wtf/releases/latest) and drag wtf to Applications. The app is not notarized, so the first launch is blocked: allow it in System Settings › Privacy & Security › Open Anyway.
 
+On Linux (x86_64 or arm64, glibc 2.35 or newer, X11 or Wayland with Vulkan, git 2.40 or newer), a prebuilt release goes into `~/.local`; run it again to update:
+
+    curl -fsSL https://raw.githubusercontent.com/ryukzak/wtf/master/scripts/install-linux.sh | sh
+
+Or with Homebrew on Linux: `brew install ryukzak/tap/wtf`.
+
 ## Run
 
 macOS only; needs Rust and Git. Structural diffs need [difftastic](https://difftastic.wilfred.me.uk) (`brew install difftastic`); commit messages and summaries need macOS 26 with Apple Intelligence:

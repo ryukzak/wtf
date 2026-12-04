@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=wtf
+Comment=Git client for reviewing what AI agents did
+Exec=wtf %F
+Icon=dev.wtf.wtf
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=dev.wtf.wtf

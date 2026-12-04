@@ -135,6 +135,8 @@ pub fn open_window_at(
             // Level with the tab titles: the buttons are 14pt tall.
             traffic_light_position: Some(point(px(12.), px(TAB_BAR_HEIGHT - TAB_HEIGHT / 2. - 7.))),
         }),
+        // On Linux, matches the window to its desktop entry and icon.
+        app_id: Some("dev.wtf.wtf".into()),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
