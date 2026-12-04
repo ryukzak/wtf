@@ -603,7 +603,8 @@ impl RepoView {
             let offset = self.graph_scroll.offset();
             // The scroll range is still the old view's: narrower, it grows.
             let max = self.graph_scroll.max_offset().width + px((was - view_width).max(0.));
-            let x = (offset.x - px(was - view_width)).clamp(-max, px(0.));
+            let moved = self.graph_shifted.replace(0.);
+            let x = (offset.x - px(was - view_width - moved)).clamp(-max, px(0.));
             self.graph_scroll.set_offset(point(x, offset.y));
             // The view's new width is known only once drawn: draw again.
             cx.notify();

@@ -480,6 +480,9 @@ pub struct RepoView {
     graph_width: Cell<f32>,
     /// How wide the graph's view was when last drawn.
     graph_view_width: Cell<f32>,
+    /// How far the graph moved ahead of a change in its view's width, as
+    /// with a panel opening: what is left to move once the width shows.
+    graph_shifted: Cell<f32>,
     /// The graph's layout as last made, and what it was made from besides
     /// the graph, which drops it when it changes.
     graph_layout: RefCell<Option<(LayoutKey, Rc<graph_view::Layout>)>>,
@@ -854,6 +857,7 @@ impl RepoView {
             dropdown: None,
             graph_width: Cell::new(0.),
             graph_view_width: Cell::new(0.),
+            graph_shifted: Cell::new(0.),
             graph_layout: RefCell::new(None),
             outside_graph: false,
             stash_view: None,
@@ -3410,10 +3414,21 @@ impl RepoView {
 
     /// Opens a side panel, or closes it when it is the open one.
     fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        let was_open = self.side_panel.is_some();
         self.side_panel = match self.side_panel == Some(panel) {
             true => None,
             false => Some(panel),
         };
+        // The graph keeps its right edge where it was: moved now, with the
+        // panel, rather than a frame later, once its new width is drawn.
+        let opened = self.side_panel.is_some() as i8 - was_open as i8;
+        if opened != 0 && self.graph_view_width.get() > 0. {
+            let narrower = opened as f32 * (self.sidebar_width + 8.);
+            let offset = self.graph_scroll.offset();
+            let x = (offset.x - px(narrower)).min(px(0.));
+            self.graph_scroll.set_offset(point(x, offset.y));
+            self.graph_shifted.set(self.graph_shifted.get() + narrower);
+        }
         self.last_panel = panel;
         self.update_menus(cx);
         cx.notify();
