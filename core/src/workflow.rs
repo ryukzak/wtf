@@ -1129,11 +1129,29 @@ fn worktrees(repo_path: &str) -> Result<Worktrees, CoreError> {
         // A worktree removed since git listed it, as by a prune under way,
         // is gone already.
         let here = path.as_deref().is_some_and(|path| Path::new(path).is_dir());
-        if let (true, true, Some(path), Some(head)) = (usable, here, path, head) {
+        // A worktree whose link names a repository no longer there, as
+        // after the repository moved, cannot run git until repaired.
+        let linked = path.as_deref().is_some_and(|path| links_back(Path::new(path)));
+        if let (true, true, true, Some(path), Some(head)) = (usable, here, linked, path, head) {
             list.push((path, head, branch));
         }
     }
     Ok((list, main))
+}
+
+/// Whether a worktree's `.git` reaches a repository: a linked worktree's
+/// file names its directory in the main one, which a move of the
+/// repository leaves behind.
+fn links_back(worktree: &Path) -> bool {
+    let dot_git = worktree.join(".git");
+    match fs::read_to_string(&dot_git) {
+        Ok(text) => text
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir: "))
+            .is_some_and(|dir| worktree.join(dir.trim()).is_dir()),
+        // The main worktree's `.git` is the repository itself.
+        Err(_) => true,
+    }
 }
 
 /// Lines added and removed in the worktree, untracked files included.
@@ -1948,6 +1966,26 @@ mod tests {
                 .find(|b| b.name == "agent")
                 .unwrap()
                 .shown
+        );
+    }
+
+    #[test]
+    fn a_worktree_left_behind_by_a_move_does_not_stop_the_graph() {
+        let fixture = Fixture::new();
+        fixture.commit(".", "a.txt", "1\n", "c1");
+        fixture.git(".", &["worktree", "add", "-q", "-b", "agent", "wt"]);
+        // As if the repository had moved: the link names a directory gone.
+        fs::write(
+            fixture.dir.path().join("wt/.git"),
+            "gitdir: /nowhere/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        let graph = fixture.graph_with(&Attention::default());
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Uncommitted && node.refs == ["agent"])
         );
     }
 
