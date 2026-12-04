@@ -349,10 +349,7 @@ impl RepoView {
                 }
             }
             Command::RevealInFinder => {
-                let opened = std::process::Command::new("open")
-                    .arg("-R")
-                    .arg(path.unwrap_or_default())
-                    .spawn();
+                let opened = reveal(&path.unwrap_or_default());
                 if let Err(error) = opened {
                     self.error_message = Some(format!("Cannot open Finder: {error}"));
                 }
@@ -1864,15 +1861,22 @@ impl RepoView {
         let copy = |text: String, cx: &mut Context<Self>| {
             cx.write_to_clipboard(ClipboardItem::new_string(text))
         };
-        let open = |args: &[&str]| std::process::Command::new("open").args(args).spawn();
+        let open = |path: &str| {
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            std::process::Command::new(opener).arg(path).spawn()
+        };
         let opened = match command {
             Command::CopyName => return copy(file_name(name), cx),
             Command::CopyRelativePath => return copy(name.to_string(), cx),
             Command::CopyPath => return copy(path.to_string(), cx),
             Command::ShowFullFile => return self.open_in_tree(name.to_string(), cx),
             Command::Open if path.is_empty() => return,
-            Command::Open => open(&[path]),
-            Command::RevealInFinder => open(&["-R", path]),
+            Command::Open => open(path),
+            Command::RevealInFinder => reveal(path),
             _ => return,
         };
         if let Err(error) = opened {
@@ -2667,6 +2671,19 @@ fn stash_index(name: &str) -> usize {
         .trim_end_matches('}')
         .parse()
         .unwrap_or(0)
+}
+
+/// Shows the worktree's folder: selected in the Finder, or opened in the
+/// file manager elsewhere, since `xdg-open` cannot select one.
+fn reveal(path: &str) -> std::io::Result<std::process::Child> {
+    if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(path).spawn()
+    }
 }
 
 #[cfg(test)]

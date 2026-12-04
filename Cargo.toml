@@ -1,3 +1,8 @@
 [workspace]
 members = ["core", "app"]
 resolver = "3"
+
+# gpui's HTTP client pulls in xattr 0.2, which does not build on Linux with
+# the libc that gix needs.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

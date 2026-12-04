@@ -8,9 +8,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Prebuilt Linux tarballs, on the oldest supported Ubuntu, so they run on
+  # distributions with glibc 2.35 or newer.
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runs-on: ubuntu-22.04
+          - arch: aarch64
+            runs-on: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GPUI's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev \
+            libasound2-dev libssl-dev pkg-config
+      - run: scripts/build-linux.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wtf-linux-${{ matrix.arch }}
+          path: build/wtf-linux-${{ matrix.arch }}.tar.gz*
+
   release:
     name: Release
     runs-on: macos-latest
+    needs: linux
     permissions:
       contents: write
     steps:
@@ -31,12 +60,17 @@ jobs:
       - run: scripts/build.sh
       - run: scripts/dmg.sh
 
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes build/wtf-macos-*.dmg
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes dist/* build/wtf-macos-*.dmg
 
-      - name: Bump the Homebrew cask
+      - name: Bump the Homebrew cask and formula
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
@@ -49,6 +83,8 @@ jobs:
           sha=$(curl -sfL "$url" | shasum -a 256 | cut -d' ' -f1)
           git clone "https://x-access-token:$TAP_TOKEN@github.com/ryukzak/homebrew-tap.git" tap
           scripts/bump-cask.sh tap "$version" "$sha"
+          sha_of() { cut -d' ' -f1 "dist/wtf-linux-$1.tar.gz.sha256"; }
+          scripts/bump-formula.sh tap "$version" "$(sha_of x86_64)" "$(sha_of aarch64)"
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

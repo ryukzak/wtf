@@ -84,6 +84,7 @@ pub struct ShellMoved(pub String);
 impl gpui::EventEmitter<ShellMoved> for TerminalView {}
 
 /// A process's current folder, as macOS reports it.
+#[cfg(target_os = "macos")]
 fn shell_cwd(pid: u32) -> Option<String> {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -110,6 +111,13 @@ fn shell_cwd(pid: u32) -> Option<String> {
         .map(|&c| c as u8)
         .collect();
     String::from_utf8(bytes).ok().filter(|dir| !dir.is_empty())
+}
+
+/// A process's current folder, as Linux shows it in /proc.
+#[cfg(not(target_os = "macos"))]
+fn shell_cwd(pid: u32) -> Option<String> {
+    let dir = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    dir.to_str().map(str::to_string)
 }
 
 /// A terminal like Zed's: the user's login shell in a PTY, drawn cell by cell.
