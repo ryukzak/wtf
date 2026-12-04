@@ -33,6 +33,8 @@ With [Homebrew](https://brew.sh), which builds the app on your Mac, so the first
 
 It also puts the `wtf` command on your PATH: `wtf .` opens the repository you are in, and `wtf path/to/file` shows the file in its worktree. Update with `brew upgrade --cask wtf`.
 
+Or download `wtf-macos-arm64.dmg` from the [latest release](https://github.com/ryukzak/wtf/releases/latest) and drag wtf to Applications. The app is not notarized, so the first launch is blocked: allow it in System Settings › Privacy & Security › Open Anyway.
+
 ## Run
 
 macOS only; needs Rust and Git. Structural diffs need [difftastic](https://difftastic.wilfred.me.uk) (`brew install difftastic`); commit messages and summaries need macOS 26 with Apple Intelligence:
