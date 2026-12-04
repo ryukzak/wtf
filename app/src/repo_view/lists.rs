@@ -447,9 +447,14 @@ impl RepoView {
             if cut < node.commits.len() && !unpushed_seen {
                 unpushed_seen = true;
                 let sync = sync.as_ref();
+                let count = sync.map_or(0, |s| s.count);
+                // One commit says what it is itself: no summary for it.
                 rows.push(LineRow::Unpushed {
-                    count: sync.map_or(0, |s| s.count),
-                    key: sync.map(|s| s.order.join(",")).unwrap_or_default(),
+                    count,
+                    key: sync
+                        .filter(|_| count > 1)
+                        .map(|s| s.order.join(","))
+                        .unwrap_or_default(),
                 });
             }
             let side = sides.get(&index);
@@ -1505,7 +1510,7 @@ pub(super) enum LineRow {
     /// A section title and a note on its right.
     Heading(String, String),
     /// The section of commits not on the upstream: how many, and the key
-    /// their summary is kept by.
+    /// their summary is kept by, empty for one commit, which needs none.
     Unpushed { count: usize, key: String },
     /// A worktree's changes, with its worktree, branch and upstream under
     /// them; `covered` when the diff shows them, `synced` when nothing
