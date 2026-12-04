@@ -1459,6 +1459,7 @@ pub fn render(
                     from: point(px(end), px(parent_y)),
                     to: point(px(start), px(y)),
                     merge,
+                    rank: 0,
                     dashed: false,
                     strong: false,
                     current: false,
@@ -1480,6 +1481,7 @@ pub fn render(
             from: point(px(PAD_X + OLDER_WIDTH - 12.), px(y)),
             to: point(px(start), px(y)),
             merge: false,
+            rank: 0,
             dashed: true,
             strong: false,
             current: false,
@@ -1512,6 +1514,7 @@ pub fn render(
             from: point(px(parent_end), px(edge)),
             to: point(px(parent_end + style().dot / 2. + FORK_GAP), px(y)),
             merge: false,
+            rank: 0,
             dashed: true,
             strong: picked || selected.contains(&w),
             current: picked,
@@ -1538,6 +1541,7 @@ pub fn render(
             from: point(px(*from), px(*y)),
             to: point(px(layout.column - 6.), px(*y)),
             merge: false,
+            rank: 0,
             dashed: true,
             current: picked,
             strong,
@@ -1579,6 +1583,7 @@ pub fn render(
                 from,
                 to: point(px(place.x), px(place.y)),
                 merge: false,
+                rank: 0,
                 dashed: false,
                 strong: false,
                 current: false,
@@ -1589,6 +1594,7 @@ pub fn render(
                 from,
                 to: point(px(place.x - symbol() / 2.), px(place.y)),
                 merge: false,
+                rank: 0,
                 dashed: true,
                 strong: shown_stash == Some(place.name.as_str()),
                 current: false,
@@ -1609,6 +1615,7 @@ pub fn render(
                 from: point(px(start + run.end), px(run_y)),
                 to: point(px(start + places[run.merge]), px(y)),
                 merge: true,
+                rank: 0,
                 dashed: false,
                 strong: false,
                 current: false,
@@ -1631,6 +1638,7 @@ pub fn render(
         .unwrap_or_default();
     // The hovered node's branch is drawn bold on top of everything else.
     let hovered_lane = hovered.map(|i| row_lane(graph, layout, i));
+    rank_forks(&mut edges);
     let (bold, plain): (Vec<Edge>, Vec<Edge>) = edges
         .into_iter()
         // Leads stay under the labels they run behind, bold or not.
@@ -2243,14 +2251,20 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
                     path.line_to(corner);
                     s_curve(&mut path, corner, to);
                 } else {
-                    // A fork drops from its commit first, then turns into its
-                    // row: the commit's labels sit right after it on its row,
-                    // and forks from one commit share the drop, the further
-                    // turning later, so neither crosses a label nor another.
-                    let bend = bend.min((to.y - from.y).abs());
-                    let toward = if to.y > from.y { -bend } else { bend };
-                    path.line_to(point(from.x, to.y + toward));
-                    path.curve_to(point(from.x + bend, to.y), point(from.x, to.y));
+                    // A fork turns off its commit's rail, drops, and turns
+                    // into its row; forks from one commit drop side by side,
+                    // a rail apart.
+                    let spacing = px(style().line + FORK_SPACING);
+                    let (dx, dy) = (to.x - from.x, (to.y - from.y).abs());
+                    let top = px(style().curve / 2.) + spacing * edge.rank as f32;
+                    let bottom = px(style().curve);
+                    let fit = (dx / (top + bottom)).min(dy / (top + bottom)).min(1.);
+                    let (top, bottom) = (top * fit, bottom * fit);
+                    let down = if to.y > from.y { 1. } else { -1. };
+                    let x = from.x + top;
+                    path.curve_to(point(x, from.y + top * down), point(x, from.y));
+                    path.line_to(point(x, to.y - bottom * down));
+                    path.curve_to(point(x + bottom, to.y), point(x, to.y));
                     path.line_to(to);
                 }
                 if let Ok(path) = path.build() {
@@ -2701,6 +2715,10 @@ struct Edge {
     to: Point<Pixels>,
     /// From a merged branch into the merge commit.
     merge: bool,
+    /// Among forks dropping the same way from one commit, how many reach
+    /// further rows: each drops that many rails to the right, so forks run
+    /// side by side, the furthest leftmost, and never cross.
+    rank: usize,
     /// A worktree's lead to the worktree list.
     dashed: bool,
     /// The lead of a selected or hovered worktree, drawn heavier.
@@ -2711,6 +2729,29 @@ struct Edge {
     /// The branch the rail belongs to.
     lane: usize,
     color: Hsla,
+}
+
+/// The room between rails of forks dropping side by side.
+const FORK_SPACING: f32 = 1.5;
+
+/// Ranks the forks that drop the same way from one commit: the one reaching
+/// the furthest row first, so it drops leftmost and the nearer ones turn
+/// into their rows without crossing it.
+fn rank_forks(edges: &mut [Edge]) {
+    let fork = |edge: &Edge| !edge.merge && !edge.dashed && edge.from.y != edge.to.y;
+    let reach = |edge: &Edge| (edge.to.y - edge.from.y).abs();
+    for i in 0..edges.len() {
+        if !fork(&edges[i]) {
+            continue;
+        }
+        let (from, down) = (edges[i].from, edges[i].to.y > edges[i].from.y);
+        let rank = edges
+            .iter()
+            .filter(|other| fork(other) && other.from == from && (other.to.y > from.y) == down)
+            .filter(|other| reach(other) > reach(&edges[i]))
+            .count();
+        edges[i].rank = rank;
+    }
 }
 
 /// A smooth step from `from` to `to`, horizontal at both ends.
