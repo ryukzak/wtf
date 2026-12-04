@@ -1131,7 +1131,9 @@ fn worktrees(repo_path: &str) -> Result<Worktrees, CoreError> {
         let here = path.as_deref().is_some_and(|path| Path::new(path).is_dir());
         // A worktree whose link names a repository no longer there, as
         // after the repository moved, cannot run git until repaired.
-        let linked = path.as_deref().is_some_and(|path| links_back(Path::new(path)));
+        let linked = path
+            .as_deref()
+            .is_some_and(|path| links_back(Path::new(path)));
         if let (true, true, true, Some(path), Some(head)) = (usable, here, linked, path, head) {
             list.push((path, head, branch));
         }
