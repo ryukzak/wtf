@@ -545,6 +545,7 @@ impl RepoView {
         let key = (
             self.worktree_order,
             preferences::graph(),
+            graph_view::zoom().to_bits(),
             self.graph.idle_days,
             preferences::sync_badges(),
             now_seconds() / 3_600,
@@ -676,6 +677,45 @@ impl RepoView {
         let worktree_away =
             worktree.map(|(w, arrow)| self.worktree_arrow(w, arrow, &layout, theme, cx));
         let away = away && worktree_away.is_none();
+        // Cmd and the wheel zoom the graph about the pointer, taken before
+        // the graph scrolls with it.
+        let scroll = self.graph_scroll.clone();
+        let view = cx.entity().downgrade();
+        let zoom_wheel = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture
+                        || !event.modifiers.platform
+                        || !bounds.contains(&event.position)
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
+                    let old = graph_view::zoom();
+                    graph_view::set_zoom(old * (delta * 0.005).exp());
+                    let k = graph_view::zoom() / old;
+                    // The point under the pointer stays there; the margin
+                    // around the graph keeps its size.
+                    let pad = graph_view::MARGIN;
+                    let view_origin = scroll.bounds().origin;
+                    let offset = scroll.offset();
+                    let at = |pointer: Pixels, origin: Pixels, offset: Pixels| {
+                        let local = f32::from(pointer - origin);
+                        let content = local - f32::from(offset);
+                        px((local - (pad + (content - pad) * k)).min(0.))
+                    };
+                    scroll.set_offset(point(
+                        at(event.position.x, view_origin.x, offset.x),
+                        at(event.position.y, view_origin.y, offset.y),
+                    ));
+                    view.update(cx, |_, cx| cx.notify()).ok();
+                });
+            },
+        )
+        .absolute()
+        .size_full();
         // A commit stepped to shows as picked at once, before its node's
         // commits load, so its whole node does not flash selected.
         let picked: Vec<String> = match &self.pending_commit {
@@ -716,6 +756,7 @@ impl RepoView {
                         graph.cursor(CursorStyle::ClosedHand)
                     })
                     .relative()
+                    .child(zoom_wheel)
                     .child(div().flex_1().min_w_0().h_full().child(graph_view::render(
                         &self.graph,
                         &layout,

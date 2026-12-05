@@ -1,6 +1,9 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use gpui::{
-    AnyElement, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
-    ScrollHandle, SharedString, canvas, div, point, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Element, ElementId, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
+    ScrollHandle, SharedString, Window, canvas, div, point, prelude::*, px,
 };
 use wtf_core::{GraphNode, NodeKind, Revision, WorkflowGraph};
 
@@ -139,18 +142,112 @@ fn grows_alone(graph: &WorkflowGraph, head: usize, except: usize) -> Option<bool
     (!others_grow).then(|| on_main(head))
 }
 
-/// The graph's look, from Settings.
+/// The graph's look, from Settings, at the zoom.
 fn style() -> crate::preferences::GraphStyle {
-    crate::preferences::graph()
+    let g = crate::preferences::graph();
+    let k = zoom();
+    crate::preferences::GraphStyle {
+        row_height: g.row_height * k,
+        column: g.column * k,
+        bead_spacing: g.bead_spacing * k,
+        dot: g.dot * k,
+        line: g.line * k,
+        hover_line: g.hover_line * k,
+        curve: g.curve * k,
+        ..g
+    }
+}
+
+/// How far the graph is zoomed in, 1 for its own size; every graph shares it.
+static ZOOM: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+const ZOOM_RANGE: (f32, f32) = (0.4, 2.5);
+
+pub fn zoom() -> f32 {
+    f32::from_bits(ZOOM.load(Ordering::Relaxed))
+}
+
+pub fn set_zoom(zoom: f32) {
+    let zoom = zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+    ZOOM.store(zoom.to_bits(), Ordering::Relaxed);
+}
+
+/// A size in the graph at the zoom.
+fn z(size: f32) -> f32 {
+    size * zoom()
+}
+
+/// The graph drawn with its text at the zoom: the interface's rem scaled,
+/// so labels in rems grow and shrink with the rest.
+struct Zoomed(AnyElement);
+
+impl IntoElement for Zoomed {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Zoomed {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let rem = window.rem_size() * zoom();
+        let id = window.with_rem_size(Some(rem), |window| self.0.request_layout(window, cx));
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rem = window.rem_size() * zoom();
+        window.with_rem_size(Some(rem), |window| self.0.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rem = window.rem_size() * zoom();
+        window.with_rem_size(Some(rem), |window| self.0.paint(window, cx));
+    }
 }
 
 /// A worktree's rectangle around its dot, and the step between rectangles.
 fn symbol() -> f32 {
-    style().dot + 2. * FRAME_PAD
+    style().dot + 2. * z(FRAME_PAD)
 }
 
 fn symbol_step() -> f32 {
-    symbol() + 4.
+    symbol() + z(4.)
 }
 
 /// Beads are narrow ellipses, a little over half a dot wide.
@@ -169,8 +266,8 @@ const OLDER_WIDTH: f32 = 110.;
 /// Where the graph's first column starts.
 fn left_edge(graph: &WorkflowGraph) -> f32 {
     match graph.older {
-        0 => PAD_X,
-        _ => PAD_X + OLDER_WIDTH,
+        0 => z(PAD_X),
+        _ => z(PAD_X) + z(OLDER_WIDTH),
     }
 }
 const PAD_Y: f32 = 4.;
@@ -308,7 +405,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         } else if !followed[parent] && worktrees[parent].is_empty() {
             worktrees[parent].push(i);
         } else {
-            let x = xs[parent].1 + DETACHED_OFFSET;
+            let x = xs[parent].1 + z(DETACHED_OFFSET);
             xs[i] = (x, x);
             detached.push(i);
         }
@@ -326,9 +423,9 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     for (parent, group) in worktrees.iter().enumerate() {
         let labels = labels_width(graph, &graph.nodes[parent]);
         let gap = match (labels > 0., forks(parent)) {
-            (true, _) => TAG_GAP + labels,
-            (false, true) => FORK_GAP,
-            (false, false) => SYMBOL_GAP,
+            (true, _) => z(TAG_GAP) + labels,
+            (false, true) => z(FORK_GAP),
+            (false, false) => z(SYMBOL_GAP),
         };
         for (k, &worktree) in group.iter().enumerate() {
             let x =
@@ -367,7 +464,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         .iter()
         .map(|&(p, _, tag)| {
             let mark = if tag { 0. } else { symbol() / 2. };
-            xs[p].1 + style().dot / 2. + FORK_GAP + mark
+            xs[p].1 + style().dot / 2. + z(FORK_GAP) + mark
         })
         .collect();
     // Clean worktrees on a commit with history after it: their frames stay
@@ -469,7 +566,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         widen(&mut spans, run_lane(k), xs[i].0, xs[i].1);
     }
     for (k, (parent, name, tag)) in stash_rows.iter().enumerate() {
-        let mark = if *tag { 0. } else { symbol() / 2. + TAG_GAP };
+        let mark = if *tag { 0. } else { symbol() / 2. + z(TAG_GAP) };
         let end = stash_x[k] + mark + label_width(name);
         widen(&mut spans, stash_lane(k), xs[*parent].1, end);
     }
@@ -714,7 +811,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     for (lane, (start, end)) in ordered {
         let free = |row: &Vec<(f32, f32)>| {
             row.iter()
-                .all(|&(s, e)| end + ROW_GAP < s || e + ROW_GAP < start)
+                .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
         };
         // A stash's row is as low as its line's would be; the line goes
         // under its stashes.
@@ -773,7 +870,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     for (lane, (start, end)) in up {
         let free = |row: &Vec<(f32, f32)>| {
             row.iter()
-                .all(|&(s, e)| end + ROW_GAP < s || e + ROW_GAP < start)
+                .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
         };
         let row = match above.iter().position(free) {
             Some(row) => row,
@@ -787,11 +884,13 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     }
     let shift = above.len() as f32 * style().row_height;
     let above_y = |row: usize| {
-        PAD_Y + shift - (row + 1) as f32 * style().row_height + style().row_height / 2.
+        z(PAD_Y) + shift - (row + 1) as f32 * style().row_height + style().row_height / 2.
     };
     let row_y = |lane: usize| match above_row[lane] {
         Some(row) => above_y(row),
-        None => PAD_Y + shift + row_of[lane] as f32 * style().row_height + style().row_height / 2.,
+        None => {
+            z(PAD_Y) + shift + row_of[lane] as f32 * style().row_height + style().row_height / 2.
+        }
     };
     let nodes: Vec<(f32, f32, f32)> = graph
         .nodes
@@ -829,7 +928,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     }
     for &worktree in &detached {
         leads.push((
-            xs[worktree].1 + symbol() / 2. + 3.,
+            xs[worktree].1 + symbol() / 2. + z(3.),
             nodes[worktree].2,
             vec![worktree],
         ));
@@ -842,7 +941,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         match framed_up.contains(&worktree) {
             // On a row of its own: from past the way off the frame.
             true => {
-                let from = xs[parent].1 + style().dot / 2. + FORK_GAP;
+                let from = xs[parent].1 + style().dot / 2. + z(FORK_GAP);
                 leads.push((from, nodes[worktree].2, vec![worktree]));
             }
             false => {
@@ -871,7 +970,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         .map(|parent| tags_start(parent, &xs) + labels_width(graph, &graph.nodes[parent]));
     let own_labels_end = detached.iter().filter_map(|&w| {
         let name = own_row_branch(graph, &detached, w)?;
-        Some(xs[w].1 + symbol() / 2. + TAG_GAP + label_width(name) + extras_width(graph, name))
+        Some(xs[w].1 + symbol() / 2. + z(TAG_GAP) + label_width(name) + extras_width(graph, name))
     });
     let right = spans
         .iter()
@@ -883,7 +982,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         .chain(leads.iter().map(|lead| lead.0))
         .chain(labels_end)
         .fold(0., f32::max);
-    let column = right + COLUMN_GAP;
+    let column = right + z(COLUMN_GAP);
     let mut list_x = vec![None; graph.nodes.len()];
     let mut list = 0.;
     for (_, _, group) in &leads {
@@ -892,7 +991,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             list_x[worktree] = Some(column + x);
             let node = &graph.nodes[worktree];
             // Its branch's standing shows on the branch's own label.
-            x += label_width(&worktree_label(node, WorktreeNames::Folder)) + AGE_WIDTH;
+            x += label_width(&worktree_label(node, WorktreeNames::Folder)) + z(AGE_WIDTH);
         }
         list = f32::max(list, x);
     }
@@ -905,8 +1004,8 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         list_x,
         stashes,
         runs,
-        width: column + list + PAD_X,
-        height: PAD_Y + shift + rows.len() as f32 * style().row_height,
+        width: column + list + z(PAD_X),
+        height: z(PAD_Y) + shift + rows.len() as f32 * style().row_height,
     }
 }
 
@@ -943,7 +1042,7 @@ fn diamond(color: Hsla, size: f32) -> impl IntoElement {
 
 /// Where the tags of a node start: after its worktree symbols, if any.
 fn tags_start(node: usize, xs: &[(f32, f32)]) -> f32 {
-    xs[node].1 + style().dot / 2. + TAG_GAP
+    xs[node].1 + style().dot / 2. + z(TAG_GAP)
 }
 
 /// A branch as the arrows see it, from side to side: its node's last bead
@@ -952,13 +1051,13 @@ pub fn branch_span(graph: &WorkflowGraph, nodes: &[(f32, f32, f32)], node: usize
     let end = nodes[node].1;
     (
         end - bead_width() / 2.,
-        end + style().dot / 2. + TAG_GAP + labels_width(graph, &graph.nodes[node]),
+        end + style().dot / 2. + z(TAG_GAP) + labels_width(graph, &graph.nodes[node]),
     )
 }
 
 /// How wide a label is, roughly, with the room after it.
 fn label_width(name: &str) -> f32 {
-    name.chars().count() as f32 * LABEL_CHAR + LABEL_EXTRA + LABEL_SPACING
+    name.chars().count() as f32 * z(LABEL_CHAR) + z(LABEL_EXTRA) + z(LABEL_SPACING)
 }
 
 /// A remote branch at the same commit as its local one: that one's dot
@@ -1021,7 +1120,7 @@ pub fn sync_badge(graph: &WorkflowGraph, name: &str) -> Option<String> {
 
 /// How much a stale note widens its label, roughly.
 fn note_width(note: &str) -> f32 {
-    note.chars().count() as f32 * LABEL_CHAR + NOTE_GAP
+    note.chars().count() as f32 * z(LABEL_CHAR) + z(NOTE_GAP)
 }
 
 /// How much a branch's remote dot, its counts and its idle age widen its
@@ -1029,7 +1128,7 @@ fn note_width(note: &str) -> f32 {
 fn extras_width(graph: &WorkflowGraph, name: &str) -> f32 {
     let dot = match remote_of(graph, name) {
         Some(Remote::Local) | None => 0.,
-        Some(_) => CLOUD.0 + NOTE_GAP,
+        Some(_) => z(CLOUD.0) + z(NOTE_GAP),
     };
     let counts = match remote_of(graph, name) {
         Some(Remote::Apart(counts)) => note_width(&counts),
@@ -1105,9 +1204,9 @@ fn remote_cloud(remote: &Remote, color: Hsla, theme: &Theme) -> Option<gpui::Div
     Some(
         div()
             .flex_none()
-            .w(px(CLOUD.0))
-            .h(px(CLOUD.1))
-            .ml(px(NOTE_GAP))
+            .w(px(z(CLOUD.0)))
+            .h(px(z(CLOUD.1)))
+            .ml(px(z(NOTE_GAP)))
             .child(cloud(color, struck)),
     )
 }
@@ -1127,7 +1226,7 @@ fn cloud(color: Hsla, struck: bool) -> impl IntoElement {
                 f32::from(bounds.size.height) / 12.,
             );
             let at = |x: f32, y: f32| bounds.origin + point(px(x * sx), px(y * sy));
-            let mut path = PathBuilder::stroke(px(CLOUD_STROKE));
+            let mut path = PathBuilder::stroke(px(z(CLOUD_STROKE)));
             path.move_to(at(4.5, 11.));
             path.line_to(at(12., 11.));
             for (to, control) in [
@@ -1192,7 +1291,7 @@ impl BranchLook {
     fn tag(&self, shown: &str, color: Hsla, filled: bool, theme: &Theme) -> gpui::Div {
         if self.remote_only {
             return pill()
-                .pl(px(6.))
+                .pl(px(z(6.)))
                 .border_1()
                 .border_dashed()
                 .border_color(color)
@@ -1214,7 +1313,7 @@ impl BranchLook {
         let counts = match &self.remote {
             Some(Remote::Apart(counts)) => Some(
                 div()
-                    .ml(px(NOTE_GAP / 2.))
+                    .ml(px(z(NOTE_GAP) / 2.))
                     .opacity(0.8)
                     .child(counts.clone()),
             ),
@@ -1223,7 +1322,7 @@ impl BranchLook {
         let age = self
             .age
             .as_ref()
-            .map(|age| div().ml(px(NOTE_GAP)).opacity(0.7).child(age.clone()));
+            .map(|age| div().ml(px(z(NOTE_GAP))).opacity(0.7).child(age.clone()));
         let label = match faded {
             false => tag(shown, color, filled, theme),
             true => tag(shown, color.opacity(0.45), false, theme)
@@ -1254,7 +1353,7 @@ pub fn remote_notes(
     let remote = remote_of(graph, name)?;
     let cloud = remote_cloud(&remote, color, theme)?;
     let counts = match remote {
-        Remote::Apart(counts) => Some(div().ml(px(NOTE_GAP / 2.)).child(counts)),
+        Remote::Apart(counts) => Some(div().ml(px(z(NOTE_GAP) / 2.)).child(counts)),
         _ => None,
     };
     Some(div().flex().items_center().child(cloud).children(counts))
@@ -1319,13 +1418,16 @@ fn topological(graph: &WorkflowGraph) -> Vec<(f32, f32)> {
                 let tags = parent
                     .tags
                     .iter()
-                    .map(|name| style().dot / 2. + FORK_GAP + label_width(name) + ROW_GAP + TAG_GAP)
+                    .map(|name| {
+                        style().dot / 2. + z(FORK_GAP) + label_width(name) + z(ROW_GAP) + z(TAG_GAP)
+                    })
                     .fold(0., f32::max);
                 let labels = match continues {
-                    true => {
-                        (style().dot / 2. + TAG_GAP + labels_width(graph, parent) + style().curve)
-                            .max(tags)
-                    }
+                    true => (style().dot / 2.
+                        + z(TAG_GAP)
+                        + labels_width(graph, parent)
+                        + style().curve)
+                        .max(tags),
                     false => 0.,
                 };
                 xs[p].1 + style().column.max(labels)
@@ -1512,7 +1614,7 @@ pub fn render(
     if let Some(oldest) = oldest.filter(|_| graph.older > 0) {
         let (start, _, y) = layout.nodes[oldest];
         edges.push(Edge {
-            from: point(px(PAD_X + OLDER_WIDTH - 12.), px(y)),
+            from: point(px(z(PAD_X) + z(OLDER_WIDTH) - 12.), px(y)),
             to: point(px(start), px(y)),
             merge: false,
             rank: 0,
@@ -1537,7 +1639,7 @@ pub fn render(
             .iter()
             .filter(|&&other| graph.nodes[other].parents.first() == Some(&parent))
             .count();
-        let pad = FRAME_PAD + (frames - 1) as f32 * FRAME_STEP;
+        let pad = z(FRAME_PAD) + (frames - 1) as f32 * z(FRAME_STEP);
         let picked = current == Some(w);
         // Up from the frame's top edge, or down from its bottom one.
         let edge = match y < parent_y {
@@ -1546,7 +1648,7 @@ pub fn render(
         };
         edges.push(Edge {
             from: point(px(parent_end), px(edge)),
-            to: point(px(parent_end + style().dot / 2. + FORK_GAP), px(y)),
+            to: point(px(parent_end + style().dot / 2. + z(FORK_GAP)), px(y)),
             merge: false,
             rank: 0,
             dashed: true,
@@ -1607,7 +1709,7 @@ pub fn render(
                 px(parent_y),
             ),
             n => {
-                let pad = FRAME_PAD + (n - 1) as f32 * FRAME_STEP;
+                let pad = z(FRAME_PAD) + (n - 1) as f32 * z(FRAME_STEP);
                 point(px(parent_end), px(parent_y - style().dot / 2. - pad))
             }
         };
@@ -1653,7 +1755,7 @@ pub fn render(
                         px(parent_end + bar_gap(parent_start, parent_end)),
                         px(parent_y),
                     ),
-                    to: point(px(start + run.start - bead_width() / 2. - 1.), px(run_y)),
+                    to: point(px(start + run.start - bead_width() / 2. - z(1.)), px(run_y)),
                     merge: false,
                     rank: 0,
                     dashed: false,
@@ -1724,7 +1826,7 @@ pub fn render(
                         && (other.added, other.removed) == (0, 0)
                 })
                 .count();
-            let pad = FRAME_PAD + nested as f32 * FRAME_STEP;
+            let pad = z(FRAME_PAD) + nested as f32 * z(FRAME_STEP);
             // Drawn only while the worktree is selected, in the selection's
             // color: otherwise its dashed lead shows where it stands, and a
             // frame would crowd the commit.
@@ -1736,7 +1838,7 @@ pub fn render(
                         .top(px(y - style().dot / 2. - pad))
                         .w(px(end - start + style().dot + 2. * pad))
                         .h(px(style().dot + 2. * pad))
-                        .rounded(px(4.))
+                        .rounded(px(z(4.)))
                         .border_2()
                         .border_color(theme.foreground)
                         .bg(theme.accent.opacity(0.2)),
@@ -1748,10 +1850,10 @@ pub fn render(
             let (left, top) = (start - style().dot / 2. - pad, y - style().dot / 2. - pad);
             let (width, height) = (end - start + style().dot + 2. * pad, style().dot + 2. * pad);
             for (k, (x, y, w, h)) in [
-                (left, top - 2., width, 4.),
-                (left, top + height - 2., width, 4.),
-                (left - 2., top, 4., height),
-                (left + width - 2., top, 4., height),
+                (left, top - z(2.), width, z(4.)),
+                (left, top + height - z(2.), width, z(4.)),
+                (left - z(2.), top, z(4.), height),
+                (left + width - z(2.), top, z(4.), height),
             ]
             .into_iter()
             .enumerate()
@@ -1779,7 +1881,7 @@ pub fn render(
         }
         // Commits are dots, or with bars a run of beads. Selected nodes get a ring.
         // Only a changed worktree is left here; a clean one was its frame.
-        let hit = if worktree { symbol_step() } else { HIT };
+        let hit = if worktree { symbol_step() } else { z(HIT) };
         // A selected dot keeps its size: the line under it says it is selected.
         let size = style().dot;
         let shape = if worktree {
@@ -1791,7 +1893,7 @@ pub fn render(
                 .items_center()
                 .justify_center()
                 .size(px(symbol()))
-                .child(diamond(color, symbol() - 2.))
+                .child(diamond(color, symbol() - z(2.)))
         } else if end > start {
             let selection = is_selected.then_some(picked);
             let places = release_layout(graph, node).map(|(places, _)| places);
@@ -1844,7 +1946,7 @@ pub fn render(
             let half = match (worktree, frames) {
                 (true, _) => symbol() / 2.,
                 (false, 0) => style().dot / 2.,
-                (false, n) => style().dot / 2. + FRAME_PAD + (n - 1) as f32 * FRAME_STEP,
+                (false, n) => style().dot / 2. + z(FRAME_PAD) + (n - 1) as f32 * z(FRAME_STEP),
             };
             let tip = node.commits.last().map(|commit| &commit.id);
             let tip_in = picked.is_empty() || tip.is_some_and(|tip| picked.contains(tip));
@@ -1862,7 +1964,7 @@ pub fn render(
                 true => end - bead_width() / 2.,
                 false => start - half,
             };
-            let line = (left, y + half + 3., end + half - left);
+            let line = (left, y + half + z(3.), end + half - left);
             // A whole bar keeps its line to itself; a lone commit, or the
             // last one picked alone, shares it with the labels.
             let lone = tip_only || end == start && tip_in;
@@ -1877,9 +1979,9 @@ pub fn render(
                     .id(("node", i))
                     .absolute()
                     .left(px(start - hit / 2.))
-                    .top(px(y - HIT / 2.))
+                    .top(px(y - z(HIT) / 2.))
                     .w(px(end - start + hit))
-                    .h(px(HIT))
+                    .h(px(z(HIT)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1925,8 +2027,8 @@ pub fn render(
                 content = content.child(
                     div()
                         .absolute()
-                        .left(px(end + symbol() / 2. + TAG_GAP))
-                        .top(px(y - TAG_HEIGHT / 2.))
+                        .left(px(end + symbol() / 2. + z(TAG_GAP)))
+                        .top(px(y - z(TAG_HEIGHT) / 2.))
                         .flex()
                         .whitespace_nowrap()
                         .text_xs()
@@ -1970,7 +2072,7 @@ pub fn render(
                 menu_label(tag, name, target, i, tip, true, cx)
             })
             .collect();
-        let (tags_x, tags_y) = (tags_start(i, &xs), y - TAG_HEIGHT / 2.);
+        let (tags_x, tags_y) = (tags_start(i, &xs), y - z(TAG_HEIGHT) / 2.);
         // From the commits on under the labels, as wide as they are.
         let label_line = match (label_line, branches.is_empty()) {
             (Some(line), true) => {
@@ -1991,7 +2093,7 @@ pub fn render(
                 .top(px(tags_y))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(z(6.)))
                 .whitespace_nowrap()
                 .text_xs()
                 .children(branches)
@@ -2065,7 +2167,7 @@ pub fn render(
         let quiet = now - worktree.last_time > QUIET_AFTER && current != Some(w) && !main;
         let age = div()
             .id(("worktree-age", w))
-            .ml(px(4.))
+            .ml(px(z(4.)))
             .text_color(theme.secondary)
             .child(crate::repo_view::short_age(worktree.last_time, now))
             .tooltip(crate::repo_view::time_tip(worktree.last_time));
@@ -2096,10 +2198,10 @@ pub fn render(
                     .id(("worktree-tags", w))
                     .absolute()
                     .left(px(x))
-                    .top(px(y - TAG_HEIGHT / 2.))
+                    .top(px(y - z(TAG_HEIGHT) / 2.))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(z(4.)))
                     .whitespace_nowrap()
                     .text_xs()
                     .cursor_pointer()
@@ -2145,7 +2247,7 @@ pub fn render(
                 div()
                     .absolute()
                     .left(px(place.x))
-                    .top(px(place.y - TAG_HEIGHT / 2.))
+                    .top(px(place.y - z(TAG_HEIGHT) / 2.))
                     .whitespace_nowrap()
                     .text_xs()
                     .child(with_menu(label, ("git-tag", k), target, cx)),
@@ -2156,7 +2258,7 @@ pub fn render(
             continue;
         };
         let shown = shown_stash == Some(place.name.as_str());
-        let size = style().dot + 1.;
+        let size = style().dot + z(1.);
         let show = place.name.clone();
         content = content.child(
             div()
@@ -2203,8 +2305,8 @@ pub fn render(
             div()
                 .id(("stash-label", k))
                 .absolute()
-                .left(px(place.x + symbol() / 2. + TAG_GAP))
-                .top(px(place.y - TAG_HEIGHT / 2.))
+                .left(px(place.x + symbol() / 2. + z(TAG_GAP)))
+                .top(px(place.y - z(TAG_HEIGHT) / 2.))
                 .whitespace_nowrap()
                 .text_xs()
                 .cursor_pointer()
@@ -2219,13 +2321,13 @@ pub fn render(
             div()
                 .id("older-commits")
                 .absolute()
-                .left(px(PAD_X - 8.))
-                .top(px(y - TAG_HEIGHT / 2.))
-                .h(px(TAG_HEIGHT))
+                .left(px(z(PAD_X) - 8.))
+                .top(px(y - z(TAG_HEIGHT) / 2.))
+                .h(px(z(TAG_HEIGHT)))
                 .flex()
                 .items_center()
-                .px(px(6.))
-                .rounded(px(4.))
+                .px(px(z(6.)))
+                .rounded(px(z(4.)))
                 .whitespace_nowrap()
                 .text_xs()
                 .text_color(theme.secondary)
@@ -2244,7 +2346,7 @@ pub fn render(
         );
     }
 
-    div()
+    let graph = div()
         .id("graph")
         .size_full()
         .overflow_scroll()
@@ -2265,8 +2367,8 @@ pub fn render(
                         .ml_auto()
                         .child(rails(bold, style().hover_line)),
                 ),
-        )
-        .into_any_element()
+        );
+    Zoomed(graph.into_any_element()).into_any_element()
 }
 
 /// The lane whose row a node is drawn in: worktree squares after a lane's
@@ -2287,10 +2389,12 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
             for edge in &edges {
                 let (from, to) = (bounds.origin + edge.from, bounds.origin + edge.to);
                 let mut path = match (edge.dashed, edge.current) {
-                    (true, true) => PathBuilder::stroke(px(2.)).dash_array(&[px(8.), px(4.)]),
+                    (true, true) => {
+                        PathBuilder::stroke(px(z(2.))).dash_array(&[px(z(8.)), px(z(4.))])
+                    }
                     (true, false) => {
                         let width = if edge.strong { 2. } else { 1. };
-                        PathBuilder::stroke(px(width)).dash_array(&[px(4.), px(3.)])
+                        PathBuilder::stroke(px(width)).dash_array(&[px(z(4.)), px(z(3.))])
                     }
                     (false, _) => PathBuilder::stroke(px(width)),
                 };
@@ -2306,7 +2410,7 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
                     // A fork turns off its commit's rail, drops, and turns
                     // into its row; forks from one commit drop side by side,
                     // a rail apart.
-                    let spacing = px(style().line + FORK_SPACING);
+                    let spacing = px(style().line + z(FORK_SPACING));
                     let (dx, dy) = (to.x - from.x, (to.y - from.y).abs());
                     // The drop keeps its place, so forks stay a rail apart
                     // however near their rows; the turn into the row shrinks
@@ -2425,8 +2529,8 @@ fn beads(
                 .absolute()
                 .left(px(x + bead_width() / 2. - reach / 2.))
                 .w(px(reach))
-                .h(px(HIT))
-                .top(px((style().dot - HIT) / 2.))
+                .h(px(z(HIT)))
+                .top(px((style().dot - z(HIT)) / 2.))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Right, open_menu(menu.clone(), cx))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -2456,7 +2560,7 @@ fn beads(
                 .bg(color)
                 .map(|bead| match (selection, picked) {
                     // A picked commit stands taller in its own colour.
-                    (_, Some(true)) => bead.top(px(-2.)).h(px(style().dot + 4.)),
+                    (_, Some(true)) => bead.top(px(z(-2.))).h(px(style().dot + z(4.))),
                     (_, Some(false)) => bead.opacity(0.3),
                     (Some(_), None) | (None, _) => bead,
                 }),
@@ -2474,16 +2578,16 @@ fn beads(
                 .left(px(length / 2. + bead_width() / 2. - width / 2.))
                 .top(px(style().dot / 2. - 7.))
                 .w(px(width))
-                .h(px(14.))
+                .h(px(z(14.)))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(7.))
+                .rounded(px(z(7.)))
                 .bg(theme.graph_background)
                 .border_1()
                 .border_color(color)
                 .text_color(color)
-                .text_size(px(9.))
+                .text_size(px(z(9.)))
                 .child(label),
         );
     }
@@ -2494,7 +2598,7 @@ fn beads(
 /// first and last beads instead of running over them; dots cover their ends.
 fn bar_gap(start: f32, end: f32) -> f32 {
     if end > start {
-        bead_width() / 2. + 1.
+        bead_width() / 2. + z(1.)
     } else {
         0.
     }
@@ -2620,7 +2724,7 @@ pub fn chevron(left: bool, color: Hsla) -> impl IntoElement {
                 true => (o.x + w * 0.25, o.x + w * 0.75),
                 false => (o.x + w * 0.75, o.x + w * 0.25),
             };
-            let mut path = PathBuilder::stroke(px(2.));
+            let mut path = PathBuilder::stroke(px(z(2.)));
             path.move_to(point(far, o.y + h * 0.1));
             path.line_to(point(near, o.y + h * 0.5));
             path.line_to(point(far, o.y + h * 0.9));
@@ -2630,8 +2734,8 @@ pub fn chevron(left: bool, color: Hsla) -> impl IntoElement {
         },
     )
     .flex_none()
-    .w(px(7.))
-    .h(px(10.))
+    .w(px(z(7.)))
+    .h(px(z(10.)))
 }
 
 /// The other half of a branch's pair: a local branch's remote one, or the
@@ -2663,11 +2767,11 @@ fn with_pair(
     }
     let ring = div()
         .absolute()
-        .top(px(-3.))
-        .bottom(px(-3.))
-        .left(px(-3.))
-        .right(px(-3.))
-        .rounded(px(6.))
+        .top(px(z(-3.)))
+        .bottom(px(z(-3.)))
+        .left(px(z(-3.)))
+        .right(px(z(-3.)))
+        .rounded(px(z(6.)))
         .border_2()
         .border_color(theme.foreground);
     let Some(other) = partner(graph, name) else {
@@ -2693,11 +2797,11 @@ fn with_pair(
     let note = (local == name).then(|| {
         div()
             .absolute()
-            .top(px(TAG_HEIGHT + 4.))
+            .top(px(z(TAG_HEIGHT) + 4.))
             .left_0()
-            .px(px(6.))
-            .py(px(1.))
-            .rounded(px(4.))
+            .px(px(z(6.)))
+            .py(px(z(1.)))
+            .rounded(px(z(4.)))
             .bg(theme.graph_background)
             .border_1()
             .border_color(theme.separator)
@@ -2718,11 +2822,11 @@ fn current_lines(theme: &Theme) -> [gpui::Div; 2] {
             .absolute()
             .left_0()
             .right_0()
-            .h(px(2.))
-            .rounded(px(1.))
+            .h(px(z(2.)))
+            .rounded(px(z(1.)))
             .bg(theme.foreground)
     };
-    [line().top(px(-4.)), line().bottom(px(-4.))]
+    [line().top(px(z(-4.))), line().bottom(px(z(-4.)))]
 }
 
 /// A label with the current worktree's lines above and below, when `on`.
@@ -2734,8 +2838,8 @@ fn underline((left, top, width): (f32, f32, f32), theme: &Theme) -> gpui::Div {
         .left(px(left))
         .top(px(top))
         .w(px(width))
-        .h(px(2.5))
-        .rounded(px(1.5))
+        .h(px(z(2.5)))
+        .rounded(px(z(1.5)))
         .bg(theme.foreground)
 }
 
@@ -2743,16 +2847,16 @@ fn underline((left, top, width): (f32, f32, f32), theme: &Theme) -> gpui::Div {
 fn pill() -> gpui::Div {
     div()
         .flex_none()
-        .h(px(TAG_HEIGHT))
+        .h(px(z(TAG_HEIGHT)))
         .flex()
         .items_center()
-        .px(px(5.))
-        .rounded(px(3.))
+        .px(px(z(5.)))
+        .rounded(px(z(3.)))
 }
 
 fn tag(name: &str, color: Hsla, filled: bool, theme: &Theme) -> gpui::Div {
     pill()
-        .pl(px(6.))
+        .pl(px(z(6.)))
         .border_l_4()
         .border_color(color)
         .map(|tag| match filled {

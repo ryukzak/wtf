@@ -369,6 +369,8 @@ type ColorKey = (String, bool, Option<usize>);
 type LayoutKey = (
     WorktreeOrder,
     preferences::GraphStyle,
+    // The graph's zoom, as bits.
+    u32,
     Option<u32>,
     bool,
     i64,
