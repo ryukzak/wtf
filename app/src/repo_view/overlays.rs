@@ -1812,6 +1812,20 @@ impl RepoView {
         self.path_target(self.files.get(index)?.path())
     }
 
+    /// Opens a changed file from its worktree, as its menu's Open does, when
+    /// it is there.
+    pub(super) fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(Target::File {
+            name,
+            path,
+            exists: true,
+            ..
+        }) = self.file_target(index)
+        {
+            self.file_command(&name, &path, Command::Open, cx);
+        }
+    }
+
     /// The menu for a file or folder by its path in the repository, as
     /// `file_target`'s: it opens in the worktree reviewed, or for a commit
     /// the one with its branch checked out.
