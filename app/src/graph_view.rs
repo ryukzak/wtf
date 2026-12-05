@@ -1395,6 +1395,40 @@ fn release_layout(graph: &WorkflowGraph, node: &GraphNode) -> Option<(Vec<f32>, 
     Some((places, runs))
 }
 
+/// Where a bar's first bead sits along it: past the room for what a
+/// release line's opening merge brought, else at its start. Rails into the
+/// bar end there.
+fn first_place(graph: &WorkflowGraph, node: &GraphNode) -> f32 {
+    release_layout(graph, node).map_or(0., |(places, _)| places[0])
+}
+
+/// The node what a release line's merge brought forks from: the one whose
+/// newest commit is the parent of the oldest commit brought, if shown.
+fn run_parent(graph: &WorkflowGraph, line: usize, run: &ReleaseRun) -> Option<usize> {
+    let brought = graph
+        .merged_in
+        .get(&graph.nodes[line].commits[run.merge].id)?;
+    let parent = brought.last()?.parent.as_ref()?;
+    graph.nodes.iter().position(|node| {
+        node.kind != NodeKind::Uncommitted && node.commits.last().map(|c| &c.id) == Some(parent)
+    })
+}
+
+/// What a merge brought, forking from a node shown, is a branch of its
+/// own: a lane color apart from the line's. Otherwise muted, as the line.
+fn run_color(
+    graph: &WorkflowGraph,
+    line: usize,
+    r: usize,
+    run: &ReleaseRun,
+    theme: &Theme,
+) -> Hsla {
+    match run_parent(graph, line, run) {
+        Some(_) => theme.lanes[(graph.nodes[line].lane + 1 + r) % theme.lanes.len()],
+        None => theme.secondary,
+    }
+}
+
 /// What the graph shows of the user's state.
 pub struct Marks<'a> {
     pub selected: &'a [usize],
@@ -1448,7 +1482,7 @@ pub fn render(
         })
         .flat_map(|(i, node)| {
             let (start, end, y) = layout.nodes[i];
-            let start = start - bar_gap(start, end);
+            let start = start + first_place(graph, node) - bar_gap(start, end);
             node.parents.iter().enumerate().map(move |(k, &p)| {
                 let (parent_start, parent_end, parent_y) = layout.nodes[p];
                 let end = parent_end + bar_gap(parent_start, parent_end);
@@ -1610,7 +1644,25 @@ pub fn render(
             continue;
         };
         let (start, _, y) = layout.nodes[i];
-        for run in runs {
+        for (r, run) in runs.iter().enumerate() {
+            let run_color = run_color(graph, i, r, run, theme);
+            if let Some(p) = run_parent(graph, i, run) {
+                let (parent_start, parent_end, parent_y) = layout.nodes[p];
+                edges.push(Edge {
+                    from: point(
+                        px(parent_end + bar_gap(parent_start, parent_end)),
+                        px(parent_y),
+                    ),
+                    to: point(px(start + run.start - bead_width() / 2. - 1.), px(run_y)),
+                    merge: false,
+                    rank: 0,
+                    dashed: false,
+                    strong: false,
+                    current: false,
+                    lane: graph.nodes[i].lane,
+                    color: run_color,
+                });
+            }
             edges.push(Edge {
                 from: point(px(start + run.end), px(run_y)),
                 to: point(px(start + places[run.merge]), px(y)),
@@ -1620,7 +1672,7 @@ pub fn render(
                 strong: false,
                 current: false,
                 lane: graph.nodes[i].lane,
-                color: theme.secondary,
+                color: run_color,
             });
         }
     }
@@ -1978,7 +2030,7 @@ pub fn render(
                         &oldest_first,
                         run.end - run.start,
                         places.as_deref(),
-                        theme.secondary,
+                        run_color(graph, i, r, run, theme),
                         selection,
                         theme,
                         cx,
@@ -2256,10 +2308,13 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
                     // a rail apart.
                     let spacing = px(style().line + FORK_SPACING);
                     let (dx, dy) = (to.x - from.x, (to.y - from.y).abs());
-                    let top = px(style().curve / 2.) + spacing * edge.rank as f32;
-                    let bottom = px(style().curve);
-                    let fit = (dx / (top + bottom)).min(dy / (top + bottom)).min(1.);
-                    let (top, bottom) = (top * fit, bottom * fit);
+                    // The drop keeps its place, so forks stay a rail apart
+                    // however near their rows; the turn into the row shrinks
+                    // to fit.
+                    let top = (px(style().curve / 2.) + spacing * edge.rank as f32)
+                        .min(dx)
+                        .min(dy);
+                    let bottom = px(style().curve).min(dx - top).min(dy - top).max(px(0.));
                     let down = if to.y > from.y { 1. } else { -1. };
                     let x = from.x + top;
                     path.curve_to(point(x, from.y + top * down), point(x, from.y));
@@ -2732,7 +2787,7 @@ struct Edge {
 }
 
 /// The room between rails of forks dropping side by side.
-const FORK_SPACING: f32 = 1.5;
+const FORK_SPACING: f32 = 4.;
 
 /// Ranks the forks that drop the same way from one commit: the one reaching
 /// the furthest row first, so it drops leftmost and the nearer ones turn
@@ -3140,6 +3195,21 @@ mod tests {
         assert_eq!(run_node, 1);
         assert_eq!(run_y, line_y + style().row_height, "right under the line");
         assert!(layout.nodes[2].2 > run_y, "the fix below the run");
+    }
+
+    #[test]
+    fn a_release_line_opening_with_a_merge_is_entered_at_that_merge() {
+        // main, and a release line whose first commit merged in one.
+        let mut line = node(1, &[0], 1, 1);
+        line.channel = true;
+        line.commits[0].id = "r0".to_string();
+        let mut graph = graph(vec![node(0, &[], 2, 0), line]);
+        let brought = graph.nodes[0].commits[0].clone();
+        graph.merged_in.insert("r0".to_string(), vec![brought]);
+        // The run sits at the bar's start, the merge after it: the rail
+        // from main runs on to the merge, not to the bar's start.
+        assert_eq!(first_place(&graph, &graph.nodes[1]), style().curve);
+        assert_eq!(first_place(&graph, &graph.nodes[0]), 0.);
     }
 
     #[test]
