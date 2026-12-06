@@ -1675,7 +1675,7 @@ pub fn render(
             });
         edges.push(Edge {
             from: point(px(*from), px(*y)),
-            to: point(px(layout.column - 6.), px(*y)),
+            to: point(px(layout.column - z(6.)), px(*y)),
             merge: false,
             rank: 0,
             dashed: true,
@@ -2571,12 +2571,12 @@ fn beads(
     let hidden = commits.len().saturating_sub(count);
     if hidden > 0 && count >= 2 {
         let label = format!("{}", commits.len());
-        let width = label.chars().count() as f32 * 6. + 6.;
+        let width = label.chars().count() as f32 * z(6.) + z(6.);
         row = row.child(
             div()
                 .absolute()
                 .left(px(length / 2. + bead_width() / 2. - width / 2.))
-                .top(px(style().dot / 2. - 7.))
+                .top(px(style().dot / 2. - z(7.)))
                 .w(px(width))
                 .h(px(z(14.)))
                 .flex()
@@ -2606,7 +2606,9 @@ fn bar_gap(start: f32, end: f32) -> f32 {
 
 /// Beads never overlap: at most one per `style().bead_spacing` pixels.
 fn bead_count(commits: usize, length: f32) -> usize {
-    let fits = (length / style().bead_spacing).floor() as usize + 1;
+    // A bar is placed as start and end, and its length taken back from
+    // them comes out a hair short at some zooms: not a bead fewer.
+    let fits = (length / style().bead_spacing + 0.01).floor() as usize + 1;
     commits.min(fits).max(2)
 }
 
