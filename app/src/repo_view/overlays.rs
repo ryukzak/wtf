@@ -407,6 +407,11 @@ impl RepoView {
                     self.show_prompt(kind, name.unwrap_or_default(), window);
                 }
             }
+            Command::Uncommit(k) => {
+                if let Some((path, _)) = self.checkout_worktrees(&target).get(k).cloned() {
+                    self.run_in_terminal(popups::uncommit(&path), window, cx);
+                }
+            }
             Command::StashApply(k) | Command::StashPop(k) => {
                 let pop = matches!(command, Command::StashPop(_));
                 if let (Some(name), Some((path, _))) =
@@ -1969,7 +1974,8 @@ impl RepoView {
     }
 
     /// The worktrees a menu sends commands to, the current one first, each
-    /// by its folder; for a branch, marked where it is checked out already.
+    /// by its folder; for a branch, marked where it is checked out already,
+    /// for a commit, where it is HEAD.
     fn checkout_worktrees(&self, target: &Target) -> Vec<(String, popups::Place)> {
         let name = match target {
             Target::Branch { name, .. } => Some(name),
@@ -1991,7 +1997,11 @@ impl RepoView {
             .filter_map(|node| match &node.tip {
                 Revision::Worktree(path) => {
                     let is_current = current.as_deref() == Some(path.trim_end_matches('/'));
-                    let has = name.is_some() && node.branch.as_ref() == name;
+                    let has = match (name, target) {
+                        (Some(_), _) => node.branch.as_ref() == name,
+                        (None, Target::Commit { commit, .. }) => node.base.as_ref() == Some(commit),
+                        (None, _) => false,
+                    };
                     let place =
                         popups::Place::new(&crate::workspace::folder_name(path), is_current, has);
                     Some((path.clone(), place))

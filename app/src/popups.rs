@@ -165,6 +165,9 @@ pub enum Command {
     /// Moves the current worktree's branch to start from this commit or
     /// branch.
     RebaseHere,
+    /// Takes back the commit at the k-th worktree's HEAD, its changes
+    /// staged there.
+    Uncommit(usize),
 }
 
 /// The name attention knows a target by: its branch, or a detached
@@ -205,7 +208,8 @@ pub struct Place {
     pub name: String,
     /// The current worktree, which commands go to first.
     pub current: bool,
-    /// It has the menu's branch checked out, so git switches nothing there.
+    /// It has the menu's branch checked out, so git switches nothing there;
+    /// for a commit, it is the worktree's HEAD.
     pub has: bool,
 }
 
@@ -424,6 +428,13 @@ pub fn commands(
                 text(Command::MoveDown, "Move Down"),
                 danger(Command::DropCommits, "Drop"),
             ];
+            history.extend(
+                places
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, place)| place.has)
+                    .map(|(k, place)| at(Command::Uncommit(k), "Uncommit", Some(place))),
+            );
             history.extend(rebase_here());
             grouped(vec![actions, cherry_picks(1), history, copied])
         }
@@ -721,6 +732,11 @@ pub fn new_branch(repo: &str, name: &str, commit: &str) -> String {
         quote(name),
         quote(commit)
     )
+}
+
+/// Takes back a worktree's last commit, its changes left staged.
+pub fn uncommit(worktree: &str) -> String {
+    format!("git -C {} reset --soft HEAD~1", quote(worktree))
 }
 
 pub fn stash_apply(worktree: &str, stash: &str, pop: bool) -> String {
@@ -1087,6 +1103,29 @@ mod tests {
                 "New Worktree…",
                 "—",
             ]
+        );
+
+        // A commit at a worktree's HEAD can be taken back there.
+        let heads = [
+            Place::new("wtf", true, false),
+            Place::new("wtf-x", false, true),
+        ];
+        let uncommit: Vec<(Command, String)> =
+            commands(&commit, "master", None, &[], true, false, &heads, &[])
+                .into_iter()
+                .flatten()
+                .filter(|(command, _)| matches!(command, Command::Uncommit(_)))
+                .map(|(command, label)| (command, label.to_string()))
+                .collect();
+        assert_eq!(
+            uncommit,
+            [(Command::Uncommit(1), "Uncommit · wtf-x".to_string())]
+        );
+        assert!(
+            !commands(&commit, "master", None, &[], true, false, &places, &[])
+                .into_iter()
+                .flatten()
+                .any(|(command, _)| matches!(command, Command::Uncommit(_)))
         );
 
         // Cherry-picks go into each worktree, then onto a branch.
