@@ -72,6 +72,10 @@ const BACKGROUND_REFRESH: Duration = Duration::from_secs(10);
 const REFRESH_SHARE: u32 = 3;
 /// How long a stash asked for in the terminal is waited for.
 const STASH_WAIT: Duration = Duration::from_secs(120);
+/// How often every tab, shown or not, looks for work under way in it.
+const ACTIVITY_POLL: Duration = Duration::from_secs(5);
+/// How long after the last change a tab still shows work under way.
+const ACTIVITY_SPAN: Duration = Duration::from_secs(180);
 /// The most of the window's height the graph takes by itself; dragged, it
 /// takes what it is given.
 const MAX_GRAPH_SHARE: f32 = 0.25;
@@ -752,6 +756,10 @@ pub struct RepoView {
 
     // Replacing a task drops, and so cancels, the previous one.
     refresh_task: Option<Task<()>>,
+    /// Watches for work under way, for the tab to show it.
+    activity_task: Option<Task<()>>,
+    /// When files, commits or checkouts last changed in the repository.
+    changed_at: Option<std::time::Instant>,
     /// A fetch of the remotes under way.
     fetch_task: Option<Task<()>>,
     /// A pull or push under way: whether it is a push, and its task.
@@ -992,6 +1000,8 @@ impl RepoView {
             dragging: None,
             commits_width: sizes.commits,
             refresh_task: None,
+            activity_task: None,
+            changed_at: None,
             fetch_task: None,
             sync_task: None,
             push_remote: None,
@@ -1061,6 +1071,50 @@ impl RepoView {
         self.repo_name()
     }
 
+    /// Files, commits or checkouts changed in the repository lately, as
+    /// while an agent works in it, and not seen since.
+    pub fn changing(&self) -> bool {
+        self.changed_at
+            .is_some_and(|at| at.elapsed() < ACTIVITY_SPAN)
+    }
+
+    /// The tab is in front in the window in front: what changes in it is
+    /// seen as it happens.
+    fn seen(&self) -> bool {
+        self.active && self.window_active
+    }
+
+    /// Looks for work under way every few seconds, whether the tab is
+    /// shown or not; the first look only notes where things stand.
+    fn watch_activity(&mut self, path: String, cx: &mut Context<Self>) {
+        self.changed_at = None;
+        self.activity_task = Some(cx.spawn(async move |this, cx| {
+            let mut last = None;
+            loop {
+                let repo = path.clone();
+                let now = cx
+                    .background_executor()
+                    .spawn(async move { wtf_core::activity(&repo) })
+                    .await;
+                let changed = last.is_some_and(|last| last != now);
+                last = Some(now);
+                let alive = this.update(cx, |this, cx| {
+                    let was = this.changing();
+                    if changed && !this.seen() {
+                        this.changed_at = Some(std::time::Instant::now());
+                    }
+                    if this.changing() != was {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(ACTIVITY_POLL).await;
+            }
+        }));
+    }
+
     pub fn repo_name(&self) -> Option<String> {
         self.repo_path.as_deref().map(workspace::folder_name)
     }
@@ -1079,6 +1133,10 @@ impl RepoView {
         }
         self.active = active;
         self.window_active = window.is_window_active();
+        // Seen, the tab no longer marks what changed while away.
+        if self.seen() {
+            self.changed_at = None;
+        }
         if active {
             // The terminal goes on from here: what ran while away is not
             // printed.
@@ -1148,6 +1206,7 @@ impl RepoView {
         recent::remember(&path);
         self.update_menus(cx);
         self.start_refresh(cx);
+        self.watch_activity(path, cx);
         cx.notify();
     }
 

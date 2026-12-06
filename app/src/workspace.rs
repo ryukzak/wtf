@@ -414,6 +414,7 @@ impl Workspace {
             let view = tab.read(cx);
             let title = view.tab_title().unwrap_or_else(|| "New Tab".to_string());
             let active = index == self.active;
+            let changing = view.changing();
             // A thin divider parts two inactive tabs, as in Safari.
             let divided = index > 0 && !active && index - 1 != self.active;
             let group = SharedString::from(format!("tab-{index}"));
@@ -515,7 +516,21 @@ impl Workspace {
                             }))
                             .child("×"),
                     )
-                    .child(div().truncate().child(title)),
+                    .child(div().truncate().child(title))
+                    // Work under way in the repository, as an agent's: a
+                    // line along the tab's foot, to find it at a glance.
+                    .when(changing, |tab| {
+                        tab.child(
+                            div()
+                                .absolute()
+                                .bottom(px(1.))
+                                .left(px(16.))
+                                .right(px(16.))
+                                .h(px(2.5))
+                                .rounded(px(1.25))
+                                .bg(theme.accent),
+                        )
+                    }),
             );
         }
         let end = self.divider(false, self.drops_into(self.tabs.len(), cx), theme);

@@ -26,6 +26,47 @@ pub fn run<S: AsRef<OsStr>>(dir: &str, args: &[S]) -> Result<String, CoreError> 
     run_with_env(dir, args, None, &[])
 }
 
+/// A fingerprint of a repository's work under way: each worktree's HEAD,
+/// its changed files, and when they were last written. It changes with an
+/// edit, a commit or a checkout in any worktree. Run often for tabs not
+/// shown, it is not logged and takes no locks an agent's git could meet.
+pub fn activity(repo_path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let quiet = |dir: &str, args: &[&str]| {
+        Command::new("git")
+            .arg("--no-optional-locks")
+            .args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let listed = quiet(repo_path, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    listed.hash(&mut hasher);
+    for path in listed
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+    {
+        let Some(status) = quiet(path, &["status", "--porcelain", "-z", "--no-renames"]) else {
+            continue;
+        };
+        status.hash(&mut hasher);
+        // An edit to a file already changed leaves the status as it was:
+        // its time of writing tells.
+        for entry in status.split('\0').filter(|entry| entry.len() > 3) {
+            let written = fs::metadata(Path::new(path).join(&entry[3..]))
+                .and_then(|meta| meta.modified())
+                .ok();
+            written.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// Fetches every remote, dropping remote branches deleted there when
 /// `prune`. Git asks no password: with no terminal to answer it, a fetch
 /// that needs one fails rather than waits.
@@ -959,6 +1000,36 @@ mod shortstat_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_changes_with_edits_and_commits() {
+        let dir = std::env::temp_dir().join(format!("wtf-activity-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        run(path, &["init", "--quiet"]).unwrap();
+        let idle = activity(path);
+        assert_eq!(activity(path), idle);
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let edited = activity(path);
+        assert_ne!(edited, idle);
+        assert_eq!(activity(path), edited);
+        // Edited again, its status is the same: its time of writing is not.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        let again = activity(path);
+        assert_ne!(again, edited);
+        run(path, &["add", "a.txt"]).unwrap();
+        let env = [
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@t"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@t"),
+        ];
+        run_with_env(path, &["commit", "--quiet", "-m", "a"], None, &env).unwrap();
+        assert_ne!(activity(path), again);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn an_unset_config_key_is_no_failure_in_the_log() {
