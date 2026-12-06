@@ -2014,8 +2014,9 @@ impl RepoView {
                         (None, Target::Commit { commit, .. }) => node.base.as_ref() == Some(commit),
                         (None, _) => false,
                     };
-                    let place =
+                    let mut place =
                         popups::Place::new(&crate::workspace::folder_name(path), is_current, has);
+                    place.branch = node.branch.clone();
                     Some((path.clone(), place))
                 }
                 Revision::Commit(_) => None,
@@ -2023,6 +2024,25 @@ impl RepoView {
             .collect();
         places.sort_by_key(|(_, place)| !place.current);
         places
+    }
+
+    /// The colors of the branches `label` names, as the graph draws them:
+    /// none for a release line or one not drawn.
+    fn branch_colors(&self, label: &popups::Label, theme: &Theme) -> Vec<Option<gpui::Hsla>> {
+        label
+            .branches
+            .iter()
+            .map(|name| {
+                let node =
+                    self.graph.nodes.iter().find(|node| {
+                        node.branch.as_ref() == Some(name) || node.refs.contains(name)
+                    })?;
+                match node.kind == wtf_core::NodeKind::History || node.channel {
+                    true => None,
+                    false => Some(theme.lanes[node.lane % theme.lanes.len()]),
+                }
+            })
+            .collect()
     }
 
     pub(super) fn context_menu_view(
@@ -2099,6 +2119,7 @@ impl RepoView {
                 place: None,
                 danger: false,
                 disabled: false,
+                branches: Vec::new(),
             };
             items.insert(at, Some((Command::ToggleChannel, label)));
         }
@@ -2172,7 +2193,12 @@ impl RepoView {
         if label.disabled {
             return item
                 .opacity(0.45)
-                .child(menu_label(label, None, theme))
+                .child(menu_label(
+                    label,
+                    None,
+                    &self.branch_colors(label, theme),
+                    theme,
+                ))
                 .into_any_element();
         }
         // What a cherry-pick would do there, once worked out.
@@ -2212,7 +2238,12 @@ impl RepoView {
                     this.run_command(command, window, cx)
                 }
             }))
-            .child(menu_label(label, hint, theme))
+            .child(menu_label(
+                label,
+                hint,
+                &self.branch_colors(label, theme),
+                theme,
+            ))
             .into_any_element()
     }
 
@@ -2569,12 +2600,35 @@ fn file_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-fn menu_label(label: &popups::Label, hint: Option<String>, theme: &Theme) -> AnyElement {
+/// A menu item's label, the branches it names in `colors`, theirs in the
+/// graph.
+fn menu_label(
+    label: &popups::Label,
+    hint: Option<String>,
+    colors: &[Option<gpui::Hsla>],
+    theme: &Theme,
+) -> AnyElement {
     let color = if label.danger {
         theme.error
     } else {
         theme.foreground
     };
+    let mut highlights = Vec::new();
+    let mut from = 0;
+    for (name, color) in label.branches.iter().zip(colors) {
+        let Some(at) = label.text[from..].find(name.as_str()).map(|at| from + at) else {
+            continue;
+        };
+        from = at + name.len();
+        if let Some(color) = color {
+            let style = gpui::HighlightStyle {
+                color: Some(*color),
+                ..Default::default()
+            };
+            highlights.push((at..from, style));
+        }
+    }
+    let text = gpui::StyledText::new(label.text.clone()).with_highlights(highlights);
     // In a submenu of worktrees an item is its worktree alone, on the left.
     let row = div()
         .flex()
@@ -2582,7 +2636,7 @@ fn menu_label(label: &popups::Label, hint: Option<String>, theme: &Theme) -> Any
         .when(!label.text.is_empty(), |row| row.justify_between())
         .gap(px(24.))
         .whitespace_nowrap()
-        .child(div().text_color(color).child(label.text.clone()));
+        .child(div().text_color(color).child(text));
     // What a copy takes, or how a cherry-pick would go, on the right:
     // conflicts in red, a clean one in green.
     let mut right = div().flex().items_center().gap(px(10.));

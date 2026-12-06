@@ -214,6 +214,8 @@ pub struct Place {
     /// It has the menu's branch checked out, so git switches nothing there;
     /// for a commit, it is the worktree's HEAD.
     pub has: bool,
+    /// The branch it has checked out, if any.
+    pub branch: Option<String>,
 }
 
 impl Place {
@@ -222,6 +224,7 @@ impl Place {
             name: name.to_string(),
             current,
             has,
+            branch: None,
         }
     }
 }
@@ -236,6 +239,8 @@ pub struct Label {
     pub danger: bool,
     /// Shown, greyed, but does nothing: it says why it cannot.
     pub disabled: bool,
+    /// Branches it names, in order, shown in their colors in the graph.
+    pub branches: Vec<String>,
 }
 
 impl std::fmt::Display for Label {
@@ -259,7 +264,15 @@ fn at(command: Command, text: impl Into<String>, place: Option<&Place>) -> (Comm
         place: place.cloned(),
         danger: false,
         disabled: false,
+        branches: Vec::new(),
     };
+    (command, label)
+}
+
+/// An item naming `branches`, in the order its text does.
+fn naming(command: Command, text: impl Into<String>, branches: &[&str]) -> (Command, Label) {
+    let (command, mut label) = at(command, text, None);
+    label.branches = branches.iter().map(|name| name.to_string()).collect();
     (command, label)
 }
 
@@ -304,7 +317,7 @@ pub fn fold_worktrees(items: Vec<Item>, limit: usize) -> (Vec<Item>, Vec<Vec<(Co
             return;
         }
         let name = match worktree_run(&run[0].0) {
-            Some(0) => "Checkout".to_string(),
+            Some(0) => "Checkout in".to_string(),
             _ => run[0].1.text.clone(),
         };
         folded.push(Some(text(Command::Submenu(runs.len()), name)));
@@ -386,25 +399,40 @@ pub fn commands(
             .enumerate()
             .map(|(k, place)| match place.has && branch {
                 true => at(Command::SelectWorktree(k), "Go To", Some(place)),
-                false => at(Command::CheckoutIn(k), "Checkout", Some(place)),
+                false => at(Command::CheckoutIn(k), "Checkout in", Some(place)),
             })
             .collect::<Vec<_>>()
     };
     // The current worktree's branch moved to start here; not where it is
     // already.
-    let rebase_here = || {
+    // Both name their branches, which say where they run.
+    let rebase_here = |onto: &str| {
         places
             .iter()
             .find(|place| place.current && !place.has)
-            .map(|place| at(Command::RebaseHere, "Rebase onto This", Some(place)))
+            .map(|place| {
+                let branch = place.branch.as_deref().unwrap_or("HEAD");
+                naming(
+                    Command::RebaseHere,
+                    format!("Rebase {branch} onto {onto}"),
+                    &[branch, onto],
+                )
+            })
     };
     // The branch merged into the current worktree's; not where it is
     // checked out.
-    let merge_here = || {
+    let merge_here = |name: &str| {
         places
             .iter()
             .find(|place| place.current && !place.has)
-            .map(|place| at(Command::MergeHere, "Merge into", Some(place)))
+            .map(|place| {
+                let into = place.branch.as_deref().unwrap_or("HEAD");
+                naming(
+                    Command::MergeHere,
+                    format!("Merge {name} into {into}"),
+                    &[name, into],
+                )
+            })
     };
     // Into each worktree, then onto a branch none has.
     let cherry_picks = |count: usize| {
@@ -446,7 +474,7 @@ pub fn commands(
                     .filter(|(_, place)| place.has)
                     .map(|(k, place)| at(Command::Uncommit(k), "Uncommit", Some(place))),
             );
-            history.extend(rebase_here());
+            history.extend(rebase_here(&short_hash(commit)));
             grouped(vec![actions, cherry_picks(1), history, copied])
         }
         Target::Commits {
@@ -478,18 +506,19 @@ pub fn commands(
         // Every branch, by its name; the hint says how it would go.
         Target::PickBranches { .. } => {
             let mut items = vec![Some(text(Command::Title, "Cherry-pick onto"))];
-            items.extend(
-                picks
-                    .iter()
-                    .enumerate()
-                    .map(|(k, place)| Some(text(Command::CherryPickOnto(k), place.name.clone()))),
-            );
+            items.extend(picks.iter().enumerate().map(|(k, place)| {
+                Some(naming(
+                    Command::CherryPickOnto(k),
+                    place.name.clone(),
+                    &[&place.name],
+                ))
+            }));
             items
         }
         Target::Branch { name, commit, leaf } => {
             let mut actions = switches(true);
-            actions.extend(rebase_here());
-            actions.extend(merge_here());
+            actions.extend(rebase_here(name));
+            actions.extend(merge_here(name));
             let mut removal = Vec::new();
             if name != main {
                 actions.push(text(Command::NewWorktree, "New Worktree…"));
@@ -554,11 +583,7 @@ pub fn commands(
         Target::File {
             worktree, exists, ..
         } => {
-            let place = worktree.as_ref().map(|name| Place {
-                name: name.clone(),
-                current: false,
-                has: true,
-            });
+            let place = worktree.as_ref().map(|name| Place::new(name, false, true));
             let open = match (&place, exists) {
                 (Some(place), true) => vec![
                     at(Command::Open, "Open", Some(place)),
@@ -609,8 +634,8 @@ pub fn commands(
         } => {
             let rename = branch.as_deref().filter(|branch| *branch != main);
             let mut actions = vec![text(Command::StashChanges, "Stash…")];
-            if branch.is_some() {
-                actions.extend(merge_here());
+            if let Some(branch) = branch {
+                actions.extend(merge_here(branch));
             }
             if rename.is_some() {
                 actions.push(text(Command::Rename, "Rename Branch…"));
@@ -959,7 +984,7 @@ mod tests {
             })
             .collect();
         // Seven checkouts fold; two cherry-picks stay as they are.
-        assert_eq!(names[0], "Checkout");
+        assert_eq!(names[0], "Checkout in");
         assert!(matches!(menu[0], Some((Command::Submenu(0), _))));
         assert!(names.contains(&"Cherry-pick · wt1".to_string()));
         assert_eq!(runs.len(), 1);
@@ -1082,10 +1107,9 @@ mod tests {
             leaf: None,
         };
         // The current worktree first; one with the branch already selects it.
-        let places = [
-            Place::new("wtf", true, false),
-            Place::new("wtf-x", false, true),
-        ];
+        let mut wtf = Place::new("wtf", true, false);
+        wtf.branch = Some("master".to_string());
+        let places = [wtf, Place::new("wtf-x", false, true)];
         let items: Vec<(Command, String)> =
             commands(&branch, "master", None, &[], true, false, &places, &[])
                 .into_iter()
@@ -1095,12 +1119,12 @@ mod tests {
         assert_eq!(
             items[..4],
             [
-                (Command::CheckoutIn(0), "Checkout · wtf".to_string()),
+                (Command::CheckoutIn(0), "Checkout in · wtf".to_string()),
                 (Command::SelectWorktree(1), "Go To · wtf-x".to_string()),
                 // The current worktree's branch moved to start from it.
-                (Command::RebaseHere, "Rebase onto This · wtf".to_string()),
+                (Command::RebaseHere, "Rebase master onto fix".to_string()),
                 // Or it merged into the current worktree's branch.
-                (Command::MergeHere, "Merge into · wtf".to_string()),
+                (Command::MergeHere, "Merge fix into master".to_string()),
             ]
         );
         // A branch checked out has its worktree's menu: merged from there too.
@@ -1116,7 +1140,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .any(|(command, label)| command == Command::MergeHere
-                    && label.to_string() == "Merge into · wtf")
+                    && label.to_string() == "Merge fix into master")
         );
         // Not into the worktree that has it checked out.
         let here = [Place::new("wtf", true, true)];
@@ -1143,8 +1167,8 @@ mod tests {
         assert_eq!(
             labels[..5],
             [
-                "Checkout · wtf",
-                "Checkout · wtf-x",
+                "Checkout in · wtf",
+                "Checkout in · wtf-x",
                 "New Branch…",
                 "New Worktree…",
                 "—",
@@ -1235,7 +1259,7 @@ mod tests {
                 .into_iter()
                 .map(|item| item.map_or("—".to_string(), |(_, label)| label.to_string()))
                 .collect();
-        assert_eq!(labels[2], "Checkout · wtf");
+        assert_eq!(labels[2], "Checkout in · wtf");
         assert_eq!(worktree_path("/src/wtf", "agent/fix"), "/src/wtf-agent-fix");
         assert_eq!(
             add_worktree_at("/src/wtf", "/src/wtf-x", "x", "abc"),
