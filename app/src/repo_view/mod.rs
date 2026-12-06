@@ -3110,15 +3110,9 @@ impl RepoView {
                     .child("Open a Git repository to review its worktrees and commits."),
             )
             .child(
-                div()
-                    .id("welcome-open")
+                crate::button::button("welcome-open", crate::button::Kind::Main, theme)
+                    .h(px(30.))
                     .px(px(14.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .bg(theme.accent)
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .hover(|button| button.opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| this.choose_repository(window, cx)))
                     .child("Open Repository…  ⌘O"),
             )
@@ -4417,21 +4411,16 @@ impl RepoView {
         let switch = previews::previewable(path)
             .then(|| self.preview_switch("snapshot-preview", path, theme, cx));
         let button = |id: &'static str, label: &'static str, on: bool, older: bool| {
-            div()
-                .id(id)
+            crate::button::button(id, crate::button::Kind::Normal, theme)
                 .px(px(8.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.separator)
                 .when(!on, |button| {
-                    button.text_color(theme.secondary).opacity(0.5)
+                    button
+                        .text_color(theme.secondary)
+                        .opacity(0.5)
+                        .cursor_default()
                 })
                 .when(on, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(|button| button.bg(theme.selection))
-                        .on_click(cx.listener(move |this, _, _, cx| this.step_file(older, cx)))
+                    button.on_click(cx.listener(move |this, _, _, cx| this.step_file(older, cx)))
                 })
                 .child(label)
         };

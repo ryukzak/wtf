@@ -1277,21 +1277,11 @@ impl RepoView {
             ),
         };
         let button = |id: &'static str, primary: bool, on: bool| {
-            div()
-                .id(id)
-                .px(px(10.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .border_1()
-                .map(|b| match primary && on {
-                    true => b
-                        .bg(theme.accent)
-                        .border_color(theme.accent)
-                        .text_color(gpui::white()),
-                    false => b.border_color(theme.separator),
-                })
-                .when(!on, |b| b.opacity(0.4))
-                .when(on, |b| b.cursor_pointer())
+            let kind = match primary && on {
+                true => crate::button::Kind::Main,
+                false => crate::button::Kind::Normal,
+            };
+            crate::button::button(id, kind, theme).when(!on, |b| b.opacity(0.4).cursor_default())
         };
         let count = view.plan.steps.len();
         let editable = view.applied.is_none();
@@ -1515,23 +1505,15 @@ impl RepoView {
                     div().flex().flex_wrap().gap(px(4.)).mx(px(26.)).children(
                         Action::ALL.iter().map(|&action| {
                             let on = step.action == action;
-                            div()
-                                .id(SharedString::from(format!(
-                                    "plan-set-{k}-{}",
-                                    action.name()
-                                )))
+                            let kind = match on {
+                                true => crate::button::Kind::Main,
+                                false => crate::button::Kind::Normal,
+                            };
+                            let id = SharedString::from(format!("plan-set-{k}-{}", action.name()));
+                            crate::button::button(id, kind, theme)
+                                .h(px(18.))
                                 .px(px(6.))
-                                .rounded(px(3.))
-                                .border_1()
                                 .text_xs()
-                                .cursor_pointer()
-                                .map(|b| match on {
-                                    true => b
-                                        .bg(theme.accent)
-                                        .border_color(theme.accent)
-                                        .text_color(gpui::white()),
-                                    false => b.border_color(theme.separator),
-                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_step_action(k, action, cx)
                                 }))
@@ -1766,15 +1748,7 @@ impl RepoView {
             )
             .child(
                 div().flex().child(
-                    div()
-                        .id("step-show-commit")
-                        .px(px(10.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(theme.separator)
-                        .cursor_pointer()
-                        .hover(|b| b.bg(theme.selection))
+                    crate::button::button("step-show-commit", crate::button::Kind::Normal, theme)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.show_commit_off_graph(shown.clone(), cx)
                         }))
@@ -1995,20 +1969,11 @@ impl RepoView {
         let chosen = self.shown_choices().first().cloned().flatten();
         let pick = |id: &'static str, label: String, choice: Choice| {
             let on = chosen.as_ref() == Some(&choice);
-            div()
-                .id(id)
-                .px(px(10.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .border_1()
-                .cursor_pointer()
-                .map(|b| match on {
-                    true => b
-                        .bg(theme.accent)
-                        .border_color(theme.accent)
-                        .text_color(gpui::white()),
-                    false => b.border_color(theme.separator).bg(theme.background),
-                })
+            let kind = match on {
+                true => crate::button::Kind::Main,
+                false => crate::button::Kind::Normal,
+            };
+            crate::button::button(id, kind, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.choose_whole(choice.clone(), cx)))
                 .child(label)
         };
@@ -2308,21 +2273,13 @@ impl RepoView {
                             .child(result);
                     let pick = |id: &'static str, label: &'static str, choice: Choice| {
                         let on = chosen.as_ref() == Some(&choice);
-                        div()
-                            .id((id, index))
-                            .px(px(10.))
-                            .rounded(px(4.))
-                            .border_1()
+                        let kind = match on {
+                            true => crate::button::Kind::Main,
+                            false => crate::button::Kind::Normal,
+                        };
+                        crate::button::button((id, index), kind, theme)
+                            .h(px(18.))
                             .text_xs()
-                            .cursor_pointer()
-                            .map(|b| match on {
-                                true => b
-                                    .bg(theme.accent)
-                                    .border_color(theme.accent)
-                                    .text_color(gpui::white()),
-                                false => b.border_color(theme.separator).bg(theme.background),
-                            })
-                            .hover(|b| b.opacity(0.85))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.choose(index, choice.clone(), cx)
                             }))

@@ -204,16 +204,7 @@ impl Tools {
 }
 
 fn button(id: impl Into<gpui::ElementId>, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .px(px(10.))
-        .py(px(2.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(theme.separator)
-        .hover(|button| button.bg(theme.selection))
-        .cursor_pointer()
+    crate::button::button(id, crate::button::Kind::Normal, theme)
 }
 
 impl Render for Tools {
@@ -293,18 +284,8 @@ impl Render for Tools {
                     .child(
                         // The default button, filled as Commit is; the hover
                         // dims it rather than greying it out.
-                        div()
-                            .id("ok")
-                            .flex_none()
+                        crate::button::button("ok", crate::button::Kind::Main, &theme)
                             .px(px(14.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(theme.accent)
-                            .bg(theme.accent)
-                            .text_color(theme.tag_head_text)
-                            .hover(|button| button.opacity(0.85))
-                            .cursor_pointer()
                             .on_click(|_, window, _| window.remove_window())
                             .child("OK"),
                     ),

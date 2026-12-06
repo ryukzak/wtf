@@ -1,4 +1,5 @@
 mod about;
+mod button;
 mod cli;
 mod console_view;
 mod diff_view;

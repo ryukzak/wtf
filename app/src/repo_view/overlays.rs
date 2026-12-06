@@ -153,16 +153,7 @@ impl RepoView {
         let path = self.staging_worktree()?;
         let button = |id: &'static str, label: &'static str, step: &'static str| {
             let line = popups::cherry_pick_step(&path, step);
-            div()
-                .id(id)
-                .px(px(10.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.separator)
-                .bg(theme.background)
-                .cursor_pointer()
-                .hover(|button| button.bg(theme.selection))
+            crate::button::button(id, crate::button::Kind::Normal, theme)
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.run_in_terminal(line.clone(), window, cx)
@@ -1260,78 +1251,73 @@ impl RepoView {
             );
         }
         let button = |id: &'static str, label: String| {
-            div()
-                .id(id)
+            crate::button::button(id, crate::button::Kind::Normal, theme)
                 .px(px(12.))
-                .py(px(4.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.separator)
-                .cursor_pointer()
-                .hover(|button| button.bg(theme.selection))
                 .child(label)
         };
-        let panel =
-            div()
-                .id("prune-panel")
-                .track_focus(&self.prune_focus)
-                .on_key_down(cx.listener(Self::prune_key))
-                .occlude()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .p(px(12.))
-                .map(|panel| dialog_chrome(panel, GOTO_WIDTH, theme, window))
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_prune(window, cx)))
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Prune stale worktrees, branches and stashes"),
-                )
-                .child(div().text_xs().text_color(theme.secondary).child(
-                    "Tick what goes. Worktrees go first, then their branches: merged ones as \
+        let panel = div()
+            .id("prune-panel")
+            .track_focus(&self.prune_focus)
+            .on_key_down(cx.listener(Self::prune_key))
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(12.))
+            .map(|panel| dialog_chrome(panel, GOTO_WIDTH, theme, window))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_prune(window, cx)))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Prune stale worktrees, branches and stashes"),
+            )
+            .child(div().text_xs().text_color(theme.secondary).child(
+                "Tick what goes. Worktrees go first, then their branches: merged ones as \
                  git checks them, others with their commits. Stashes are dropped.",
-                ))
-                .children(self.prune_idle_row(theme, cx))
-                .child(
-                    div()
-                        .id("prune-list")
-                        .flex()
-                        .flex_col()
-                        .max_h(px(360.))
-                        .overflow_y_scroll()
-                        .children(rows),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        // What counts as merged: the repository's channels.
-                        .child(button("prune-channels", "Channels…".to_string()).on_click(
-                            cx.listener(|this, _, window, cx| {
+            ))
+            .children(self.prune_idle_row(theme, cx))
+            .child(
+                div()
+                    .id("prune-list")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    // What counts as merged: the repository's channels.
+                    .child(
+                        button("prune-channels", "Channels…".to_string()).on_click(cx.listener(
+                            |this, _, window, cx| {
                                 this.close_prune(window, cx);
                                 if let Some(repo) = this.repo_path.clone() {
                                     preferences::open_channels(repo, cx);
                                 }
-                            }),
-                        ))
-                        .child(div().flex_1())
-                        .child(button("prune-cancel", "Cancel".to_string()).on_click(
+                            },
+                        )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("prune-cancel", "Cancel".to_string()).on_click(
                             cx.listener(|this, _, window, cx| this.close_prune(window, cx)),
-                        ))
-                        .when(ticked > 0, |buttons| {
-                            buttons.child(
-                                button("prune-run", delete_label.clone())
-                                    .bg(theme.error)
-                                    .border_color(theme.error)
-                                    .text_color(theme.tag_head_text)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_prune(window, cx)
-                                    })),
-                            )
-                        }),
-                );
+                        ),
+                    )
+                    .when(ticked > 0, |buttons| {
+                        buttons.child(
+                            crate::button::button("prune-run", crate::button::Kind::Danger, theme)
+                                .px(px(12.))
+                                .child(delete_label.clone())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.run_prune(window, cx)),
+                                ),
+                        )
+                    }),
+            );
         Some(dialog_overlay(panel, GOTO_WIDTH, 60., window))
     }
 

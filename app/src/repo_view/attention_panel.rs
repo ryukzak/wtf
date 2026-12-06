@@ -30,15 +30,9 @@ impl RepoView {
             count => format!("{count} authors"),
         };
         let dropdown = |id: &'static str, label: String, which: Dropdown| {
-            div()
-                .id(id)
+            crate::button::button(id, crate::button::Kind::Normal, theme)
+                .h(px(20.))
                 .px(px(6.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.separator)
-                .hover(|chip| chip.bg(theme.selection))
-                .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {

@@ -362,14 +362,10 @@ impl RepoView {
             (false, n) => format!("{} of {n}", self.find.current.get().min(n - 1) + 1),
         };
         let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .flex_none()
+            crate::button::button(id, crate::button::Kind::Plain, theme)
+                .h(px(20.))
                 .px(px(5.))
-                .rounded(px(3.))
                 .text_color(theme.secondary)
-                .cursor_pointer()
-                .hover(|button| button.bg(theme.selection))
                 .child(label)
         };
         Some(

@@ -596,29 +596,22 @@ impl RepoView {
                     .w(gpui::rems(COMMIT_COLUMN))
                     .gap(px(8.))
                     .child(
-                        div()
-                            .id("commit-button")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .map(|button| match ready {
-                                true => button
-                                    .bg(theme.accent)
-                                    .border_color(theme.accent)
-                                    .text_color(theme.tag_head_text)
-                                    .cursor_pointer()
-                                    .hover(|button| button.opacity(0.85)),
-                                false => button
-                                    .justify_center()
-                                    .border_color(theme.separator)
-                                    .text_color(theme.secondary),
-                            })
+                        crate::button::button(
+                            "commit-button",
+                            match ready {
+                                true => crate::button::Kind::Main,
+                                false => crate::button::Kind::Normal,
+                            },
+                            theme,
+                        )
+                        .flex_shrink()
+                        .gap(px(8.))
+                        .w_full()
+                        .h(px(30.))
+                        .map(|button| match ready {
+                            true => button.justify_between(),
+                            false => button.text_color(theme.secondary).cursor_default(),
+                        })
                             .on_click(cx.listener(|this, _, _, cx| this.commit(cx)))
                             .child(div().truncate().child(label))
                             .when(ready, |button| {

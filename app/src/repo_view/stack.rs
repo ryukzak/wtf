@@ -559,17 +559,11 @@ impl RepoView {
         let (above, below) = (start > 0, end < rows);
         let count = end - start;
         let button = |id: &str, label: &'static str, range: std::ops::Range<usize>| {
-            div()
-                .id(SharedString::from(format!("gap-{id}-{file}-{start}")))
-                .flex()
-                .items_center()
-                .justify_center()
+            let id = SharedString::from(format!("gap-{id}-{file}-{start}"));
+            crate::button::button(id, crate::button::Kind::Plain, theme)
                 .w(px(22.))
                 .h_full()
-                .rounded(px(3.))
-                .cursor_pointer()
                 .text_color(theme.accent)
-                .hover(|button| button.bg(theme.selection))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.reveal_rows(file, range.clone(), cx);
@@ -819,44 +813,16 @@ impl RepoView {
         // Sublime Merge's buttons: on sections for all files, on headers for one.
         // Shorter than a row, so buttons on rows next to each other never touch.
         let button = |id: SharedString, label: &str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
+            crate::button::button(id, crate::button::Kind::Normal, theme)
                 .h(px(diff_view::row_height() - 3.))
                 .line_height(px(diff_view::row_height() - 5.))
-                .justify_center()
-                .px(px(10.))
-                .rounded(px(3.))
-                // Filled, no frame, as Sublime Merge's.
-                .bg(theme.foreground.opacity(0.1))
                 .font_family(crate::preferences::ui_font())
                 // As large as the code they sit by, a little lighter.
                 .text_size(px(crate::preferences::code_size() * 0.95))
-                .hover(|button| button.bg(theme.foreground.opacity(0.18)))
-                .cursor_pointer()
                 .child(label.to_string())
         };
-        // A hunk's buttons, as Sublime Merge's: filled, no frame, one width.
-        let hunk_button = |id: SharedString, label: &str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .min_w(px(9. * crate::preferences::code_size()))
-                .h(px(1.4 * diff_view::row_height()))
-                .px(px(12.))
-                .rounded(px(3.))
-                .bg(theme.foreground.opacity(0.1))
-                .font_family(crate::preferences::ui_font())
-                .text_size(px(crate::preferences::code_size() * 0.95))
-                .hover(|button| button.bg(theme.foreground.opacity(0.18)))
-                .cursor_pointer()
-                .child(label.to_string())
-        };
-        // Section and file headers are two rows tall: their buttons get
-        // room to match.
+        // Section, file and hunk headers are two rows tall: their buttons
+        // get room to match, one width side by side.
         let tall = |id: SharedString, label: &str| {
             button(id, label)
                 .min_w(px(9. * crate::preferences::code_size()))
@@ -1273,7 +1239,7 @@ impl RepoView {
                     .child(div().flex_1().child(lines))
                     .when(!staged && self.stash_view.is_none(), |hunk| {
                         hunk.child(
-                            hunk_button(
+                            tall(
                                 SharedString::from(format!("discard-hunk-{file}-{start}")),
                                 &format!("Discard{what}"),
                             )
@@ -1287,7 +1253,7 @@ impl RepoView {
                     })
                     .when(self.stash_view.is_none(), |hunk| {
                         hunk.child(
-                            hunk_button(SharedString::from(format!("hunk-{file}-{start}")), &label)
+                            tall(SharedString::from(format!("hunk-{file}-{start}")), &label)
                                 .text_color(theme.foreground)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.keep_keys(window, cx);

@@ -618,20 +618,10 @@ impl Workspace {
         let last = view
             .fetched_at()
             .map(|at| crate::repo_view::ago(at, crate::repo_view::now_seconds()));
-        div()
-            .id("fetch-run")
-            .flex()
-            .items_center()
+        crate::button::button("fetch-run", crate::button::Kind::Normal, theme)
             .gap(px(4.))
             .ml(px(6.))
             .px(px(8.))
-            .h(px(24.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.background)
-            .cursor_pointer()
-            .hover(|button| button.bg(theme.selection))
             .when(running, |button| button.text_color(theme.secondary))
             .on_mouse_down(
                 MouseButton::Left,
@@ -688,20 +678,10 @@ impl Workspace {
         let count = behind.len();
         let total = states.len();
         Some(
-            div()
-                .id("submodules-run")
-                .flex()
-                .items_center()
+            crate::button::button("submodules-run", crate::button::Kind::Normal, theme)
                 .gap(px(4.))
                 .ml(px(6.))
                 .px(px(8.))
-                .h(px(24.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(theme.separator)
-                .bg(theme.background)
-                .cursor_pointer()
-                .hover(|button| button.bg(theme.selection))
                 .when(running, |button| button.text_color(theme.secondary))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -773,7 +753,7 @@ impl Workspace {
                 .items_center()
                 .h_full()
                 .cursor_pointer()
-                .hover(|part| part.bg(theme.selection))
+                .hover(|part| part.bg(theme.foreground.opacity(0.08)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, _| {
@@ -786,11 +766,10 @@ impl Workspace {
             .flex()
             .items_center()
             .ml(px(6.))
-            .h(px(24.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.background)
+            .h(px(crate::button::HEIGHT))
+            // Two buttons in one, as the shared style draws a button.
+            .rounded(px(4.))
+            .bg(theme.foreground.opacity(0.1))
             .overflow_hidden()
             .child(
                 part(if push { "push-run" } else { "pull-run" })
@@ -811,7 +790,7 @@ impl Workspace {
             .child(
                 part(if push { "push-options" } else { "pull-options" })
                     .px(px(5.))
-                    .when(open, |part| part.bg(theme.selection))
+                    .when(open, |part| part.bg(theme.foreground.opacity(0.08)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let just_closed = this.sync_menu_closed.take().is_some_and(|(menu, at)| {
@@ -965,21 +944,13 @@ impl Workspace {
         let view = self.tabs[self.active].read(cx);
         let worktree = view.worktree().map(|path| folder_name(&path));
         let branch = view.worktree_branch();
-        let button = div()
-            .id("tabs-menu-button")
-            .flex()
-            .items_center()
+        let button = crate::button::button("tabs-menu-button", crate::button::Kind::Normal, theme)
             .gap(px(6.))
             .ml(px(6.))
             .px(px(8.))
-            .h(px(24.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.background)
-            .when(self.tabs_menu, |button| button.bg(theme.selection))
-            .hover(|button| button.bg(theme.selection))
-            .cursor_pointer()
+            .when(self.tabs_menu, |button| {
+                button.bg(theme.foreground.opacity(0.18))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.tab_pressed = true),

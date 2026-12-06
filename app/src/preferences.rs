@@ -2947,22 +2947,14 @@ impl Preferences {
             SYSTEM_FONT => "System".into(),
             _ => current.clone(),
         };
-        div()
-            .id(match setting {
-                FontSetting::Interface => "ui-font",
-                FontSetting::Code => "code-font",
-            })
-            .flex()
-            .items_center()
+        let id = match setting {
+            FontSetting::Interface => "ui-font",
+            FontSetting::Code => "code-font",
+        };
+        crate::button::button(id, crate::button::Kind::Normal, theme)
             .justify_between()
             .w(px(200.))
-            .h(px(22.))
             .px(px(8.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(theme.separator)
-            .hover(|button| button.bg(theme.selection))
-            .cursor_pointer()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -3581,21 +3573,16 @@ impl Render for Preferences {
                 ))
                 .child(
                     div().flex().justify_end().child(
-                        div()
-                            .id("graph-defaults")
-                            .px(px(10.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(theme.separator)
-                            .bg(theme.background)
-                            .hover(|button| button.bg(theme.selection))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                // Everything in this section.
-                                change(|settings| settings.graph = GraphStyle::default(), cx)
-                            }))
-                            .child("Reset to Defaults"),
+                        crate::button::button(
+                            "graph-defaults",
+                            crate::button::Kind::Normal,
+                            &theme,
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            // Everything in this section.
+                            change(|settings| settings.graph = GraphStyle::default(), cx)
+                        }))
+                        .child("Reset to Defaults"),
                     ),
                 ),
         }
@@ -3644,13 +3631,11 @@ impl Render for Preferences {
             .mx(px(4.))
             .mb(px(2.))
             .px(px(6.))
-            .py(px(2.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.background)
+            .h(px(crate::button::HEIGHT))
+            .rounded(px(4.))
+            .bg(theme.foreground.opacity(0.1))
             .cursor_pointer()
-            .hover(|button| button.bg(theme.selection))
+            .hover(|button| button.bg(theme.foreground.opacity(0.18)))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
