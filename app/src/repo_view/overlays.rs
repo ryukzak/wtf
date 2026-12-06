@@ -313,6 +313,15 @@ impl RepoView {
                     self.history_action(HistoryAction::Rebase { onto, base }, cx);
                 }
             }
+            Command::MergeHere => {
+                let path = self
+                    .current_worktree_path()
+                    .or(self.repo_path.as_deref())
+                    .map(str::to_string);
+                if let (Some(path), Some(name)) = (path, &name) {
+                    self.run_in_terminal(popups::merge(&path, name), window, cx);
+                }
+            }
             // Worked out in the Rewrite tab first; nothing changes until Apply.
             Command::CherryPick(k) => {
                 if let Some(path) = self.pick_places.get(k).and_then(|pick| pick.path.clone()) {
@@ -1979,6 +1988,9 @@ impl RepoView {
     fn checkout_worktrees(&self, target: &Target) -> Vec<(String, popups::Place)> {
         let name = match target {
             Target::Branch { name, .. } => Some(name),
+            Target::Worktree {
+                branch: Some(name), ..
+            } => Some(name),
             Target::Stash { .. }
             | Target::Commit { .. }
             | Target::Commits { .. }

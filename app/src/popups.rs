@@ -165,6 +165,9 @@ pub enum Command {
     /// Moves the current worktree's branch to start from this commit or
     /// branch.
     RebaseHere,
+    /// Merges the branch into the current worktree's, always with a merge
+    /// commit.
+    MergeHere,
     /// Takes back the commit at the k-th worktree's HEAD, its changes
     /// staged there.
     Uncommit(usize),
@@ -395,6 +398,14 @@ pub fn commands(
             .find(|place| place.current && !place.has)
             .map(|place| at(Command::RebaseHere, "Rebase onto This", Some(place)))
     };
+    // The branch merged into the current worktree's; not where it is
+    // checked out.
+    let merge_here = || {
+        places
+            .iter()
+            .find(|place| place.current && !place.has)
+            .map(|place| at(Command::MergeHere, "Merge into", Some(place)))
+    };
     // Into each worktree, then onto a branch none has.
     let cherry_picks = |count: usize| {
         let verb = match count {
@@ -478,6 +489,7 @@ pub fn commands(
         Target::Branch { name, commit, leaf } => {
             let mut actions = switches(true);
             actions.extend(rebase_here());
+            actions.extend(merge_here());
             let mut removal = Vec::new();
             if name != main {
                 actions.push(text(Command::NewWorktree, "New Worktree…"));
@@ -597,6 +609,9 @@ pub fn commands(
         } => {
             let rename = branch.as_deref().filter(|branch| *branch != main);
             let mut actions = vec![text(Command::StashChanges, "Stash…")];
+            if branch.is_some() {
+                actions.extend(merge_here());
+            }
             if rename.is_some() {
                 actions.push(text(Command::Rename, "Rename Branch…"));
             }
@@ -732,6 +747,12 @@ pub fn new_branch(repo: &str, name: &str, commit: &str) -> String {
         quote(name),
         quote(commit)
     )
+}
+
+/// Merges `branch` into the worktree's branch, with a merge commit even
+/// where it could fast-forward.
+pub fn merge(worktree: &str, branch: &str) -> String {
+    format!("git -C {} merge --no-ff {}", quote(worktree), quote(branch))
 }
 
 /// Takes back a worktree's last commit, its changes left staged.
@@ -1072,13 +1093,38 @@ mod tests {
                 .map(|(command, label)| (command, label.to_string()))
                 .collect();
         assert_eq!(
-            items[..3],
+            items[..4],
             [
                 (Command::CheckoutIn(0), "Checkout · wtf".to_string()),
                 (Command::SelectWorktree(1), "Go To · wtf-x".to_string()),
                 // The current worktree's branch moved to start from it.
                 (Command::RebaseHere, "Rebase onto This · wtf".to_string()),
+                // Or it merged into the current worktree's branch.
+                (Command::MergeHere, "Merge into · wtf".to_string()),
             ]
+        );
+        // A branch checked out has its worktree's menu: merged from there too.
+        let worktree = Target::Worktree {
+            path: "/src/wtf-x".to_string(),
+            branch: Some("fix".to_string()),
+            commit: "abc".to_string(),
+            leaf: None,
+            stale: false,
+        };
+        assert!(
+            commands(&worktree, "master", None, &[], true, false, &places, &[])
+                .into_iter()
+                .flatten()
+                .any(|(command, label)| command == Command::MergeHere
+                    && label.to_string() == "Merge into · wtf")
+        );
+        // Not into the worktree that has it checked out.
+        let here = [Place::new("wtf", true, true)];
+        assert!(
+            !commands(&branch, "master", None, &[], true, false, &here, &[])
+                .into_iter()
+                .flatten()
+                .any(|(command, _)| command == Command::MergeHere)
         );
 
         // A commit goes into any worktree, off its branch.
