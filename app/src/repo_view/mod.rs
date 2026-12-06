@@ -267,7 +267,7 @@ enum StackItem {
     Binary(usize, usize),
     /// A Markdown file's preview, in place of its rows: which of its lines.
     Preview(usize, usize),
-    /// The row a section's or file's header reaches up into: headers are
+    /// The row a section's, file's or hunk's header reaches up into: headers are
     /// two rows tall.
     HeaderPad,
 }
@@ -5436,7 +5436,7 @@ mod tests {
         assert_eq!(
             open,
             [
-                "?", "false:0", "?", "?", "true:1", "?", "H0", "@0:0-1", "0:0"
+                "?", "false:0", "?", "?", "true:1", "?", "H0", "?", "@0:0-1", "0:0"
             ]
         );
 

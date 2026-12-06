@@ -151,8 +151,13 @@ impl RepoView {
         for item in std::mem::take(&mut self.stacked) {
             let previewed = |file: usize| self.previews.contains_key(&file);
             match item {
-                StackItem::Row(file, ..) | StackItem::Hunk(file, ..) | StackItem::Gap(file, ..)
-                    if previewed(file) => {}
+                // A hunk's header goes with the pad row above it.
+                StackItem::Hunk(file, ..) if previewed(file) => {
+                    if matches!(items.last(), Some(StackItem::HeaderPad)) {
+                        items.pop();
+                    }
+                }
+                StackItem::Row(file, ..) | StackItem::Gap(file, ..) if previewed(file) => {}
                 // "No visible changes" under a previewed file: it shows.
                 StackItem::Note(_) if after_header.is_some() => {}
                 StackItem::Header(file) if previewed(file) => {
@@ -749,10 +754,10 @@ impl RepoView {
                 .into_any_element();
         }
         let element = self.stack_row_unchecked(item, theme, cx);
-        // Rows share one height, so a section's or file's header fills its
-        // own row and the pad row above it, from where it is drawn.
+        // Rows share one height, so a section's, file's or hunk's header
+        // fills its own row and the pad row above it, from where it is drawn.
         match item {
-            StackItem::Header(_) | StackItem::Section(..) => {
+            StackItem::Header(_) | StackItem::Section(..) | StackItem::Hunk(..) => {
                 let height = diff_view::row_height();
                 div()
                     .relative()
@@ -820,14 +825,33 @@ impl RepoView {
                 .items_center()
                 .h(px(diff_view::row_height() - 3.))
                 .line_height(px(diff_view::row_height() - 5.))
+                .justify_center()
                 .px(px(10.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.separator)
+                .rounded(px(3.))
+                // Filled, no frame, as Sublime Merge's.
+                .bg(theme.foreground.opacity(0.1))
                 .font_family(crate::preferences::ui_font())
                 // As large as the code they sit by, a little lighter.
                 .text_size(px(crate::preferences::code_size() * 0.95))
-                .hover(|button| button.bg(theme.selection))
+                .hover(|button| button.bg(theme.foreground.opacity(0.18)))
+                .cursor_pointer()
+                .child(label.to_string())
+        };
+        // A hunk's buttons, as Sublime Merge's: filled, no frame, one width.
+        let hunk_button = |id: SharedString, label: &str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_w(px(9. * crate::preferences::code_size()))
+                .h(px(1.4 * diff_view::row_height()))
+                .px(px(12.))
+                .rounded(px(3.))
+                .bg(theme.foreground.opacity(0.1))
+                .font_family(crate::preferences::ui_font())
+                .text_size(px(crate::preferences::code_size() * 0.95))
+                .hover(|button| button.bg(theme.foreground.opacity(0.18)))
                 .cursor_pointer()
                 .child(label.to_string())
         };
@@ -835,9 +859,9 @@ impl RepoView {
         // room to match.
         let tall = |id: SharedString, label: &str| {
             button(id, label)
+                .min_w(px(9. * crate::preferences::code_size()))
                 .h(px(1.4 * diff_view::row_height()))
                 .px(px(12.))
-                .rounded(px(5.))
         };
         match item {
             &StackItem::Section(staged, count) => {
@@ -1207,7 +1231,7 @@ impl RepoView {
                 // The whole hunk goes by the plain verb; picked lines say how
                 // many.
                 let what = match picked.len() {
-                    0 => String::new(),
+                    0 => " Hunk".to_string(),
                     1 => " Line".to_string(),
                     n => format!(" {n} Lines"),
                 };
@@ -1238,9 +1262,10 @@ impl RepoView {
                     Err(_) => String::new(),
                 };
                 row()
+                    .h(px(2. * diff_view::row_height()))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .pl(px(diff_view::gutter_width()))
                     .pr(px(8.))
                     .bg(theme.filler)
@@ -1248,7 +1273,7 @@ impl RepoView {
                     .child(div().flex_1().child(lines))
                     .when(!staged && self.stash_view.is_none(), |hunk| {
                         hunk.child(
-                            button(
+                            hunk_button(
                                 SharedString::from(format!("discard-hunk-{file}-{start}")),
                                 &format!("Discard{what}"),
                             )
@@ -1262,7 +1287,7 @@ impl RepoView {
                     })
                     .when(self.stash_view.is_none(), |hunk| {
                         hunk.child(
-                            button(SharedString::from(format!("hunk-{file}-{start}")), &label)
+                            hunk_button(SharedString::from(format!("hunk-{file}-{start}")), &label)
                                 .text_color(theme.foreground)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.keep_keys(window, cx);
@@ -1451,7 +1476,10 @@ pub(super) fn stack_items(
             k += rows.len();
             // A worktree file's hunks each get a header to stage them by.
             if split.is_some() {
-                items.push(StackItem::Hunk(file, rows[0], rows[rows.len() - 1] + 1));
+                items.extend([
+                    StackItem::HeaderPad,
+                    StackItem::Hunk(file, rows[0], rows[rows.len() - 1] + 1),
+                ]);
             }
             items.extend(rows.into_iter().flat_map(|row| lines(file, row)));
         }
