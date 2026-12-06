@@ -2020,11 +2020,12 @@ impl RepoView {
                 .occlude()
                 .flex()
                 .flex_col()
-                .min_w(px(200.))
+                .min_w(px(220.))
                 .max_h(tallest)
                 .overflow_y_scroll()
-                .py(px(4.))
-                .rounded(px(6.))
+                // As Zed's: items sit inside the edge, separators run to it.
+                .p(px(4.))
+                .rounded(px(8.))
                 .map(|panel| floating(panel, theme))
                 .text_sm()
         };
@@ -2083,16 +2084,16 @@ impl RepoView {
         let (items, runs) = popups::fold_worktrees(items, popups::MENU_WORKTREES);
         for (k, item) in items.into_iter().enumerate() {
             menu = match item {
-                None => menu.child(div().h(px(1.)).my(px(4.)).bg(theme.separator)),
-                // The first line names what the menu acts on.
+                None => menu.child(div().h(px(1.)).my(px(4.)).mx(px(-4.)).bg(theme.separator)),
+                // The first line names what the menu acts on, quietly.
                 Some((Command::Title, label)) => menu.child(
                     div()
-                        .px(px(12.))
-                        .py(px(3.))
+                        .px(px(8.))
+                        .py(px(4.))
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.secondary)
-                        .child(label.text.to_uppercase()),
+                        .truncate()
+                        .child(label.text),
                 ),
                 Some((command, label)) => {
                     menu.child(self.context_item(k, command, &label, target, theme, cx))
@@ -2140,7 +2141,11 @@ impl RepoView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let item = div().id(("context-item", k)).px(px(12.)).py(px(3.));
+        let item = div()
+            .id(("context-item", k))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.));
         // Greyed, it says why it cannot be done, and does nothing.
         if label.disabled {
             return item
