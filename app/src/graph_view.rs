@@ -484,12 +484,17 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             }
         }
     }
-    // A detached one has no branch to start from: its lead leaves the
-    // commit for a row of its own, whatever follows the commit.
+    // A detached one on the main line has no branch to start from: its
+    // lead leaves the commit for a row of its own. At the tip of a branch
+    // of no name, it leads on along that branch's row, which goes where
+    // the lead would.
     let framed_up: Vec<usize> = framed
         .iter()
         .copied()
-        .filter(|&w| continued[graph.nodes[w].parents[0]] || graph.nodes[w].branch.is_none())
+        .filter(|&w| {
+            let commit = graph.nodes[w].parents[0];
+            continued[commit] || graph.nodes[w].branch.is_none() && lane_of[commit] == 0
+        })
         .collect();
     // What merges into a release line brought runs on a row of its own
     // right under the line.
