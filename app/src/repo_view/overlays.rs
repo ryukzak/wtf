@@ -10,6 +10,17 @@ fn folder(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// How long something took, as "12s" or "2m 05s".
+fn elapsed(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        _ => format!("{}m {:02}s", seconds / 60, seconds % 60),
+    }
+}
+
+/// How wide a removal's progress bar is.
+const REMOVAL_BAR: f32 = 280.;
+
 /// How wide the forced removal dialog is.
 const FORCE_WIDTH: f32 = 480.;
 
@@ -21,11 +32,35 @@ pub(super) struct ForceRemoval {
     path: String,
     /// What goes: where, then what.
     losses: Vec<(String, String)>,
-    /// The command that removes it.
-    line: String,
+    /// What removes it.
+    job: RemovalJob,
     /// Ticked as understood: Force Remove works only then.
     sure: bool,
 }
+
+/// A worktree to remove, forced or not, and the branch to delete after,
+/// with whether it is merged.
+#[derive(Clone)]
+pub(super) struct RemovalJob {
+    repo: String,
+    path: String,
+    force: bool,
+    branch: Option<(String, bool)>,
+}
+
+/// A worktree being removed, in the background: how far it has got.
+pub(super) struct Removal {
+    path: String,
+    branch: Option<String>,
+    started: std::time::Instant,
+    /// How much of its folder is gone, once counted.
+    gone: Option<f32>,
+    census: std::sync::Arc<std::sync::OnceLock<wtf_core::Census>>,
+    _tasks: [Task<()>; 2],
+}
+
+/// How often a removal's progress is read again.
+const REMOVAL_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How many places Go To keeps as picked lately, all repositories together.
 const GOTO_RECENT_KEPT: usize = 200;
@@ -587,6 +622,12 @@ impl RepoView {
                         }
                     };
                     let question = format!("Remove worktree {path} and delete branch {name}?");
+                    let job = |force: bool| RemovalJob {
+                        repo: repo.clone(),
+                        path: path.clone(),
+                        force,
+                        branch: Some((name.clone(), merged)),
+                    };
                     match wtf_core::force_removal_losses(&path) {
                         Some(losses) if !losses.is_empty() => self.confirm_losses(
                             format!(
@@ -595,21 +636,15 @@ impl RepoView {
                             ),
                             &path,
                             losses,
-                            popups::remove_worktree_and_branch(&repo, &path, &name, merged, true),
+                            job(true),
                             window,
                             cx,
                         ),
-                        losses => self.confirm(
+                        losses => self.confirm_removal(
                             question,
                             detail,
                             "Remove Both",
-                            popups::remove_worktree_and_branch(
-                                &repo,
-                                &path,
-                                &name,
-                                merged,
-                                losses.is_some(),
-                            ),
+                            job(losses.is_some()),
                             window,
                             cx,
                         ),
@@ -620,22 +655,28 @@ impl RepoView {
                 if let Some(path) = path {
                     let question = format!("Remove worktree {path}?");
                     let detail = "git refuses to remove a worktree with uncommitted changes.";
+                    let job = |force: bool| RemovalJob {
+                        repo: repo.clone(),
+                        path: path.clone(),
+                        force,
+                        branch: None,
+                    };
                     match wtf_core::force_removal_losses(&path) {
                         Some(losses) if !losses.is_empty() => self.confirm_losses(
                             format!("Remove worktree {}?", folder(&path)),
                             &path,
                             losses,
-                            popups::remove_worktree(&repo, &path, true),
+                            job(true),
                             window,
                             cx,
                         ),
                         // With submodules and nothing to lose, forced, as
                         // git asks; without, git says why it stays.
-                        losses => self.confirm(
+                        losses => self.confirm_removal(
                             question,
                             detail,
                             "Remove",
-                            popups::remove_worktree(&repo, &path, losses.is_some()),
+                            job(losses.is_some()),
                             window,
                             cx,
                         ),
@@ -682,7 +723,7 @@ impl RepoView {
         question: String,
         path: &str,
         losses: Vec<(String, String)>,
-        line: String,
+        job: RemovalJob,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -690,7 +731,7 @@ impl RepoView {
             question,
             path: path.to_string(),
             losses,
-            line,
+            job,
             sure: false,
         });
         self.force_focus.focus(window);
@@ -709,7 +750,195 @@ impl RepoView {
             return;
         };
         self.close_force_removal(window, cx);
-        self.run_in_terminal(removal.line, window, cx);
+        self.start_removal(removal.job, cx);
+    }
+
+    /// Asks before removing a worktree, then removes it in the background.
+    fn confirm_removal(
+        &mut self,
+        question: String,
+        detail: &str,
+        action: &str,
+        job: RemovalJob,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            Some(detail),
+            &[action, "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| this.start_removal(job, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Removes a worktree, and its branch after, in the background: big
+    /// ones take a while, so a panel shows how much of the folder is gone
+    /// until it is, then the graph is read again.
+    fn start_removal(&mut self, job: RemovalJob, cx: &mut Context<Self>) {
+        if self.removals.iter().any(|removal| removal.path == job.path) {
+            return;
+        }
+        let census = std::sync::Arc::new(std::sync::OnceLock::new());
+        let run = cx.background_executor().spawn({
+            let census = census.clone();
+            let job = job.clone();
+            async move {
+                census.set(wtf_core::Census::of(&job.path)).ok();
+                let branch = job
+                    .branch
+                    .as_ref()
+                    .map(|(name, merged)| (name.as_str(), *merged));
+                wtf_core::remove_worktree(&job.repo, &job.path, job.force, branch)
+            }
+        });
+        let path = job.path.clone();
+        // Reads how far it has got until it is done.
+        let ticker = cx.spawn({
+            let path = path.clone();
+            async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(REMOVAL_TICK).await;
+                    let Ok(Some(census)) = this.update(cx, |this, _| {
+                        this.removals
+                            .iter()
+                            .find(|removal| removal.path == path)
+                            .map(|removal| removal.census.clone())
+                    }) else {
+                        break;
+                    };
+                    let gone = cx
+                        .background_executor()
+                        .spawn(async move { census.get().map(|census| census.gone()) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if let Some(removal) = this
+                            .removals
+                            .iter_mut()
+                            .find(|removal| removal.path == path)
+                        {
+                            removal.gone = gone;
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                let removal = this
+                    .removals
+                    .iter()
+                    .position(|removal| removal.path == path);
+                if let Some(at) = removal {
+                    let removal = this.removals.remove(at);
+                    if result.is_ok() {
+                        let took = removal.started.elapsed().as_secs();
+                        this.notice = Some(match took {
+                            0..2 => format!("Removed {}", folder(&path)),
+                            _ => format!("Removed {} in {}", folder(&path), elapsed(took)),
+                        });
+                    }
+                }
+                // Asked for, a failure shows in the review area, as Git
+                // said it.
+                if let Err(error) = result {
+                    this.error_message = Some(message(error));
+                }
+                this.start_refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.removals.push(Removal {
+            path: job.path,
+            branch: job.branch.map(|(name, _)| name),
+            started: std::time::Instant::now(),
+            gone: None,
+            census,
+            _tasks: [task, ticker],
+        });
+        cx.notify();
+    }
+
+    /// The worktrees being removed, each with a bar filling as its folder
+    /// goes, above the window's bottom edge.
+    pub(super) fn removals_view(&self, theme: &Theme) -> Option<AnyElement> {
+        if self.removals.is_empty() {
+            return None;
+        }
+        let rows = self.removals.iter().map(|removal| {
+            let what = match &removal.branch {
+                Some(branch) => format!("Removing {} and {branch}", folder(&removal.path)),
+                None => format!("Removing {}", folder(&removal.path)),
+            };
+            let took = elapsed(removal.started.elapsed().as_secs());
+            let status = match removal.gone {
+                Some(gone) => format!("{:.0}% · {took}", gone * 100.),
+                None => format!("Counting files · {took}"),
+            };
+            let bar = div()
+                .w(px(REMOVAL_BAR))
+                .h(px(4.))
+                .rounded_full()
+                .bg(theme.foreground.opacity(0.12))
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .w(px(REMOVAL_BAR * removal.gone.unwrap_or(0.).clamp(0., 1.))),
+                );
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(div().flex_1().truncate().child(what))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.secondary)
+                                .child(status),
+                        ),
+                )
+                .child(bar)
+        });
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w(px(REMOVAL_BAR + 28.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .map(|panel| floating(panel, theme))
+            .text_sm()
+            .children(rows);
+        Some(
+            div()
+                .absolute()
+                .bottom(px(if self.notice.is_some() { 72. } else { 24. }))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn force_removal_key(
