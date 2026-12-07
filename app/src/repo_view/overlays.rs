@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How many places Go To keeps as picked lately, all repositories together.
+const GOTO_RECENT_KEPT: usize = 200;
+
 impl RepoView {
     pub fn open_context_menu(
         &mut self,
@@ -1352,6 +1355,30 @@ impl RepoView {
         recent::save_list("palette-recent", &self.palette_recent);
     }
 
+    /// What Go To picked lately in this repository, newest first, as
+    /// `goto::recent_key` writes it.
+    fn goto_recent_here(&self) -> Vec<String> {
+        let repo = self.repo_path.as_deref().unwrap_or_default();
+        self.goto_recent
+            .iter()
+            .filter_map(|known| known.strip_prefix(repo)?.strip_prefix('\u{1f}'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Notes what Go To picked, for the top of its list next time.
+    fn remember_goto(&mut self, entry: &goto::Entry) {
+        let (Some(repo), Some(key)) = (&self.repo_path, goto::recent_key(entry)) else {
+            return;
+        };
+        crate::recent::put_first(
+            &mut self.goto_recent,
+            &format!("{repo}\u{1f}{key}"),
+            GOTO_RECENT_KEPT,
+        );
+        recent::save_list("goto-recent", &self.goto_recent);
+    }
+
     fn remember_open_with(&mut self, command: &str) {
         popups::remember(&mut self.open_with, command);
         recent::save_list("open-with", &self.open_with);
@@ -1374,7 +1401,13 @@ impl RepoView {
         };
         let query = query.text();
         if !*palette {
-            let entries = goto::entries(&self.graph, self.worktree_names);
+            // The places picked lately in this repository come first, as
+            // many as Settings ask.
+            let entries = goto::recent_first(
+                goto::entries(&self.graph, self.worktree_names),
+                &self.goto_recent_here(),
+                preferences::goto_recent(),
+            );
             return goto::filter(&entries, query).into_iter().cloned().collect();
         }
         let path = self.command_path();
@@ -1451,6 +1484,7 @@ impl RepoView {
             self.remember_palette_run("sh", command);
             return;
         }
+        self.remember_goto(&entry);
         if entry.kind == goto::Kind::Hidden {
             return self.show_hidden_branch(&entry.label, cx);
         }

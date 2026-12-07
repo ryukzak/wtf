@@ -77,6 +77,8 @@ struct Settings {
     folders_first: bool,
     /// How many commands run lately the palette lists first.
     palette_recent: u32,
+    /// How many places picked lately Go To lists first.
+    goto_recent: u32,
     /// A side-by-side diff whose sides hold fewer characters than this
     /// shows in one column; 0 never does.
     one_column_below: u32,
@@ -132,6 +134,7 @@ impl Default for Settings {
             folders_first: false,
             one_column_below: 80,
             palette_recent: 5,
+            goto_recent: 3,
             graph: GraphStyle::default(),
             sync_badges: true,
             relative_dates: true,
@@ -423,6 +426,11 @@ pub fn set_summaries(on: bool, cx: &mut App) {
 /// How many commands run lately the command palette lists first.
 pub fn palette_recent() -> usize {
     read().palette_recent as usize
+}
+
+/// How many places picked lately Go To lists first.
+pub fn goto_recent() -> usize {
+    read().goto_recent as usize
 }
 
 /// How narrow, in characters, a side of a split diff may get before the
@@ -1012,6 +1020,11 @@ fn parse(text: &str) -> Settings {
             ("tool_check", _) => settings.tool_check = value == "on",
             ("folders_first", _) => settings.folders_first = value == "on",
             ("relative_dates", _) => settings.relative_dates = value == "on",
+            ("goto_recent", _) => {
+                if let Ok(count) = value.parse() {
+                    settings.goto_recent = count;
+                }
+            }
             ("palette_recent", _) => {
                 if let Ok(count) = value.parse() {
                     settings.palette_recent = count;
@@ -1091,6 +1104,7 @@ fn format(settings: &Settings) -> String {
         format!("relative_dates={}", on_off(settings.relative_dates)),
         format!("one_column_below={}", settings.one_column_below),
         format!("palette_recent={}", settings.palette_recent),
+        format!("goto_recent={}", settings.goto_recent),
         match settings.summaries {
             Some(true) => "summaries=on".to_string(),
             Some(false) => "summaries=off".to_string(),
@@ -3225,6 +3239,18 @@ impl Render for Preferences {
                         &theme,
                     ))],
                     Some("The app's commands and the shell's alike, newest first."),
+                    &theme,
+                ))
+                .child(group(
+                    Some("Go To"),
+                    [row("Places picked lately, first", &theme).child(segmented(
+                        "goto-recent",
+                        &[("None", 0), ("3", 3), ("5", 5), ("10", 10)],
+                        settings.goto_recent,
+                        |count, cx| change(|settings| settings.goto_recent = count, cx),
+                        &theme,
+                    ))],
+                    Some("Worktrees, branches and commits, newest first, in each repository."),
                     &theme,
                 ))
                 .child(group(

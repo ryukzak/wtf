@@ -98,6 +98,40 @@ pub fn entries(graph: &WorkflowGraph, names: WorktreeNames) -> Vec<Entry> {
         .collect()
 }
 
+/// What a picked entry is remembered by, to list it first next time: a
+/// worktree by its folder, a branch by its name, a commit by its id.
+pub fn recent_key(entry: &Entry) -> Option<String> {
+    match entry.kind {
+        Kind::Worktree => Some(format!("w\t{}", entry.detail)),
+        Kind::Branch | Kind::Hidden => Some(format!("b\t{}", entry.label)),
+        Kind::Commit => entry.commit.as_ref().map(|id| format!("c\t{id}")),
+        Kind::Shell | Kind::Command => None,
+    }
+}
+
+/// The entries with those picked lately, by `recent` keys newest first,
+/// moved to the top: at most `count` of them.
+pub fn recent_first(entries: Vec<Entry>, recent: &[String], count: usize) -> Vec<Entry> {
+    let key = |entry: &Entry| recent_key(entry);
+    let mut top: Vec<Entry> = Vec::new();
+    for wanted in recent {
+        if top.len() == count {
+            break;
+        }
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| key(entry).as_deref() == Some(wanted.as_str()))
+        {
+            top.push(entry.clone());
+        }
+    }
+    let rest: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| !top.contains(entry))
+        .collect();
+    top.into_iter().chain(rest).collect()
+}
+
 /// `command` run in the worktree at `path`, as `$ command in ~/path`.
 pub fn shell_entry(command: &str, path: &str) -> Entry {
     let command = command.trim();
@@ -248,6 +282,35 @@ mod tests {
         let found = filter(&entries, "insansara: v2512-fix/8921-tenant-portal-rpc");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "origin/v2512-fix/8921-tenant-portal-rpc");
+    }
+
+    #[test]
+    fn places_picked_lately_come_first() {
+        let mut commit = entry(Kind::Commit, "Fix", "abc · Ann");
+        commit.commit = Some("abc123".to_string());
+        let entries = vec![
+            entry(Kind::Worktree, "main", "/src/main"),
+            entry(Kind::Branch, "feature", ""),
+            commit,
+            entry(Kind::Branch, "old", ""),
+        ];
+        let recent = [
+            "c\tabc123".to_string(),
+            "b\tgone".to_string(),
+            "b\told".to_string(),
+            "w\t/src/main".to_string(),
+        ];
+        let labels = |entries: Vec<Entry>| -> Vec<String> {
+            entries.into_iter().map(|entry| entry.label).collect()
+        };
+        assert_eq!(
+            labels(recent_first(entries.clone(), &recent, 2)),
+            ["Fix", "old", "main", "feature"]
+        );
+        assert_eq!(
+            labels(recent_first(entries, &recent, 0)),
+            ["main", "feature", "Fix", "old"]
+        );
     }
 
     #[test]

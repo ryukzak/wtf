@@ -472,6 +472,9 @@ pub struct RepoView {
     /// What the palette ran lately, newest first, its commands and the
     /// app's alike: `sh` or `app`, a tab, then the command or its name.
     palette_recent: Vec<String>,
+    /// What Go To picked lately, newest first: a repository's path, a
+    /// unit separator, then the place as `goto::recent_key` writes it.
+    goto_recent: Vec<String>,
     /// File names a Tab in the palette left to choose from.
     completions: Vec<String>,
     /// The open side panel, and the one ⌘R opens.
@@ -857,6 +860,7 @@ impl RepoView {
             open_with: popups::load_recent("open-with"),
             shell_commands: popups::load_recent("commands"),
             palette_recent: popups::load_recent("palette-recent"),
+            goto_recent: crate::recent::load_list("goto-recent"),
             completions: Vec::new(),
             side_panel: None,
             last_panel: SidePanel::Attention,
