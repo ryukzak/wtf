@@ -1481,7 +1481,8 @@ fn release_layout(graph: &WorkflowGraph, node: &GraphNode) -> Option<(Vec<f32>, 
         match graph.merged_in.get(&commit.id) {
             Some(brought) => {
                 let length = (brought.len().min(RUN_BEADS) - 1) as f32 * spacing;
-                let start = if k == 0 { 0. } else { at + spacing };
+                // Room after the commit before for the drop into the run.
+                let start = if k == 0 { 0. } else { at + spacing + style().curve };
                 runs.push(ReleaseRun {
                     merge: k,
                     start,
@@ -1516,19 +1517,10 @@ fn run_parent(graph: &WorkflowGraph, line: usize, run: &ReleaseRun) -> Option<us
     })
 }
 
-/// What a merge brought, forking from a node shown, is a branch of its
-/// own: a lane color apart from the line's. Otherwise muted, as the line.
-fn run_color(
-    graph: &WorkflowGraph,
-    line: usize,
-    r: usize,
-    run: &ReleaseRun,
-    theme: &Theme,
-) -> Hsla {
-    match run_parent(graph, line, run) {
-        Some(_) => theme.lanes[(graph.nodes[line].lane + 1 + r) % theme.lanes.len()],
-        None => theme.secondary,
-    }
+/// What a merge brought is a branch of its own: a lane color apart from
+/// the line's.
+fn run_color(graph: &WorkflowGraph, line: usize, r: usize, theme: &Theme) -> Hsla {
+    theme.lanes[(graph.nodes[line].lane + 1 + r) % theme.lanes.len()]
 }
 
 /// What the graph shows of the user's state.
@@ -1596,6 +1588,8 @@ pub fn render(
                     to: point(px(start), px(y)),
                     merge,
                     rank: 0,
+                    room: label_room(graph, p, parent_start, parent_end),
+                    top: 0.,
                     dashed: false,
                     strong: false,
                     current: false,
@@ -1618,6 +1612,8 @@ pub fn render(
             to: point(px(start), px(y)),
             merge: false,
             rank: 0,
+            room: f32::INFINITY,
+            top: 0.,
             dashed: true,
             strong: false,
             current: false,
@@ -1651,6 +1647,8 @@ pub fn render(
             to: point(px(parent_end + style().dot / 2. + z(FORK_GAP)), px(y)),
             merge: false,
             rank: 0,
+            room: f32::INFINITY,
+            top: 0.,
             dashed: true,
             strong: picked || selected.contains(&w),
             current: picked,
@@ -1678,6 +1676,8 @@ pub fn render(
             to: point(px(layout.column - z(6.)), px(*y)),
             merge: false,
             rank: 0,
+            room: f32::INFINITY,
+            top: 0.,
             dashed: true,
             current: picked,
             strong,
@@ -1720,6 +1720,8 @@ pub fn render(
                 to: point(px(place.x), px(place.y)),
                 merge: false,
                 rank: 0,
+                room: f32::INFINITY,
+                top: 0.,
                 dashed: false,
                 strong: false,
                 current: false,
@@ -1731,6 +1733,8 @@ pub fn render(
                 to: point(px(place.x - symbol() / 2.), px(place.y)),
                 merge: false,
                 rank: 0,
+                room: f32::INFINITY,
+                top: 0.,
                 dashed: true,
                 strong: shown_stash == Some(place.name.as_str()),
                 current: false,
@@ -1746,8 +1750,24 @@ pub fn render(
             continue;
         };
         let (start, _, y) = layout.nodes[i];
+        // The line runs under its commits, spread apart for the runs.
+        if let (Some(first), Some(last)) = (places.first(), places.last()) {
+            edges.push(Edge {
+                from: point(px(start + first), px(y)),
+                to: point(px(start + last), px(y)),
+                merge: false,
+                rank: 0,
+                room: f32::INFINITY,
+                top: 0.,
+                dashed: false,
+                strong: false,
+                current: false,
+                lane: graph.nodes[i].lane,
+                color: color(&graph.nodes[i]),
+            });
+        }
         for (r, run) in runs.iter().enumerate() {
-            let run_color = run_color(graph, i, r, run, theme);
+            let run_color = run_color(graph, i, r, theme);
             if let Some(p) = run_parent(graph, i, run) {
                 let (parent_start, parent_end, parent_y) = layout.nodes[p];
                 edges.push(Edge {
@@ -1758,6 +1778,25 @@ pub fn render(
                     to: point(px(start + run.start - bead_width() / 2. - z(1.)), px(run_y)),
                     merge: false,
                     rank: 0,
+                    room: label_room(graph, p, parent_start, parent_end),
+                    top: 0.,
+                    dashed: false,
+                    strong: false,
+                    current: false,
+                    lane: graph.nodes[i].lane,
+                    color: run_color,
+                });
+            } else if run.merge > 0 {
+                // Forked from the line itself, as a pull request into it
+                // is: it drops from the line's commit before the merge.
+                let before = start + places[run.merge - 1];
+                edges.push(Edge {
+                    from: point(px(before + bead_width() / 2. + z(1.)), px(y)),
+                    to: point(px(start + run.start - bead_width() / 2. - z(1.)), px(run_y)),
+                    merge: false,
+                    rank: 0,
+                    room: f32::INFINITY,
+                    top: 0.,
                     dashed: false,
                     strong: false,
                     current: false,
@@ -1770,6 +1809,8 @@ pub fn render(
                 to: point(px(start + places[run.merge]), px(y)),
                 merge: true,
                 rank: 0,
+                room: f32::INFINITY,
+                top: 0.,
                 dashed: false,
                 strong: false,
                 current: false,
@@ -2132,7 +2173,7 @@ pub fn render(
                         &oldest_first,
                         run.end - run.start,
                         places.as_deref(),
-                        run_color(graph, i, r, run, theme),
+                        run_color(graph, i, r, theme),
                         selection,
                         theme,
                         cx,
@@ -2410,12 +2451,11 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
                     // A fork turns off its commit's rail, drops, and turns
                     // into its row; forks from one commit drop side by side,
                     // a rail apart.
-                    let spacing = px(style().line + z(FORK_SPACING));
                     let (dx, dy) = (to.x - from.x, (to.y - from.y).abs());
                     // The drop keeps its place, so forks stay a rail apart
                     // however near their rows; the turn into the row shrinks
                     // to fit.
-                    let top = (px(style().curve / 2.) + spacing * edge.rank as f32)
+                    let top = px(edge.top)
                         .min(dx)
                         .min(dy);
                     let bottom = px(style().curve).min(dx - top).min(dy - top).max(px(0.));
@@ -2880,6 +2920,11 @@ struct Edge {
     /// further rows: each drops that many rails to the right, so forks run
     /// side by side, the furthest leftmost, and never cross.
     rank: usize,
+    /// How far right of `from` a fork may drop: up to the labels after its
+    /// commit, which would hide it.
+    room: f32,
+    /// How far right of `from` a fork drops, once ranked.
+    top: f32,
     /// A worktree's lead to the worktree list.
     dashed: bool,
     /// The lead of a selected or hovered worktree, drawn heavier.
@@ -2906,12 +2951,29 @@ fn rank_forks(edges: &mut [Edge]) {
             continue;
         }
         let (from, down) = (edges[i].from, edges[i].to.y > edges[i].from.y);
-        let rank = edges
+        let siblings: Vec<&Edge> = edges
             .iter()
             .filter(|other| fork(other) && other.from == from && (other.to.y > from.y) == down)
+            .collect();
+        let rank = siblings
+            .iter()
             .filter(|other| reach(other) > reach(&edges[i]))
             .count();
+        // All of them drop before the commit's labels, which would hide them.
+        let spacing = style().line + z(FORK_SPACING);
+        let last = (siblings.len() - 1) as f32 * spacing;
+        let first = (style().curve / 2.).min(edges[i].room - last).max(1.);
         edges[i].rank = rank;
+        edges[i].top = first + rank as f32 * spacing;
+    }
+}
+
+/// How far right of where a fork from `node` starts it may drop before
+/// the labels after the node: no limit when it has none.
+fn label_room(graph: &WorkflowGraph, node: usize, start: f32, end: f32) -> f32 {
+    match labels_width(graph, &graph.nodes[node]) > 0. {
+        true => style().dot / 2. + z(TAG_GAP) - bar_gap(start, end) - style().line,
+        false => f32::INFINITY,
     }
 }
 
@@ -3279,17 +3341,19 @@ mod tests {
         graph.merged_in.insert("r1".to_string(), vec![brought; 7]);
         let (places, runs) = release_layout(&graph, &graph.nodes[1]).unwrap();
         let spacing = style().bead_spacing;
-        // The run takes five beads' room before its merge.
+        // The run takes five beads' room before its merge, past room for
+        // the drop into it.
+        let drop = style().curve;
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].merge, 1);
-        assert_eq!(runs[0].start, spacing);
-        assert_eq!(runs[0].end, 5. * spacing);
+        assert_eq!(runs[0].start, spacing + drop);
+        assert_eq!(runs[0].end, 5. * spacing + drop);
         assert_eq!(
             places,
             [
                 0.,
-                5. * spacing + style().curve,
-                6. * spacing + style().curve
+                5. * spacing + drop + style().curve,
+                6. * spacing + drop + style().curve
             ]
         );
         let layout = layout(&graph, WorktreeOrder::ForkPoint);
