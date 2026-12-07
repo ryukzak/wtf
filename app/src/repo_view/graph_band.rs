@@ -330,7 +330,9 @@ impl RepoView {
                         .branch
                         .clone()
                         .unwrap_or_else(|| graph_view::worktree_label(node, self.worktree_names)),
-                    false => graph_view::worktree_label(node, self.worktree_names),
+                    // The worktree's folder: its branch has a label of its
+                    // own on the row.
+                    false => graph_view::worktree_label(node, graph_view::WorktreeNames::Folder),
                 };
                 let chevron = graph_view::chevron(left, if open { gpui::white() } else { color });
                 // The branch's standing, as its label shows it.

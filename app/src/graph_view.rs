@@ -839,6 +839,39 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
         rows[row].push((start, end));
         row_of[lane] = row;
     }
+    // A stash or tag off the main line, narrow, could find room in any row
+    // under the main one: it moves to the nearest row above its own line
+    // with room, so it stays by its commit.
+    for (k, over) in stash_over.iter().enumerate() {
+        let (Some(line), Some((start, end))) = (*over, spans[stash_lane(k)]) else {
+            continue;
+        };
+        let lane = stash_lane(k);
+        let free = |row: &Vec<(f32, f32)>| {
+            row.iter()
+                .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
+        };
+        let from = row_of[lane];
+        let Some(at) = rows[from].iter().position(|&span| span == (start, end)) else {
+            continue;
+        };
+        rows[from].remove(at);
+        let to = (from + 1..row_of[line])
+            .rev()
+            .find(|&row| free(&rows[row]))
+            .unwrap_or(from);
+        rows[to].push((start, end));
+        row_of[lane] = to;
+    }
+    // Rows left empty by that close up.
+    let kept: Vec<usize> = (0..rows.len())
+        .filter(|&row| row == 0 || !rows[row].is_empty())
+        .collect();
+    if kept.len() < rows.len() {
+        for row in row_of.iter_mut() {
+            *row = kept.iter().position(|&kept| kept >= *row).unwrap_or(*row);
+        }
+    }
 
     // Branches go down from the main row; stashes, set-aside work rather
     // than history, go up: each takes the first row above with room for it,
