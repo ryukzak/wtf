@@ -33,7 +33,7 @@ pub use remotes::{
     Remote, add_remote, fetch_remote, prune_remote, push_default, remotes, remove_remote,
     rename_remote, set_push_default, set_remote_url,
 };
-pub use submodule::{SubmoduleSync, force_removal_safe, submodule_states, update_submodules};
+pub use submodule::{SubmoduleSync, force_removal_losses, force_removal_safe, submodule_states, update_submodules};
 pub use tools::{ToolCheck, check_tools};
 pub use workflow::{Branch, GraphNode, NodeKind, WorkflowGraph};
 

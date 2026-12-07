@@ -186,23 +186,109 @@ pub fn untracked_note(dir: &Path) -> String {
     )
 }
 
-/// Whether the worktree at `path` holds submodules, which `git worktree
-/// remove` refuses without `--force`, and `--force` loses nothing: no
-/// changes in it or in them, no commits of theirs on no remote, no stash.
-pub fn force_removal_safe(path: &str) -> bool {
+/// What `git worktree remove --force` would lose in the worktree at
+/// `path`, where and what, or `None` when it holds no submodules: git removes
+/// one with submodules only when forced. Its changes, and in each
+/// submodule, whose repository goes with it, its changes, its commits on no
+/// remote and its stashes.
+pub fn force_removal_losses(path: &str) -> Option<Vec<(String, String)>> {
     if !Path::new(path).join(".gitmodules").exists() {
-        return false;
+        return None;
     }
     let quiet = |args: &[&str]| crate::console::as_refresh(|| git::run(path, args));
-    let changes = quiet(&["status", "--porcelain", "--ignore-submodules=none"]);
-    if !changes.is_ok_and(|changes| changes.trim().is_empty()) {
-        return false;
+    let mut losses = Vec::new();
+    match quiet(&["status", "--porcelain", "--ignore-submodules=all"]) {
+        Ok(changes) => {
+            let count = changes.lines().filter(|line| !line.is_empty()).count();
+            if count > 0 {
+                losses.push((
+                    "This worktree".to_string(),
+                    plural(count, "uncommitted change"),
+                ));
+            }
+        }
+        Err(_) => losses.push((
+            "This worktree".to_string(),
+            "changes that could not be read".to_string(),
+        )),
     }
-    // Their own repositories go with the worktree's: what only they have
-    // would be lost.
-    let only_here = "git log --branches --not --remotes --oneline; git stash list";
-    let kept = quiet(&["submodule", "foreach", "--quiet", "--recursive", only_here]);
-    kept.is_ok_and(|kept| kept.trim().is_empty())
+    let count = "| grep -c . || true";
+    let script = format!(
+        "printf '%s\\t%s\\t%s\\t%s\\n' \"$displaypath\" \
+         \"$(git status --porcelain --ignore-submodules=all {count})\" \
+         \"$(git log --branches --not --remotes --oneline {count})\" \
+         \"$(git stash list {count})\""
+    );
+    match quiet(&["submodule", "foreach", "--quiet", "--recursive", &script]) {
+        Ok(text) => losses.extend(text.lines().filter_map(submodule_losses)),
+        Err(_) => losses.push((
+            "Submodules".to_string(),
+            "work that could not be read".to_string(),
+        )),
+    }
+    Some(losses)
+}
+
+/// What a submodule would lose, from its line of `force_removal_losses`'s
+/// script: its path, then counts of changes, commits on no remote and
+/// stashes.
+fn submodule_losses(line: &str) -> Option<(String, String)> {
+    let mut fields = line.split('\t');
+    let path = fields.next()?;
+    let mut count = || {
+        fields
+            .next()
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    let (changes, commits, stashes) = (count(), count(), count());
+    let mut what = Vec::new();
+    if changes > 0 {
+        what.push(plural(changes, "uncommitted change"));
+    }
+    if commits > 0 {
+        what.push(format!("{} on no remote", plural(commits, "commit")));
+    }
+    if stashes > 0 {
+        what.push(plural(stashes, "stash"));
+    }
+    (!what.is_empty()).then(|| (path.to_string(), what.join(", ")))
+}
+
+fn plural(count: usize, what: &str) -> String {
+    match (count, what.ends_with('h')) {
+        (1, _) => format!("1 {what}"),
+        (_, true) => format!("{count} {what}es"),
+        _ => format!("{count} {what}s"),
+    }
+}
+
+/// Whether the worktree at `path` holds submodules and `--force` removes
+/// it losing nothing.
+pub fn force_removal_safe(path: &str) -> bool {
+    force_removal_losses(path).is_some_and(|losses| losses.is_empty())
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::*;
+
+    #[test]
+    fn says_what_a_submodule_would_lose() {
+        assert_eq!(
+            submodule_losses("box/sof-test\t10\t0\t0"),
+            Some(("box/sof-test".to_string(), "10 uncommitted changes".to_string()))
+        );
+        assert_eq!(
+            submodule_losses("lib\t0\t2\t1"),
+            Some(("lib".to_string(), "2 commits on no remote, 1 stash".to_string()))
+        );
+        assert_eq!(
+            submodule_losses("lib\t0\t0\t3"),
+            Some(("lib".to_string(), "3 stashes".to_string()))
+        );
+        assert_eq!(submodule_losses("lib\t0\t0\t0"), None);
+    }
 }
 
 #[cfg(test)]

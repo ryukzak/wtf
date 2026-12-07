@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// A path's last folder, as a worktree is known by.
+fn folder(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+}
+
+/// How wide the forced removal dialog is.
+const FORCE_WIDTH: f32 = 480.;
+
+/// A worktree removal that needs `--force` and would lose work, waiting
+/// for an answer.
+pub(super) struct ForceRemoval {
+    /// What it asks, as "Remove worktree sansara-8853?".
+    question: String,
+    path: String,
+    /// What goes: where, then what.
+    losses: Vec<(String, String)>,
+    /// The command that removes it.
+    line: String,
+    /// Ticked as understood: Force Remove works only then.
+    sure: bool,
+}
+
 /// How many places Go To keeps as picked lately, all repositories together.
 const GOTO_RECENT_KEPT: usize = 200;
 
@@ -561,28 +586,60 @@ impl RepoView {
                              changes."
                         }
                     };
-                    self.confirm(
-                        format!("Remove worktree {path} and delete branch {name}?"),
-                        detail,
-                        "Remove Both",
-                        popups::remove_worktree_and_branch(&repo, &path, &name, merged),
-                        window,
-                        cx,
-                    );
+                    let question = format!("Remove worktree {path} and delete branch {name}?");
+                    match wtf_core::force_removal_losses(&path) {
+                        Some(losses) if !losses.is_empty() => self.confirm_losses(
+                            format!(
+                                "Remove worktree {} and delete branch {name}?",
+                                folder(&path)
+                            ),
+                            &path,
+                            losses,
+                            popups::remove_worktree_and_branch(&repo, &path, &name, merged, true),
+                            window,
+                            cx,
+                        ),
+                        losses => self.confirm(
+                            question,
+                            detail,
+                            "Remove Both",
+                            popups::remove_worktree_and_branch(
+                                &repo,
+                                &path,
+                                &name,
+                                merged,
+                                losses.is_some(),
+                            ),
+                            window,
+                            cx,
+                        ),
+                    }
                 }
             }
             Command::RemoveWorktree => {
                 if let Some(path) = path {
                     let question = format!("Remove worktree {path}?");
                     let detail = "git refuses to remove a worktree with uncommitted changes.";
-                    self.confirm(
-                        question,
-                        detail,
-                        "Remove",
-                        popups::remove_worktree(&repo, &path),
-                        window,
-                        cx,
-                    );
+                    match wtf_core::force_removal_losses(&path) {
+                        Some(losses) if !losses.is_empty() => self.confirm_losses(
+                            format!("Remove worktree {}?", folder(&path)),
+                            &path,
+                            losses,
+                            popups::remove_worktree(&repo, &path, true),
+                            window,
+                            cx,
+                        ),
+                        // With submodules and nothing to lose, forced, as
+                        // git asks; without, git says why it stays.
+                        losses => self.confirm(
+                            question,
+                            detail,
+                            "Remove",
+                            popups::remove_worktree(&repo, &path, losses.is_some()),
+                            window,
+                            cx,
+                        ),
+                    }
                 }
             }
         }
@@ -615,6 +672,183 @@ impl RepoView {
             }
         })
         .detach();
+    }
+
+    /// Asks before removing a worktree with submodules, which git removes
+    /// only forced, when forcing loses work: what, and Force Remove only
+    /// once ticked as understood.
+    fn confirm_losses(
+        &mut self,
+        question: String,
+        path: &str,
+        losses: Vec<(String, String)>,
+        line: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.force_removal = Some(ForceRemoval {
+            question,
+            path: path.to_string(),
+            losses,
+            line,
+            sure: false,
+        });
+        self.force_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_force_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.force_removal = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    /// Removes the worktree, once ticked as understood.
+    fn force_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(removal) = self.force_removal.take_if(|removal| removal.sure) else {
+            return;
+        };
+        self.close_force_removal(window, cx);
+        self.run_in_terminal(removal.line, window, cx);
+    }
+
+    fn force_removal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_force_removal(window, cx),
+            "space" => {
+                if let Some(removal) = &mut self.force_removal {
+                    removal.sure = !removal.sure;
+                }
+                cx.notify();
+            }
+            "enter" => self.force_remove(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// The dialog that asks before a forced removal: what goes, each
+    /// submodule on a line, a tick to say so, then Cancel or Force Remove.
+    pub(super) fn force_removal_view(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const SHOWN: usize = 8;
+        let removal = self.force_removal.as_ref()?;
+        let sure = removal.sure;
+        let code = |text: String| {
+            div()
+                .font_family(preferences::code_font())
+                .font_weight(preferences::code_weight())
+                .child(text)
+        };
+        let losses = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.error.opacity(0.35))
+            .bg(theme.error.opacity(0.08))
+            .children(removal.losses.iter().take(SHOWN).map(|(place, what)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(code(place.clone()).flex_1().min_w_0().truncate())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.error)
+                            .child(what.clone()),
+                    )
+            }))
+            .when(removal.losses.len() > SHOWN, |losses| {
+                losses.child(
+                    div()
+                        .text_color(theme.secondary)
+                        .child(format!("and {} more", removal.losses.len() - SHOWN)),
+                )
+            });
+        let tick = div()
+            .id("force-removal-sure")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(removal) = &mut this.force_removal {
+                    removal.sure = !removal.sure;
+                }
+                cx.notify();
+            }))
+            .child(attention_checkbox(
+                "force-removal-box",
+                Some(sure),
+                true,
+                theme,
+            ))
+            .child("I understand this work is lost for good");
+        let force = crate::button::button("force-remove", crate::button::Kind::Danger, theme)
+            .child("Force Remove")
+            .when(!sure, |button| button.opacity(0.4).cursor_default())
+            .on_click(cx.listener(|this, _, window, cx| this.force_remove(window, cx)));
+        let cancel = crate::button::button("force-cancel", crate::button::Kind::Normal, theme)
+            .child("Cancel")
+            .on_click(cx.listener(|this, _, window, cx| this.close_force_removal(window, cx)));
+        let panel = div()
+            .id("force-removal")
+            .track_focus(&self.force_focus)
+            .on_key_down(cx.listener(Self::force_removal_key))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(16.))
+            .map(|panel| dialog_chrome(panel, FORCE_WIDTH, theme, window))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(removal.question.clone()),
+                    )
+                    .child(
+                        code(popups::tilde(&removal.path))
+                            .text_xs()
+                            .text_color(theme.secondary),
+                    ),
+            )
+            .child(div().text_color(theme.secondary).child(
+                "It has submodules, so git removes it only with --force, \
+                     and that deletes this work with it:",
+            ))
+            .child(losses)
+            .child(tick)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(cancel)
+                    .child(force),
+            )
+            // A click anywhere else cancels, as Esc does.
+            .on_mouse_down_out(
+                cx.listener(|this, _, window, cx| this.close_force_removal(window, cx)),
+            );
+        Some(dialog_overlay(panel, FORCE_WIDTH, 80., window))
     }
 
     /// Types a command into the terminal, opening the dock to show it.
@@ -942,7 +1176,13 @@ impl RepoView {
                 };
                 Some(match self.prune_worktree(name).map(|node| &node.tip) {
                     Some(Revision::Worktree(path)) => {
-                        format!("{} && {delete}", popups::remove_worktree(&repo, path))
+                        // Forced only when that loses nothing; else git
+                        // says why it stays.
+                        let force = wtf_core::force_removal_safe(path);
+                        format!(
+                            "{} && {delete}",
+                            popups::remove_worktree(&repo, path, force)
+                        )
                     }
                     _ => delete,
                 })

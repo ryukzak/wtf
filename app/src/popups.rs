@@ -874,25 +874,26 @@ pub fn delete_remote_branch(repo: &str, remote: &str, branch: &str) -> String {
 
 /// Removes a worktree, then deletes its branch: a merged one as git checks
 /// it, an unmerged one with its commits. The branch stays when the worktree
-/// cannot go.
-pub fn remove_worktree_and_branch(repo: &str, path: &str, branch: &str, merged: bool) -> String {
+/// cannot go. With `force`, as one with submodules needs.
+pub fn remove_worktree_and_branch(
+    repo: &str,
+    path: &str,
+    branch: &str,
+    merged: bool,
+    force: bool,
+) -> String {
     format!(
         "{} && git -C {} branch {} {}",
-        remove_worktree(repo, path),
+        remove_worktree(repo, path, force),
         quote(repo),
         if merged { "-d" } else { "-D" },
         quote(branch)
     )
 }
 
-/// Removes a worktree. One with submodules, which git removes only with
-/// `--force`, gets it when nothing in it or them would be lost; else git
-/// says why it stays.
-pub fn remove_worktree(repo: &str, path: &str) -> String {
-    worktree_removal(repo, path, wtf_core::force_removal_safe(path))
-}
-
-fn worktree_removal(repo: &str, path: &str, force: bool) -> String {
+/// Removes a worktree; with `force`, one with submodules or changes too,
+/// which git otherwise refuses.
+pub fn remove_worktree(repo: &str, path: &str, force: bool) -> String {
     format!(
         "git -C {} worktree remove {}{}",
         quote(repo),
@@ -1060,11 +1061,11 @@ mod tests {
         assert!(has(&leaf_labels, "Remove…"));
         assert!(has(&leaf_labels, "Remove with Branch…"));
         assert_eq!(
-            remove_worktree_and_branch("/repo", "/repo/wt", "fix", true),
+            remove_worktree_and_branch("/repo", "/repo/wt", "fix", true, false),
             "git -C /repo worktree remove /repo/wt && git -C /repo branch -d fix"
         );
         assert_eq!(
-            worktree_removal("/repo", "/repo/wt", true),
+            remove_worktree("/repo", "/repo/wt", true),
             "git -C /repo worktree remove --force /repo/wt"
         );
     }

@@ -419,6 +419,9 @@ pub struct RepoView {
     context_submenu: Option<usize>,
     prompt: Option<Prompt>,
     prompt_focus: FocusHandle,
+    /// A worktree removal that would lose work, asking first.
+    force_removal: Option<overlays::ForceRemoval>,
+    force_focus: FocusHandle,
     /// The prompt's caret shows; it blinks while the prompt is open.
     caret_on: bool,
     blink_task: Option<Task<()>>,
@@ -833,6 +836,8 @@ impl RepoView {
             context_submenu: None,
             prompt: None,
             prompt_focus: cx.focus_handle(),
+            force_removal: None,
+            force_focus: cx.focus_handle(),
             caret_on: true,
             blink_task: None,
             goto: None,
@@ -4016,6 +4021,7 @@ impl Render for RepoView {
             .children(self.toast_view(&theme, cx))
             .children(self.dropdown_view(&theme, cx))
             .children(self.prompt_view(&theme, window, cx))
+            .children(self.force_removal_view(&theme, window, cx))
             .children(self.goto_view(&theme, window, cx))
             .children(self.stash_picker_view(&theme, window, cx))
             .children(self.prune_view(&theme, window, cx))
