@@ -315,6 +315,33 @@ impl RepoView {
         });
     }
 
+    /// Throws away every unstaged change, untracked files too, once asked.
+    pub(super) fn discard_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(worktree) = self.staging_worktree() else {
+            return;
+        };
+        let split = self.worktree_split.unwrap_or(0).min(self.files.len());
+        let files = self.files[..split].to_vec();
+        if files.is_empty() {
+            return;
+        }
+        let question = match files.len() {
+            1 => format!("Discard the changes to {}?", files[0].path()),
+            n => format!("Discard the changes to all {n} unstaged files?"),
+        };
+        self.confirm_then(question, window, cx, move |_, cx| {
+            let run = cx
+                .background_executor()
+                .spawn(async move { wtf_core::discard(&worktree, &files) });
+            cx.spawn(async move |this, cx| {
+                let result = run.await;
+                this.update(cx, |this, cx| this.after_change(result, cx))
+                    .ok();
+            })
+            .detach();
+        });
+    }
+
     /// Asks before throwing changes away, then does it.
     fn confirm_then(
         &mut self,

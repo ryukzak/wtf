@@ -892,6 +892,18 @@ impl RepoView {
                             )),
                         )
                     })
+                    // Unstaged changes go all at once, as each file's do.
+                    .when(count > 0 && !staged && self.stash_view.is_none(), |section| {
+                        section.child(
+                            button(SharedString::from("discard-all"), "Discard All")
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(theme.error)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.discard_all(window, cx)
+                                })),
+                        )
+                    })
                     .when(count > 0 && self.stash_view.is_none(), |section| {
                         section.child(
                             button(SharedString::from(format!("section-{staged}")), label)
