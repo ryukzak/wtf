@@ -808,13 +808,16 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             .find(|&k| stash_lane(k) == lane)
             .and_then(|k| stash_over[k])
     };
-    for (lane, (start, end)) in ordered {
-        let free = |row: &Vec<(f32, f32)>| {
-            row.iter()
-                .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
-        };
-        // A stash's row is as low as its line's would be; the line goes
-        // under its stashes.
+    let fits = |row: &[(f32, f32)], (start, end): (f32, f32)| {
+        row.iter()
+            .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
+    };
+    let placed: Vec<usize> = ordered.iter().map(|&(lane, _)| lane).collect();
+    for &(lane, span) in &ordered {
+        // A stash or tag off the main line goes in with its line, below.
+        if stash_of_lane(lane).is_some_and(|line| placed.contains(&line)) {
+            continue;
+        }
         let stepped = |lane: usize| {
             step_from
                 .get(lane)
@@ -822,55 +825,51 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
                 .flatten()
                 .map_or(1, |from| row_of[from] + 1)
         };
-        let lowest = match stash_of_lane(lane) {
-            Some(line) => stepped(line),
-            None => (0..stash_rows.len())
+        // The line's stashes and tags, packed into rows of their own, the
+        // first right above the line.
+        let mut tags: Vec<Vec<(usize, (f32, f32))>> = Vec::new();
+        if stash_of_lane(lane).is_none() {
+            let mut own: Vec<(usize, (f32, f32))> = (0..stash_rows.len())
                 .filter(|&k| stash_over[k] == Some(lane))
-                .map(|k| row_of[stash_lane(k)] + 1)
-                .fold(stepped(lane), usize::max),
-        };
-        let row = match (lowest.max(1)..rows.len()).find(|&row| free(&rows[row])) {
-            Some(row) => row,
-            None => {
-                rows.push(Vec::new());
-                rows.len() - 1
+                .filter_map(|k| Some((stash_lane(k), spans[stash_lane(k)]?)))
+                .collect();
+            own.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+            for tag in own {
+                match tags.iter().position(|row| {
+                    let spans: Vec<(f32, f32)> = row.iter().map(|&(_, span)| span).collect();
+                    fits(&spans, tag.1)
+                }) {
+                    Some(row) => tags[row].push(tag),
+                    None => tags.push(vec![tag]),
+                }
             }
-        };
-        rows[row].push((start, end));
-        row_of[lane] = row;
-    }
-    // A stash or tag off the main line, narrow, could find room in any row
-    // under the main one: it moves to the nearest row above its own line
-    // with room, so it stays by its commit.
-    for (k, over) in stash_over.iter().enumerate() {
-        let (Some(line), Some((start, end))) = (*over, spans[stash_lane(k)]) else {
-            continue;
-        };
-        let lane = stash_lane(k);
-        let free = |row: &Vec<(f32, f32)>| {
-            row.iter()
-                .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
-        };
-        let from = row_of[lane];
-        let Some(at) = rows[from].iter().position(|&span| span == (start, end)) else {
-            continue;
-        };
-        rows[from].remove(at);
-        let to = (from + 1..row_of[line])
-            .rev()
-            .find(|&row| free(&rows[row]))
-            .unwrap_or(from);
-        rows[to].push((start, end));
-        row_of[lane] = to;
-    }
-    // Rows left empty by that close up.
-    let kept: Vec<usize> = (0..rows.len())
-        .filter(|&row| row == 0 || !rows[row].is_empty())
-        .collect();
-    if kept.len() < rows.len() {
-        for row in row_of.iter_mut() {
-            *row = kept.iter().position(|&kept| kept >= *row).unwrap_or(*row);
         }
+        // The line and its tags as one block, so nothing comes between: the
+        // first row from which all of it has room.
+        let t = tags.len();
+        let free_at = |row: usize, spans: &[(f32, f32)]| {
+            rows.get(row)
+                .is_none_or(|have| spans.iter().all(|&span| fits(have, span)))
+        };
+        let top = (stepped(lane).max(1)..)
+            .find(|&top| {
+                (0..t).all(|j| {
+                    let spans: Vec<(f32, f32)> = tags[j].iter().map(|&(_, s)| s).collect();
+                    free_at(top + t - 1 - j, &spans)
+                }) && free_at(top + t, &[span])
+            })
+            .unwrap_or(rows.len());
+        if rows.len() <= top + t {
+            rows.resize(top + t + 1, Vec::new());
+        }
+        for (j, row) in tags.iter().enumerate() {
+            for &(tag, tag_span) in row {
+                rows[top + t - 1 - j].push(tag_span);
+                row_of[tag] = top + t - 1 - j;
+            }
+        }
+        rows[top + t].push(span);
+        row_of[lane] = top + t;
     }
 
     // Branches go down from the main row; stashes, set-aside work rather
