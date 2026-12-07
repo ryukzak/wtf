@@ -694,10 +694,22 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     // Merged branches come first, named or not: their way back to the main
     // row then crosses no other row. Branches come next, checked out in a
     // worktree or not, so a checkout leaves the rows where they were.
+    // A lane that runs on to the list, a worktree's or a branch's lead,
+    // crosses the rows under it all the way: the later it starts, the
+    // nearer its line it goes, so the way down to one starting later
+    // crosses none of them, merged or not.
+    // A worktree's lead on a row of its own, stepping down from the
+    // branch's, counts as the branch's.
+    let runs_on = |lane: usize| spans[lane].is_some_and(|(_, end)| end.is_infinite());
+    let leads = |lane: usize| {
+        runs_on(lane)
+            || (0..lane_count).any(|l| step_from.get(l) == Some(&Some(lane)) && runs_on(l))
+    };
     let group = |lane: usize| match (touches_main[lane], named[lane]) {
-        (true, _) if returns[lane] => 0,
+        (true, _) if returns[lane] && !leads(lane) => 0,
         (true, false) => 0,
         (true, true) => 1,
+        (false, _) if leads(lane) => 2,
         (false, _) => 3,
     };
     // A lane's name, by the refs at its newest node, to keep lanes the rest
@@ -727,11 +739,20 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             .then_with(|| match (group(a), order) {
                 // A row that starts further left goes further down: rows above
                 // it start later, so its way down passes none of them.
+                // Merged first where alike: its way back up then crosses
+                // no row of one starting with it.
                 (1, WorktreeOrder::ForkPoint) => b_span
                     .0
                     .total_cmp(&a_span.0)
+                    .then_with(|| returns[b].cmp(&returns[a]))
                     .then_with(|| time(b).cmp(&time(a))),
-                (1, _) => time(b).cmp(&time(a)),
+                (1, _) => returns[b]
+                    .cmp(&returns[a])
+                    .then_with(|| time(b).cmp(&time(a))),
+                (2, _) => b_span
+                    .0
+                    .total_cmp(&a_span.0)
+                    .then_with(|| time(b).cmp(&time(a))),
                 // Off the main row and back: the one that ends first nearest
                 // it, so a lane inside another's run crosses it neither going
                 // out nor coming back.
