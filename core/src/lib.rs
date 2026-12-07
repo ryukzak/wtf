@@ -35,7 +35,9 @@ pub use remotes::{
     rename_remote, set_push_default, set_remote_url,
 };
 pub use removal::{Census, remove_worktree};
-pub use submodule::{SubmoduleSync, force_removal_losses, force_removal_safe, submodule_states, update_submodules};
+pub use submodule::{
+    SubmoduleSync, force_removal_losses, force_removal_safe, submodule_states, update_submodules,
+};
 pub use tools::{ToolCheck, check_tools};
 pub use workflow::{Branch, GraphNode, NodeKind, WorkflowGraph};
 

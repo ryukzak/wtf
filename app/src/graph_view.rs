@@ -1540,7 +1540,11 @@ fn release_layout(graph: &WorkflowGraph, node: &GraphNode) -> Option<(Vec<f32>, 
             Some(brought) => {
                 let length = (brought.len().min(RUN_BEADS) - 1) as f32 * spacing;
                 // Room after the commit before for the drop into the run.
-                let start = if k == 0 { 0. } else { at + spacing + style().curve };
+                let start = if k == 0 {
+                    0.
+                } else {
+                    at + spacing + style().curve
+                };
                 runs.push(ReleaseRun {
                     merge: k,
                     start,
@@ -2513,9 +2517,7 @@ fn rails(edges: Vec<Edge>, width: f32) -> impl IntoElement {
                     // The drop keeps its place, so forks stay a rail apart
                     // however near their rows; the turn into the row shrinks
                     // to fit.
-                    let top = px(edge.top)
-                        .min(dx)
-                        .min(dy);
+                    let top = px(edge.top).min(dx).min(dy);
                     let bottom = px(style().curve).min(dx - top).min(dy - top).max(px(0.));
                     let down = if to.y > from.y { 1. } else { -1. };
                     let x = from.x + top;

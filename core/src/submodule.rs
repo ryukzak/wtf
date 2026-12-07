@@ -277,11 +277,17 @@ mod loss_tests {
     fn says_what_a_submodule_would_lose() {
         assert_eq!(
             submodule_losses("box/sof-test\t10\t0\t0"),
-            Some(("box/sof-test".to_string(), "10 uncommitted changes".to_string()))
+            Some((
+                "box/sof-test".to_string(),
+                "10 uncommitted changes".to_string()
+            ))
         );
         assert_eq!(
             submodule_losses("lib\t0\t2\t1"),
-            Some(("lib".to_string(), "2 commits on no remote, 1 stash".to_string()))
+            Some((
+                "lib".to_string(),
+                "2 commits on no remote, 1 stash".to_string()
+            ))
         );
         assert_eq!(
             submodule_losses("lib\t0\t0\t3"),
