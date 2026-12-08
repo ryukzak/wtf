@@ -188,6 +188,9 @@ struct Snapshot {
     tints: RefCell<Option<(String, Rc<HashSet<u32>>)>>,
     /// Code colors of the open text, for the appearance they were made for.
     colors: RefCell<Option<(bool, Rc<syntax::Colors>)>>,
+    /// The open text's lines as drawn, those too long cut: made once a
+    /// text is read, not every frame.
+    lines: RefCell<Option<Rc<Vec<String>>>>,
 }
 
 /// The Snapshot's file tree as drawn: its files, its folders with whether
@@ -4205,6 +4208,7 @@ impl RepoView {
                         .as_ref()
                         .is_some_and(|(p, _)| *p == path);
                     this.snapshot.text = Some((revision, path, text));
+                    this.snapshot.lines.replace(None);
                     if found {
                         this.scroll_to_found();
                     }
@@ -4840,14 +4844,21 @@ impl RepoView {
                 return placeholder(title, Some(hint), theme);
             }
             (Err(error), _) => return placeholder(&path, Some(error.clone()), theme),
-            (Ok(text), _) => text.clone(),
+            (Ok(text), _) => text,
         };
         // A line too long to draw, as a minified file's, is cut.
-        let lines: Rc<Vec<String>> = Rc::new(
-            text.lines()
-                .map(|line| wtf_core::cap_line(line).into_owned())
-                .collect(),
-        );
+        let lines = self
+            .snapshot
+            .lines
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                Rc::new(
+                    text.lines()
+                        .map(|line| wtf_core::cap_line(line).into_owned())
+                        .collect(),
+                )
+            })
+            .clone();
         let dark = theme.background.l < 0.5;
         let colors = {
             let cached = self.snapshot.colors.borrow().clone();
@@ -4928,7 +4939,7 @@ impl RepoView {
         let room = (width - diff_view::gutter_width()).max(0.);
         // JSON, previewed: a tree to fold.
         if self.shows_preview(&path) && crate::json_view::is_json(&path) {
-            let root = crate::json_view::file_tree(&text);
+            let root = crate::json_view::file_tree(text);
             let tree = format!("snapshot:{path}");
             return div()
                 .id("snapshot-json")
@@ -4945,7 +4956,7 @@ impl RepoView {
         }
         // Markdown, previewed: as it reads, the blocks changed marked.
         if self.shows_preview(&path) && crate::markdown::is_markdown(&path) {
-            let blocks = crate::markdown::file_doc(&text, &|n| changed.contains(&n));
+            let blocks = crate::markdown::file_doc(text, &|n| changed.contains(&n));
             return div()
                 .id("snapshot-preview")
                 .size_full()
