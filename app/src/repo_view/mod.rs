@@ -664,8 +664,6 @@ pub struct RepoView {
     fallback: bool,
     /// Worktree folders' sizes on disk, by path, for the prune dialog.
     prune_sizes: HashMap<String, u64>,
-    /// Watches the folders a prune removes, to say how much it freed.
-    prune_watch: Option<Task<()>>,
     /// A notice at the foot of the window, and its timer.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
@@ -967,7 +965,6 @@ impl RepoView {
             keep_place: false,
             fallback: false,
             prune_sizes: HashMap::new(),
-            prune_watch: None,
             notice: None,
             notice_task: None,
             draft: CommitDraft::default(),

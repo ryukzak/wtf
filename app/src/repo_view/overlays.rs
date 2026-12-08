@@ -48,14 +48,55 @@ pub(super) struct RemovalJob {
     branch: Option<(String, bool)>,
 }
 
-/// A worktree being removed, in the background: how far it has got.
+/// One thing a background job deletes.
+#[derive(Clone)]
+enum Step {
+    Worktree(RemovalJob),
+    Branch {
+        repo: String,
+        name: String,
+        merged: bool,
+    },
+    Stash {
+        repo: String,
+        stash: String,
+    },
+}
+
+impl Step {
+    /// What it is, as the progress panel names it.
+    fn name(&self) -> String {
+        match self {
+            Step::Worktree(job) => match &job.branch {
+                Some((branch, _)) => format!("{} and {branch}", folder(&job.path)),
+                None => folder(&job.path).to_string(),
+            },
+            Step::Branch { name, .. } => name.clone(),
+            Step::Stash { stash, .. } => stash.clone(),
+        }
+    }
+}
+
+/// How far a background job has got: steps done, the one under way, and
+/// that one's folder as counted, while it is a worktree's.
+#[derive(Default)]
+struct JobProgress {
+    done: usize,
+    current: String,
+    census: Option<std::sync::Arc<wtf_core::Census>>,
+}
+
+/// A background job deleting worktrees, branches or stashes: a removal
+/// asked for alone, or a prune of several, one after another.
 pub(super) struct Removal {
-    path: String,
-    branch: Option<String>,
+    /// What it is known by, so it is not started twice.
+    key: String,
+    prune: bool,
+    total: usize,
     started: std::time::Instant,
-    /// How much of its folder is gone, once counted.
+    progress: std::sync::Arc<std::sync::Mutex<JobProgress>>,
+    /// How much of it is done, from 0 to 1, as last read.
     gone: Option<f32>,
-    census: std::sync::Arc<std::sync::OnceLock<wtf_core::Census>>,
     _tasks: [Task<()>; 2],
 }
 
@@ -782,88 +823,150 @@ impl RepoView {
     /// ones take a while, so a panel shows how much of the folder is gone
     /// until it is, then the graph is read again.
     fn start_removal(&mut self, job: RemovalJob, cx: &mut Context<Self>) {
-        if self.removals.iter().any(|removal| removal.path == job.path) {
+        let key = job.path.clone();
+        self.start_job(key, false, vec![Step::Worktree(job)], Vec::new(), cx);
+    }
+
+    /// Deletes `steps` one after another in the background, so no two git
+    /// commands meet over a lock, with a panel showing how far it has got;
+    /// a step that fails leaves the rest to go. Then says what went and
+    /// reads the graph again. `folders` are the worktree folders going,
+    /// with their sizes, to say what was freed.
+    fn start_job(
+        &mut self,
+        key: String,
+        prune: bool,
+        steps: Vec<Step>,
+        folders: Vec<(String, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        if steps.is_empty() || self.removals.iter().any(|removal| removal.key == key) {
             return;
         }
-        let census = std::sync::Arc::new(std::sync::OnceLock::new());
+        let total = steps.len();
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(JobProgress::default()));
         let run = cx.background_executor().spawn({
-            let census = census.clone();
-            let job = job.clone();
+            let progress = progress.clone();
             async move {
-                census.set(wtf_core::Census::of(&job.path)).ok();
-                let branch = job
-                    .branch
-                    .as_ref()
-                    .map(|(name, merged)| (name.as_str(), *merged));
-                wtf_core::remove_worktree(&job.repo, &job.path, job.force, branch)
+                let set = |change: &dyn Fn(&mut JobProgress)| {
+                    change(&mut progress.lock().unwrap_or_else(|error| error.into_inner()));
+                };
+                let mut errors = Vec::new();
+                for (k, step) in steps.iter().enumerate() {
+                    set(&|progress| {
+                        progress.done = k;
+                        progress.current = step.name();
+                        progress.census = None;
+                    });
+                    let result = match step {
+                        Step::Worktree(job) => {
+                            let census = std::sync::Arc::new(wtf_core::Census::of(&job.path));
+                            set(&|progress| progress.census = Some(census.clone()));
+                            let branch = job
+                                .branch
+                                .as_ref()
+                                .map(|(name, merged)| (name.as_str(), *merged));
+                            wtf_core::remove_worktree(&job.repo, &job.path, job.force, branch)
+                        }
+                        Step::Branch { repo, name, merged } => {
+                            wtf_core::delete_branch(repo, name, *merged)
+                        }
+                        Step::Stash { repo, stash } => wtf_core::drop_stash(repo, stash),
+                    };
+                    if let Err(error) = result {
+                        errors.push(message(error));
+                    }
+                }
+                errors
             }
         });
-        let path = job.path.clone();
         // Reads how far it has got until it is done.
         let ticker = cx.spawn({
-            let path = path.clone();
+            let key = key.clone();
+            let progress = progress.clone();
             async move |this, cx| {
                 loop {
                     cx.background_executor().timer(REMOVAL_TICK).await;
-                    let Ok(Some(census)) = this.update(cx, |this, _| {
-                        this.removals
-                            .iter()
-                            .find(|removal| removal.path == path)
-                            .map(|removal| removal.census.clone())
-                    }) else {
-                        break;
-                    };
+                    let progress = progress.clone();
                     let gone = cx
                         .background_executor()
-                        .spawn(async move { census.get().map(|census| census.gone()) })
+                        .spawn(async move {
+                            let (done, census) = {
+                                let progress =
+                                    progress.lock().unwrap_or_else(|error| error.into_inner());
+                                (progress.done, progress.census.clone())
+                            };
+                            let part = census.map_or(0., |census| census.gone());
+                            (done as f32 + part) / total as f32
+                        })
                         .await;
-                    this.update(cx, |this, cx| {
-                        if let Some(removal) = this
-                            .removals
-                            .iter_mut()
-                            .find(|removal| removal.path == path)
-                        {
-                            removal.gone = gone;
+                    let shown = this.update(cx, |this, cx| {
+                        let removal = this.removals.iter_mut().find(|removal| removal.key == key);
+                        let shown = removal.is_some();
+                        if let Some(removal) = removal {
+                            removal.gone = Some(gone);
                         }
                         cx.notify();
-                    })
-                    .ok();
+                        shown
+                    });
+                    if !shown.unwrap_or(false) {
+                        break;
+                    }
                 }
             }
         });
-        let task = cx.spawn(async move |this, cx| {
-            let result = run.await;
-            this.update(cx, |this, cx| {
-                let removal = this
-                    .removals
-                    .iter()
-                    .position(|removal| removal.path == path);
-                if let Some(at) = removal {
-                    let removal = this.removals.remove(at);
-                    if result.is_ok() {
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |this, cx| {
+                let errors = run.await;
+                this.update(cx, |this, cx| {
+                    let removal = this.removals.iter().position(|removal| removal.key == key);
+                    if let Some(at) = removal {
+                        let removal = this.removals.remove(at);
                         let took = removal.started.elapsed().as_secs();
-                        this.notice = Some(match took {
-                            0..2 => format!("Removed {}", folder(&path)),
-                            _ => format!("Removed {} in {}", folder(&path), elapsed(took)),
-                        });
+                        let took = match took {
+                            0..2 => String::new(),
+                            _ => format!(" in {}", elapsed(took)),
+                        };
+                        let freed: Vec<u64> = folders
+                            .iter()
+                            .filter(|(path, _)| !std::path::Path::new(path).exists())
+                            .map(|(_, size)| *size)
+                            .collect();
+                        let text = match (removal.prune, freed.len()) {
+                            (false, _) if errors.is_empty() => {
+                                Some(format!("Removed {}{took}", folder(&key)))
+                            }
+                            (false, _) => None,
+                            (true, 0) => Some(format!("Prune done{took}")),
+                            (true, n) => Some(format!(
+                                "Prune freed {} ({n} worktree{}){took}",
+                                human_size(freed.iter().sum()),
+                                if n == 1 { "" } else { "s" }
+                            )),
+                        };
+                        if let Some(text) = text {
+                            this.show_notice(text, cx);
+                        }
                     }
-                }
-                // Asked for, a failure shows in the review area, as Git
-                // said it.
-                if let Err(error) = result {
-                    this.error_message = Some(message(error));
-                }
-                this.start_refresh(cx);
-                cx.notify();
-            })
-            .ok();
+                    // Asked for, a failure shows in the review area, as Git
+                    // said it.
+                    if !errors.is_empty() {
+                        this.error_message = Some(errors.join("\n"));
+                    }
+                    this.start_refresh(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
         });
         self.removals.push(Removal {
-            path: job.path,
-            branch: job.branch.map(|(name, _)| name),
+            key,
+            prune,
+            total,
             started: std::time::Instant::now(),
+            progress,
             gone: None,
-            census,
             _tasks: [task, ticker],
         });
         cx.notify();
@@ -876,14 +979,25 @@ impl RepoView {
             return None;
         }
         let rows = self.removals.iter().map(|removal| {
-            let what = match &removal.branch {
-                Some(branch) => format!("Removing {} and {branch}", folder(&removal.path)),
-                None => format!("Removing {}", folder(&removal.path)),
+            let (done, current) = {
+                let progress = removal
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                (progress.done, progress.current.clone())
+            };
+            let what = match removal.prune {
+                false => format!("Removing {current}"),
+                true => format!(
+                    "Pruning {} of {} · {current}",
+                    (done + 1).min(removal.total),
+                    removal.total
+                ),
             };
             let took = elapsed(removal.started.elapsed().as_secs());
             let status = match removal.gone {
                 Some(gone) => format!("{:.0}% · {took}", gone * 100.),
-                None => format!("Counting files · {took}"),
+                None => took,
             };
             let bar = div()
                 .w(px(REMOVAL_BAR))
@@ -1158,44 +1272,6 @@ impl RepoView {
         self.prune_sizes.get(path).copied()
     }
 
-    /// Watches the folders a prune removes in the terminal; once they are
-    /// gone, or it gives up waiting, says how much was freed.
-    fn watch_prune(&mut self, folders: Vec<(String, u64)>, cx: &mut Context<Self>) {
-        if folders.is_empty() {
-            return;
-        }
-        self.prune_watch = Some(cx.spawn(async move |this, cx| {
-            let gone = |folders: &[(String, u64)]| {
-                folders
-                    .iter()
-                    .filter(|(path, _)| !std::path::Path::new(path).exists())
-                    .map(|(_, size)| *size)
-                    .collect::<Vec<u64>>()
-            };
-            // A few minutes at most: what is still there by then stays.
-            for _ in 0..PRUNE_WAIT_SECONDS {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if gone(&folders).len() == folders.len() {
-                    break;
-                }
-            }
-            let freed = gone(&folders);
-            this.update(cx, |this, cx| {
-                this.prune_watch = None;
-                let text = match freed.len() {
-                    0 => "Prune removed no worktree folder".to_string(),
-                    n => format!(
-                        "Prune freed {} ({n} worktree{})",
-                        human_size(freed.iter().sum()),
-                        if n == 1 { "" } else { "s" }
-                    ),
-                };
-                this.show_notice(text, cx);
-            })
-            .ok();
-        }));
-    }
-
     /// A notice at the foot of the window, for a while.
     pub(super) fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.notice = Some(text);
@@ -1392,47 +1468,43 @@ impl RepoView {
                 }
             })
             .collect();
-        let mut lines: Vec<String> = ticked
+        let mut steps: Vec<Step> = ticked
             .iter()
             .filter(|item| item.kind != PruneKind::Stash)
             .filter_map(|item| {
                 let name = &item.name;
                 let branch = self.graph.branches.iter().find(|b| b.name == *name)?;
                 let merged = branch.stale.iter().any(|reason| reason == "merged");
-                let delete = match merged {
-                    true => popups::delete_branch(&repo, name),
-                    false => popups::delete_branch_with_commits(&repo, name),
-                };
                 Some(match self.prune_worktree(name).map(|node| &node.tip) {
-                    Some(Revision::Worktree(path)) => {
-                        // Forced only when that loses nothing; else git
-                        // says why it stays.
-                        let force = wtf_core::force_removal_safe(path);
-                        format!(
-                            "{} && {delete}",
-                            popups::remove_worktree(&repo, path, force)
-                        )
-                    }
-                    _ => delete,
+                    // Forced only when that loses nothing; else git says
+                    // why it stays.
+                    Some(Revision::Worktree(path)) => Step::Worktree(RemovalJob {
+                        repo: repo.clone(),
+                        path: path.clone(),
+                        force: wtf_core::force_removal_safe(path),
+                        branch: Some((name.clone(), merged)),
+                    }),
+                    _ => Step::Branch {
+                        repo: repo.clone(),
+                        name: name.clone(),
+                        merged,
+                    },
                 })
             })
             .collect();
+        // The newest last, so each drop leaves the others' names as they were.
         let mut stashes: Vec<&str> = ticked
             .iter()
             .filter(|item| item.kind == PruneKind::Stash)
             .map(|item| item.name.as_str())
             .collect();
         stashes.sort_by_key(|name| std::cmp::Reverse(stash_index(name)));
-        lines.extend(
-            stashes
-                .into_iter()
-                .map(|name| popups::stash_drop(&repo, name)),
-        );
+        steps.extend(stashes.into_iter().map(|name| Step::Stash {
+            repo: repo.clone(),
+            stash: name.to_string(),
+        }));
         self.focus.focus(window);
-        if !lines.is_empty() {
-            self.run_in_terminal(lines.join(" ; "), window, cx);
-            self.watch_prune(folders, cx);
-        }
+        self.start_job(format!("prune {repo}"), true, steps, folders, cx);
         cx.notify();
     }
 
@@ -3215,7 +3287,6 @@ pub(super) struct PruneItem {
 }
 
 /// How long a prune is watched for its folders to go.
-const PRUNE_WAIT_SECONDS: u32 = 300;
 /// How long a notice stays.
 const NOTICE_TIME: Duration = Duration::from_secs(10);
 

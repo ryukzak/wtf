@@ -26,6 +26,16 @@ pub fn remove_worktree(
     Ok(())
 }
 
+/// Deletes a branch: a merged one as git checks it, else with its commits.
+pub fn delete_branch(repo: &str, name: &str, merged: bool) -> Result<(), CoreError> {
+    git::run(repo, &["branch", if merged { "-d" } else { "-D" }, name]).map(|_| ())
+}
+
+/// Drops a stash, by its name as `stash@{2}`.
+pub fn drop_stash(repo: &str, stash: &str) -> Result<(), CoreError> {
+    git::run(repo, &["stash", "drop", stash]).map(|_| ())
+}
+
 /// How deep a folder is split into parts to watch go: deep enough that
 /// no one part, as `node_modules` would be, holds most of it.
 const DEPTH: usize = 3;

@@ -872,17 +872,6 @@ pub fn delete_remote_branch(repo: &str, remote: &str, branch: &str) -> String {
     )
 }
 
-/// Removes a worktree; with `force`, one with submodules or changes too,
-/// which git otherwise refuses.
-pub fn remove_worktree(repo: &str, path: &str, force: bool) -> String {
-    format!(
-        "git -C {} worktree remove {}{}",
-        quote(repo),
-        if force { "--force " } else { "" },
-        quote(path)
-    )
-}
-
 /// The user's command with the worktree path appended.
 pub fn open_with(command: &str, path: &str) -> String {
     format!("{} {}", command.trim(), quote(path))
@@ -1041,10 +1030,6 @@ mod tests {
         let leaf_labels = labels(&leaf);
         assert!(has(&leaf_labels, "Remove…"));
         assert!(has(&leaf_labels, "Remove with Branch…"));
-        assert_eq!(
-            remove_worktree("/repo", "/repo/wt", true),
-            "git -C /repo worktree remove --force /repo/wt"
-        );
     }
 
     #[test]
