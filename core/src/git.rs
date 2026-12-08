@@ -78,21 +78,7 @@ pub fn fetch(repo: &str, prune: bool) -> Result<(), CoreError> {
 
 /// An object's raw bytes, such as `HEAD:src/main.rs`, recorded like [`run`].
 pub fn show(dir: &str, object: &str) -> Result<Vec<u8>, CoreError> {
-    let started = Instant::now();
-    let args = ["show", object];
-    let line = console::shell_line("git", &args);
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map_err(CoreError::new)?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        console::record(dir, line, false, started, error.clone());
-        return Err(CoreError::new(error));
-    }
-    console::record(dir, line, true, started, String::new());
-    Ok(output.stdout)
+    run_bytes(dir, &["show", object], None, &[])
 }
 
 /// Runs a git command that talks to a remote, such as `pull --rebase`, in
@@ -223,6 +209,16 @@ pub(crate) fn run_with_env<S: AsRef<OsStr>>(
     input: Option<&str>,
     env: &[(&str, &str)],
 ) -> Result<String, CoreError> {
+    run_bytes(dir, args, input, env).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Runs git as [`run_with_env`] does, and gives what it printed as it is.
+fn run_bytes<S: AsRef<OsStr>>(
+    dir: &str,
+    args: &[S],
+    input: Option<&str>,
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>, CoreError> {
     let (line, started, output) = spawn_git(dir, args, input, env);
     let output = match output {
         Ok(output) => output,
@@ -259,7 +255,7 @@ pub(crate) fn run_with_env<S: AsRef<OsStr>>(
         return Err(CoreError::new(error));
     }
     console::record(dir, line, true, started, String::new());
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// A worktree's changes: staged ones go from HEAD to the index, unstaged
@@ -685,6 +681,15 @@ pub fn empty_tree(repo_path: &str) -> Result<String, CoreError> {
     Ok(open(repo_path)?.empty_tree().id.to_string())
 }
 
+/// `base`, or the empty tree when there is none: what a diff from the
+/// root starts at.
+fn base_or_empty_tree(repo_path: &str, base: Option<&str>) -> Result<String, CoreError> {
+    match base {
+        Some(base) => Ok(base.to_string()),
+        None => empty_tree(repo_path),
+    }
+}
+
 /// The directory to run git in and the revision to name there.
 fn locate<'a>(repo_path: &'a str, tip: &'a Revision) -> (&'a str, &'a str) {
     match tip {
@@ -745,10 +750,7 @@ pub fn range_commits(
 
 /// The files a range changes, with how much, as `git diff --stat` puts it.
 pub fn diff_stat(repo_path: &str, base: Option<&str>, tip: &Revision) -> Result<String, CoreError> {
-    let base = match base {
-        Some(base) => base.to_string(),
-        None => empty_tree(repo_path)?,
-    };
+    let base = base_or_empty_tree(repo_path, base)?;
     let (dir, rev) = locate(repo_path, tip);
     run(dir, &["diff", "--stat=100", &base, rev])
 }
@@ -756,10 +758,7 @@ pub fn diff_stat(repo_path: &str, base: Option<&str>, tip: &Revision) -> Result<
 /// The changes from `base` (`None` is the empty tree) to `tip`, with a line
 /// of context.
 pub fn diff_text(repo_path: &str, base: Option<&str>, tip: &Revision) -> Result<String, CoreError> {
-    let base = match base {
-        Some(base) => base.to_string(),
-        None => empty_tree(repo_path)?,
-    };
+    let base = base_or_empty_tree(repo_path, base)?;
     let (dir, rev) = locate(repo_path, tip);
     run(dir, &["diff", "-U1", "--no-color", &base, rev])
 }
@@ -771,10 +770,7 @@ pub fn diff_totals(
     base: Option<&str>,
     tip: &Revision,
 ) -> Result<(usize, u64, u64), CoreError> {
-    let base = match base {
-        Some(base) => base.to_string(),
-        None => empty_tree(repo_path)?,
-    };
+    let base = base_or_empty_tree(repo_path, base)?;
     let (dir, rev) = locate(repo_path, tip);
     let mut args = vec!["diff", "--shortstat", base.as_str()];
     if let Revision::Commit(_) = tip {
@@ -811,10 +807,7 @@ pub fn changed_files(
     base: Option<&str>,
     tip: &Revision,
 ) -> Result<Vec<ChangedFile>, CoreError> {
-    let base = match base {
-        Some(base) => base.to_string(),
-        None => empty_tree(repo_path)?,
-    };
+    let base = base_or_empty_tree(repo_path, base)?;
     let (dir, rev) = locate(repo_path, tip);
     let args = ["diff", "--raw", "-z", "--no-abbrev", "-M", &base];
     match tip {

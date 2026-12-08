@@ -696,16 +696,11 @@ fn merge(
         if file.mode != "160000" {
             let sides = [&file.sides.ours, &file.sides.theirs];
             for id in sides.into_iter().flatten() {
-                file.binary |= is_binary(&git::show(repo, id)?);
+                file.binary |= crate::is_binary(&git::show(repo, id)?);
             }
         }
     }
     Ok((clean, tree, files))
-}
-
-/// Content git takes as binary: a NUL among its first bytes.
-fn is_binary(content: &[u8]) -> bool {
-    content.iter().take(8000).any(|&b| b == 0)
 }
 
 /// Whether `commit` changes nothing from its first parent; a first commit
