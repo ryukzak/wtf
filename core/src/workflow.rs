@@ -1421,13 +1421,8 @@ mod tests {
             .iter()
             .find(|f| f.new_path.as_deref() == Some("a.txt"))
             .unwrap();
-        let diff = crate::file_diff(
-            fixture.path(),
-            a.clone(),
-            DiffMode::Text,
-            &Default::default(),
-        )
-        .unwrap();
+        let diff =
+            crate::file_diff(&fixture.path(), a, DiffMode::Text, &Default::default()).unwrap();
         let added: Vec<&str> = diff
             .rows
             .iter()
@@ -2152,8 +2147,8 @@ mod tests {
         assert_eq!(names(&status.unstaged), ["new.txt"]);
         // A staged file reads from the index, an untracked one from disk.
         let staged = crate::file_diff(
-            path.clone(),
-            status.staged[0].clone(),
+            &path,
+            &status.staged[0],
             crate::DiffMode::Text,
             &Default::default(),
         )

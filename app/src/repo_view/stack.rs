@@ -29,8 +29,9 @@ impl RepoView {
                 .zip(skip)
                 .map(|(file, skip)| match skip {
                     true => Err(NOT_LOADED.to_string()),
-                    false => wtf_core::file_diff(repo_path.clone(), file.clone(), mode, &text_diff)
-                        .map_err(message),
+                    false => {
+                        wtf_core::file_diff(&repo_path, file, mode, &text_diff).map_err(message)
+                    }
                 })
                 .collect::<Vec<_>>();
             (files, diffs)

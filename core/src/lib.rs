@@ -609,12 +609,12 @@ impl TextDiff {
 }
 
 pub fn file_diff(
-    repo_path: String,
-    file: ChangedFile,
+    repo_path: &str,
+    file: &ChangedFile,
     mode: DiffMode,
     text_diff: &TextDiff,
 ) -> Result<FileDiff, CoreError> {
-    let (old, new) = git::read_blobs(&repo_path, &file)?;
+    let (old, new) = git::read_blobs(repo_path, file)?;
     if !file.submodule && (is_binary(&old) || is_binary(&new)) {
         return Ok(FileDiff::binary(BinarySizes {
             old: file.old_path.as_ref().map(|_| old.len() as u64),

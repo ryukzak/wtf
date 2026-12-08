@@ -973,7 +973,9 @@ fn read_blob(repo: &gix::Repository, id: &str) -> Result<Vec<u8>, CoreError> {
         return Ok(Vec::new());
     }
     let object = repo.try_find_object(id).map_err(CoreError::new)?;
-    Ok(object.map(|object| object.data.clone()).unwrap_or_default())
+    Ok(object
+        .map(|object| object.detach().data)
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
