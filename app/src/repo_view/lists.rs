@@ -1352,13 +1352,17 @@ impl RepoView {
     /// The changed files as a tree of folders, under the unstaged and staged
     /// sections for a worktree.
     pub(super) fn file_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = file_tree(&self.files, self.worktree_split, &self.collapsed_dirs).len();
+        // Made once a frame, for the count and the rows drawn alike.
+        let rows = Rc::new(file_tree(
+            &self.files,
+            self.worktree_split,
+            &self.collapsed_dirs,
+        ));
         uniform_list(
             "files",
-            count,
-            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let theme = Theme::for_appearance(window.appearance());
-                let rows = file_tree(&this.files, this.worktree_split, &this.collapsed_dirs);
                 range
                     .filter_map(|k| rows.get(k).map(|row| (k, row)))
                     .map(|(k, row)| {
