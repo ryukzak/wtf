@@ -411,15 +411,19 @@ impl RepoView {
             cx.notify();
         }
         let cols = self.wrap_cols_for(widths.0, true, window);
-        // A preview drawn to another height takes other rows.
-        let previews_moved = self.previews.keys().any(|&file| {
-            let shown = self
-                .stacked
-                .iter()
-                .filter(|item| matches!(item, StackItem::Preview(f, _) if *f == file))
-                .count();
-            shown > 0 && shown != self.preview_row_count(file)
-        });
+        // A preview drawn to another height takes other rows. Counted in one
+        // pass, as this runs every frame.
+        let mut shown: HashMap<usize, usize> = HashMap::new();
+        if !self.previews.is_empty() {
+            for item in &self.stacked {
+                if let StackItem::Preview(file, _) = item {
+                    *shown.entry(*file).or_default() += 1;
+                }
+            }
+        }
+        let previews_moved = shown
+            .iter()
+            .any(|(&file, &rows)| rows != self.preview_row_count(file));
         // The project's setting changed in Settings.
         let preview_default = self
             .repo_path
