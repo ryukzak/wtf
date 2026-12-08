@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use gpui::Hsla;
+use gpui::{HighlightStyle, Hsla};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -49,6 +49,17 @@ fn theme(dark: bool) -> &'static Theme {
     &THEMES.themes[name]
 }
 
+/// A grammar's color as drawn. On a dark background, over a diff's red and
+/// green lines, dim colors such as comments' are lifted so they still read.
+fn hsla(color: syntect::highlighting::Color, dark: bool) -> Hsla {
+    let rgba = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
+    let mut color: Hsla = gpui::rgba(rgba).into();
+    if dark {
+        color.l = color.l.max(MIN_DARK_LIGHTNESS);
+    }
+    color
+}
+
 /// Colors a file's diff, or nothing for a file no grammar knows.
 pub fn colors(path: &str, diff: &FileDiff, dark: bool) -> Colors {
     // By extension, then by whole name, such as `Makefile`, then by a first
@@ -75,15 +86,7 @@ pub fn colors(path: &str, diff: &FileDiff, dark: bool) -> Colors {
             for (style, text) in styled {
                 let end = (at + text.len()).min(side.text.len());
                 if at < end {
-                    let color = style.foreground;
-                    let rgba = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
-                    let mut color: Hsla = gpui::rgba(rgba).into();
-                    // On a dark diff, over its red and green lines, dim colors
-                    // such as comments' are lifted so they still read.
-                    if dark {
-                        color.l = color.l.max(MIN_DARK_LIGHTNESS);
-                    }
-                    runs.push((at..end, color));
+                    runs.push((at..end, hsla(style.foreground, dark)));
                 }
                 at += text.len();
             }
@@ -148,19 +151,32 @@ pub fn text_colors(path: &str, text: &str, dark: bool) -> Spans {
         for (style, run) in styled {
             let end = (offset + run.len()).min(at + line.trim_end_matches('\n').len());
             if offset < end {
-                let color = style.foreground;
-                let rgba = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
-                let mut color: Hsla = gpui::rgba(rgba).into();
-                if dark {
-                    color.l = color.l.max(MIN_DARK_LIGHTNESS);
-                }
-                spans.push((offset..end, color));
+                spans.push((offset..end, hsla(style.foreground, dark)));
             }
             offset += run.len();
         }
         at += line.len();
     }
     spans
+}
+
+/// The colors of `spans`, in order as [`text_colors`] makes them, that lie
+/// within `line`, as highlights of its text: from its start. Found by a
+/// binary search, as a text's every line looks up its own.
+pub fn line_highlights(spans: &Spans, line: Range<usize>) -> Vec<(Range<usize>, HighlightStyle)> {
+    let first = spans.partition_point(|(range, _)| range.start < line.start);
+    spans[first..]
+        .iter()
+        .take_while(|(range, _)| range.start < line.end)
+        .filter(|(range, _)| range.end <= line.end)
+        .map(|(range, color)| {
+            let style = HighlightStyle {
+                color: Some(*color),
+                ..Default::default()
+            };
+            (range.start - line.start..range.end - line.start, style)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -181,6 +197,19 @@ mod tests {
         let string = text.find("\"hi\"").unwrap();
         assert!(spans.iter().any(|(r, _)| r.contains(&string)));
         assert!(text_colors("notes.unknownext", text, false).is_empty());
+        // Each line finds its own runs, from its start.
+        let second = text.find("    let").unwrap()..text.find("\n}").unwrap();
+        let runs = line_highlights(&spans, second.clone());
+        assert!(!runs.is_empty());
+        let in_line: Vec<_> = spans
+            .iter()
+            .filter(|(r, _)| r.start >= second.start && r.end <= second.end)
+            .map(|(r, _)| r.start - second.start..r.end - second.start)
+            .collect();
+        assert_eq!(
+            runs.into_iter().map(|(r, _)| r).collect::<Vec<_>>(),
+            in_line
+        );
         // TypeScript reads as JavaScript.
         assert!(!text_colors("a.ts", "const s = \"hi\";", false).is_empty());
     }

@@ -1996,18 +1996,7 @@ impl RepoView {
             let start = at;
             at += line.len();
             let text = line.trim_end_matches(['\n', '\r']).to_string();
-            let end = start + text.len();
-            let highlights: Vec<_> = colors
-                .iter()
-                .filter(|(r, _)| r.start >= start && r.end <= end)
-                .map(|(r, color)| {
-                    let style = gpui::HighlightStyle {
-                        color: Some(*color),
-                        ..Default::default()
-                    };
-                    (r.start - start..r.end - start, style)
-                })
-                .collect();
+            let highlights = crate::syntax::line_highlights(&colors, start..start + text.len());
             div()
                 .px(px(8.))
                 .whitespace_nowrap()
@@ -2116,18 +2105,8 @@ impl RepoView {
                     let shown: AnyElement = match text.contains('\t') {
                         true => text.replace('\t', "    ").into_any_element(),
                         false => {
-                            let end = start + text.len();
-                            let highlights: Vec<_> = colors
-                                .iter()
-                                .filter(|(r, _)| r.start >= start && r.end <= end)
-                                .map(|(r, color)| {
-                                    let style = gpui::HighlightStyle {
-                                        color: Some(*color),
-                                        ..Default::default()
-                                    };
-                                    (r.start - start..r.end - start, style)
-                                })
-                                .collect();
+                            let highlights =
+                                crate::syntax::line_highlights(&colors, start..start + text.len());
                             StyledText::new(text.to_string())
                                 .with_highlights(highlights)
                                 .into_any_element()
