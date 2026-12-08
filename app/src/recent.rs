@@ -34,6 +34,33 @@ pub fn save_list(name: &str, lines: &[String]) {
     fs::write(file, lines.join("\n")).ok();
 }
 
+/// How many repositories a file of [`repo_fields`] keeps lines for.
+const MAX_REPOS: usize = 50;
+
+/// The fields saved for `repo` in the file `name`, which keeps a line for
+/// each of some repositories: its path, then its fields, tab-separated.
+pub fn repo_fields(name: &str, repo: &str) -> Vec<String> {
+    load_list(name)
+        .iter()
+        .find_map(|line| {
+            let mut fields = line.split('\t');
+            (fields.next() == Some(repo)).then(|| fields.map(str::to_string).collect())
+        })
+        .unwrap_or_default()
+}
+
+/// Saves `repo`'s fields in the file `name` as its newest line, or with
+/// none drops its line; the oldest go past [`MAX_REPOS`].
+pub fn save_repo_fields(name: &str, repo: &str, fields: &[String]) {
+    let mut lines = load_list(name);
+    lines.retain(|line| line.split('\t').next() != Some(repo));
+    if !fields.is_empty() {
+        lines.insert(0, format!("{repo}\t{}", fields.join("\t")));
+    }
+    lines.truncate(MAX_REPOS);
+    save_list(name, &lines);
+}
+
 /// Puts `item` first in `list`, without repeats, keeping at most `max`.
 pub fn put_first(list: &mut Vec<String>, item: &str, max: usize) {
     list.retain(|known| known != item);

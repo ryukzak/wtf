@@ -1207,7 +1207,7 @@ impl RepoView {
         self.files.clear();
         self.select_file(None, cx);
         self.attention = Attention::load(&path);
-        let saved = saved_selection(&path);
+        let saved = recent::repo_fields(SELECTIONS, &path);
         self.restore_worktree = saved
             .iter()
             .find_map(|field| field.strip_prefix(SAVED_WORKTREE).map(str::to_string));
@@ -2361,8 +2361,7 @@ impl RepoView {
             .collect();
         let view = fields.join("\t");
         if view != self.saved_view {
-            let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-            save_selection(&repo, &fields);
+            recent::save_repo_fields(SELECTIONS, &repo, &fields);
             self.saved_view = view;
         }
     }
@@ -4047,34 +4046,6 @@ const SELECTIONS: &str = "selections";
 const SAVED_WORKTREE: &str = "@worktree=";
 const SAVED_PICK: &str = "@pick=";
 
-fn saved_selection(repo: &str) -> Vec<String> {
-    recent::load_list(SELECTIONS)
-        .iter()
-        .find_map(|line| {
-            let mut fields = line.split('\t');
-            (fields.next() == Some(repo)).then(|| fields.map(str::to_string).collect())
-        })
-        .unwrap_or_default()
-}
-
-/// Saves a repository's selection, the most recent first, for some
-/// repositories; a selection that cannot be saved only starts over.
-fn save_selection(repo: &str, keys: &[&str]) {
-    let mut lines = recent::load_list(SELECTIONS);
-    lines.retain(|line| line.split('\t').next() != Some(repo));
-    if !keys.is_empty() {
-        lines.insert(
-            0,
-            std::iter::once(repo)
-                .chain(keys.iter().copied())
-                .collect::<Vec<_>>()
-                .join("\t"),
-        );
-    }
-    lines.truncate(50);
-    recent::save_list(SELECTIONS, &lines);
-}
-
 /// The kept folds of each repository, as lines of the repository, then
 /// `-path` for a file folded and `+path` for one opened among many.
 const FOLDS: &str = "folds";
@@ -4082,11 +4053,7 @@ const FOLDS: &str = "folds";
 /// A repository's files folded, and those opened among many, as saved.
 fn saved_folds(repo: &str) -> (HashSet<String>, HashSet<String>) {
     let (mut folded, mut unfolded) = (HashSet::new(), HashSet::new());
-    let lines = recent::load_list(FOLDS);
-    let line = lines
-        .iter()
-        .find(|line| line.split('\t').next() == Some(repo));
-    for field in line.into_iter().flat_map(|line| line.split('\t').skip(1)) {
+    for field in recent::repo_fields(FOLDS, repo) {
         if let Some(path) = field.strip_prefix('-') {
             folded.insert(path.to_string());
         } else if let Some(path) = field.strip_prefix('+') {
@@ -4099,20 +4066,13 @@ fn saved_folds(repo: &str) -> (HashSet<String>, HashSet<String>) {
 /// Saves a repository's folds, the most recent first, for some
 /// repositories; folds that cannot be saved only open again.
 fn save_folds(repo: &str, folded: &HashSet<String>, unfolded: &HashSet<String>) {
-    let mut lines = recent::load_list(FOLDS);
-    lines.retain(|line| line.split('\t').next() != Some(repo));
     let mut fields: Vec<String> = folded
         .iter()
         .map(|path| format!("-{path}"))
         .chain(unfolded.iter().map(|path| format!("+{path}")))
         .collect();
-    if !fields.is_empty() {
-        fields.sort();
-        fields.insert(0, repo.to_string());
-        lines.insert(0, fields.join("\t"));
-    }
-    lines.truncate(50);
-    recent::save_list(FOLDS, &lines);
+    fields.sort();
+    recent::save_repo_fields(FOLDS, repo, &fields);
 }
 
 /// The folders of a snapshot's files, each with whether a file in it changed.
