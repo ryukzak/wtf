@@ -150,7 +150,7 @@ type HistoryKey = (String, String, String, String);
 /// every file, and the one open.
 #[derive(Default)]
 struct Snapshot {
-    /// The state listed, its files, and a state being listed.
+    /// The state listed, its files, sorted, and a state being listed.
     revision: Option<Revision>,
     files: Vec<String>,
     /// Which of them are submodules.
@@ -188,6 +188,19 @@ struct Snapshot {
     tints: RefCell<Option<(String, Rc<HashSet<u32>>)>>,
     /// Code colors of the open text, for the appearance they were made for.
     colors: RefCell<Option<(bool, Rc<syntax::Colors>)>>,
+    /// The open text's lines as drawn, those too long cut: made once a
+    /// text is read, not every frame.
+    lines: RefCell<Option<Rc<Vec<String>>>>,
+}
+
+/// The Snapshot's file tree as drawn: its files, its folders with whether
+/// a file in each changed, the folders closed, and its rows.
+#[derive(Default)]
+struct SnapshotTree {
+    entries: Vec<ChangedFile>,
+    folders: HashMap<String, bool>,
+    closed: HashSet<String>,
+    rows: Vec<TreeRow>,
 }
 
 /// A row of the file list.
@@ -1152,9 +1165,7 @@ impl RepoView {
         if active {
             // The terminal goes on from here: what ran while away is not
             // printed.
-            self.log_seq = wtf_core::log_since(self.log_seq)
-                .last()
-                .map_or(self.log_seq, |entry| entry.seq);
+            self.log_seq = wtf_core::log_seq();
             match list || (!was_active && self.list_had_keys) {
                 true => self.commit_list_focus.focus(window),
                 false => self.focus.focus(window),
@@ -1190,9 +1201,7 @@ impl RepoView {
         self.history = 0;
         self.graph_error = None;
         // Older commands are skipped.
-        self.log_seq = wtf_core::log_since(self.log_seq)
-            .last()
-            .map_or(self.log_seq, |entry| entry.seq);
+        self.log_seq = wtf_core::log_seq();
         self.selected_nodes.clear();
         self.range = None;
         self.narrowed.clear();
@@ -1201,7 +1210,7 @@ impl RepoView {
         self.files.clear();
         self.select_file(None, cx);
         self.attention = Attention::load(&path);
-        let saved = saved_selection(&path);
+        let saved = recent::repo_fields(SELECTIONS, &path);
         self.restore_worktree = saved
             .iter()
             .find_map(|field| field.strip_prefix(SAVED_WORKTREE).map(str::to_string));
@@ -2355,8 +2364,7 @@ impl RepoView {
             .collect();
         let view = fields.join("\t");
         if view != self.saved_view {
-            let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-            save_selection(&repo, &fields);
+            recent::save_repo_fields(SELECTIONS, &repo, &fields);
             self.saved_view = view;
         }
     }
@@ -2784,7 +2792,7 @@ impl RepoView {
         let text_diff = preferences::text_diff_rule(&repo_path);
         let load = cx
             .background_executor()
-            .spawn(async move { wtf_core::file_diff(repo_path, file, mode, &text_diff) });
+            .spawn(async move { wtf_core::file_diff(&repo_path, &file, mode, &text_diff) });
         self.diff_task = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
@@ -4041,34 +4049,6 @@ const SELECTIONS: &str = "selections";
 const SAVED_WORKTREE: &str = "@worktree=";
 const SAVED_PICK: &str = "@pick=";
 
-fn saved_selection(repo: &str) -> Vec<String> {
-    recent::load_list(SELECTIONS)
-        .iter()
-        .find_map(|line| {
-            let mut fields = line.split('\t');
-            (fields.next() == Some(repo)).then(|| fields.map(str::to_string).collect())
-        })
-        .unwrap_or_default()
-}
-
-/// Saves a repository's selection, the most recent first, for some
-/// repositories; a selection that cannot be saved only starts over.
-fn save_selection(repo: &str, keys: &[&str]) {
-    let mut lines = recent::load_list(SELECTIONS);
-    lines.retain(|line| line.split('\t').next() != Some(repo));
-    if !keys.is_empty() {
-        lines.insert(
-            0,
-            std::iter::once(repo)
-                .chain(keys.iter().copied())
-                .collect::<Vec<_>>()
-                .join("\t"),
-        );
-    }
-    lines.truncate(50);
-    recent::save_list(SELECTIONS, &lines);
-}
-
 /// The kept folds of each repository, as lines of the repository, then
 /// `-path` for a file folded and `+path` for one opened among many.
 const FOLDS: &str = "folds";
@@ -4076,11 +4056,7 @@ const FOLDS: &str = "folds";
 /// A repository's files folded, and those opened among many, as saved.
 fn saved_folds(repo: &str) -> (HashSet<String>, HashSet<String>) {
     let (mut folded, mut unfolded) = (HashSet::new(), HashSet::new());
-    let lines = recent::load_list(FOLDS);
-    let line = lines
-        .iter()
-        .find(|line| line.split('\t').next() == Some(repo));
-    for field in line.into_iter().flat_map(|line| line.split('\t').skip(1)) {
+    for field in recent::repo_fields(FOLDS, repo) {
         if let Some(path) = field.strip_prefix('-') {
             folded.insert(path.to_string());
         } else if let Some(path) = field.strip_prefix('+') {
@@ -4093,20 +4069,13 @@ fn saved_folds(repo: &str) -> (HashSet<String>, HashSet<String>) {
 /// Saves a repository's folds, the most recent first, for some
 /// repositories; folds that cannot be saved only open again.
 fn save_folds(repo: &str, folded: &HashSet<String>, unfolded: &HashSet<String>) {
-    let mut lines = recent::load_list(FOLDS);
-    lines.retain(|line| line.split('\t').next() != Some(repo));
     let mut fields: Vec<String> = folded
         .iter()
         .map(|path| format!("-{path}"))
         .chain(unfolded.iter().map(|path| format!("+{path}")))
         .collect();
-    if !fields.is_empty() {
-        fields.sort();
-        fields.insert(0, repo.to_string());
-        lines.insert(0, fields.join("\t"));
-    }
-    lines.truncate(50);
-    recent::save_list(FOLDS, &lines);
+    fields.sort();
+    recent::save_repo_fields(FOLDS, repo, &fields);
 }
 
 /// The folders of a snapshot's files, each with whether a file in it changed.
@@ -4239,6 +4208,7 @@ impl RepoView {
                         .as_ref()
                         .is_some_and(|(p, _)| *p == path);
                     this.snapshot.text = Some((revision, path, text));
+                    this.snapshot.lines.replace(None);
                     if found {
                         this.scroll_to_found();
                     }
@@ -4572,26 +4542,51 @@ impl RepoView {
             .collect()
     }
 
+    /// The Snapshot's tree as it is drawn now: it takes a walk over every
+    /// file of the repository, so it is made once a frame.
+    fn snapshot_tree(&self) -> SnapshotTree {
+        let entries = self.snapshot_entries();
+        let folders = snapshot_folders(&entries);
+        let closed = self.snapshot_closed(&folders);
+        let rows = file_tree(&entries, None, &closed);
+        SnapshotTree {
+            entries,
+            folders,
+            closed,
+            rows,
+        }
+    }
+
+    /// Whether the snapshot lists `path`; its files are sorted.
+    fn snapshot_has(&self, path: &str) -> bool {
+        self.snapshot
+            .files
+            .binary_search_by(|file| file.as_str().cmp(path))
+            .is_ok()
+    }
+
     /// The Files panel in Snapshot mode: a search, and the whole tree with
     /// the selection's changes marked, or what the search found.
     fn snapshot_list(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.snapshot_search_focus.is_focused(window);
         let only = self.snapshot.only_changed;
-        let count = {
-            let entries = self.snapshot_entries();
-            let closed = self.snapshot_closed(&snapshot_folders(&entries));
-            file_tree(&entries, None, &closed).len()
-        };
+        // While a search lists what it found, the tree is not drawn.
+        let searching = !self.snapshot.search.text().trim().is_empty();
+        let tree = Rc::new(match searching {
+            true => SnapshotTree::default(),
+            false => self.snapshot_tree(),
+        });
         let list = uniform_list(
             "snapshot-files",
-            count,
-            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+            tree.rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let theme = Theme::for_appearance(window.appearance());
-                let entries = this.snapshot_entries();
-                // Once for all the rows drawn, not once a row.
-                let folders = snapshot_folders(&entries);
-                let closed = this.snapshot_closed(&folders);
-                let rows = file_tree(&entries, None, &closed);
+                let SnapshotTree {
+                    entries,
+                    folders,
+                    closed,
+                    rows,
+                } = &*tree;
                 range
                     .filter_map(|k| rows.get(k).map(|row| (k, row)))
                     .map(|(k, row)| {
@@ -4650,7 +4645,7 @@ impl RepoView {
                                 let deleted = file.status == "D";
                                 let missing = this.snapshot.revision.is_some()
                                     && !deleted
-                                    && !this.snapshot.files.contains(&path);
+                                    && !this.snapshot_has(&path);
                                 let submodule = this.snapshot.submodules.contains(&path);
                                 let open_path = path.clone();
                                 item.pl(indent(*depth))
@@ -4804,9 +4799,9 @@ impl RepoView {
                             .child("Changed"),
                     ),
             )
-            .child(match self.snapshot.search.text().trim().is_empty() {
-                true => list.into_any_element(),
-                false => self.search_list(cx),
+            .child(match searching {
+                false => list.into_any_element(),
+                true => self.search_list(cx),
             })
             .into_any_element()
     }
@@ -4826,7 +4821,7 @@ impl RepoView {
             _ => return placeholder("Loading…", None, theme),
         };
         let listed = self.snapshot.revision.as_ref() == Some(&revision);
-        let missing = listed && !self.snapshot.files.contains(&path);
+        let missing = listed && !self.snapshot_has(&path);
         let text = match (text, missing) {
             // The file stays open where it is missing: it is added later, or
             // was deleted by here.
@@ -4849,14 +4844,21 @@ impl RepoView {
                 return placeholder(title, Some(hint), theme);
             }
             (Err(error), _) => return placeholder(&path, Some(error.clone()), theme),
-            (Ok(text), _) => text.clone(),
+            (Ok(text), _) => text,
         };
         // A line too long to draw, as a minified file's, is cut.
-        let lines: Rc<Vec<String>> = Rc::new(
-            text.lines()
-                .map(|line| wtf_core::cap_line(line).into_owned())
-                .collect(),
-        );
+        let lines = self
+            .snapshot
+            .lines
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                Rc::new(
+                    text.lines()
+                        .map(|line| wtf_core::cap_line(line).into_owned())
+                        .collect(),
+                )
+            })
+            .clone();
         let dark = theme.background.l < 0.5;
         let colors = {
             let cached = self.snapshot.colors.borrow().clone();
@@ -4937,7 +4939,7 @@ impl RepoView {
         let room = (width - diff_view::gutter_width()).max(0.);
         // JSON, previewed: a tree to fold.
         if self.shows_preview(&path) && crate::json_view::is_json(&path) {
-            let root = crate::json_view::file_tree(&text);
+            let root = crate::json_view::file_tree(text);
             let tree = format!("snapshot:{path}");
             return div()
                 .id("snapshot-json")
@@ -4954,7 +4956,7 @@ impl RepoView {
         }
         // Markdown, previewed: as it reads, the blocks changed marked.
         if self.shows_preview(&path) && crate::markdown::is_markdown(&path) {
-            let blocks = crate::markdown::file_doc(&text, &|n| changed.contains(&n));
+            let blocks = crate::markdown::file_doc(text, &|n| changed.contains(&n));
             return div()
                 .id("snapshot-preview")
                 .size_full()

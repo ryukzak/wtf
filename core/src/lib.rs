@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use attention::{Attention, Scope};
 pub use channels::{add_channel, channel_patterns, glob, is_channel, remove_channel};
-pub use console::{CommandKind, LogEntry, log_since};
+pub use console::{CommandKind, LogEntry, log_seq, log_since};
 pub use git::{
     activity, changed_files, commit, discard, discard_lines, head_message, push, range_commits,
     reword, stage, stage_lines, stash_files, switch, unstage, worktree_status,
@@ -609,12 +609,12 @@ impl TextDiff {
 }
 
 pub fn file_diff(
-    repo_path: String,
-    file: ChangedFile,
+    repo_path: &str,
+    file: &ChangedFile,
     mode: DiffMode,
     text_diff: &TextDiff,
 ) -> Result<FileDiff, CoreError> {
-    let (old, new) = git::read_blobs(&repo_path, &file)?;
+    let (old, new) = git::read_blobs(repo_path, file)?;
     if !file.submodule && (is_binary(&old) || is_binary(&new)) {
         return Ok(FileDiff::binary(BinarySizes {
             old: file.old_path.as_ref().map(|_| old.len() as u64),

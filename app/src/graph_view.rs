@@ -1141,20 +1141,22 @@ fn labels_width(graph: &WorkflowGraph, node: &GraphNode) -> f32 {
 pub fn stale_note(graph: &WorkflowGraph, name: &str) -> Option<String> {
     let branch = graph.branches.iter().find(|branch| branch.name == name)?;
     let mut reasons = branch.stale.clone();
-    let days = (crate::repo_view::now_seconds() - branch.time) / 86_400;
-    let live = branch.busy || branch.remote || branch.name == graph.main;
-    if !live
-        && branch.time > 0
-        && days
-            >= i64::from(
-                graph
-                    .idle_days
-                    .unwrap_or(crate::preferences::DEFAULT_IDLE_DAYS),
-            )
-    {
+    if let Some(days) = idle_days(graph, branch) {
         reasons.push(format!("idle {days}d"));
     }
     (!reasons.is_empty()).then(|| reasons.join(" · "))
+}
+
+/// How many days a branch has sat idle, from its last commit, once that
+/// reaches the days set in Settings; none for live work: a branch busy in
+/// a worktree, a remote one, or the main one.
+fn idle_days(graph: &WorkflowGraph, branch: &wtf_core::Branch) -> Option<i64> {
+    let days = (crate::repo_view::now_seconds() - branch.time) / 86_400;
+    let live = branch.busy || branch.remote || branch.name == graph.main;
+    let limit = graph
+        .idle_days
+        .unwrap_or(crate::preferences::DEFAULT_IDLE_DAYS);
+    (!live && branch.time > 0 && days >= i64::from(limit)).then_some(days)
 }
 
 /// How far a local branch is from its upstream, as its labels say it:
@@ -1184,15 +1186,13 @@ fn note_width(note: &str) -> f32 {
 /// How much a branch's remote dot, its counts and its idle age widen its
 /// label.
 fn extras_width(graph: &WorkflowGraph, name: &str) -> f32 {
-    let dot = match remote_of(graph, name) {
+    let cloud = z(CLOUD.0) + z(NOTE_GAP);
+    let remote = match remote_of(graph, name) {
         Some(Remote::Local) | None => 0.,
-        Some(_) => z(CLOUD.0) + z(NOTE_GAP),
+        Some(Remote::Apart(counts)) => cloud + note_width(&counts),
+        Some(Remote::InStep | Remote::Gone) => cloud,
     };
-    let counts = match remote_of(graph, name) {
-        Some(Remote::Apart(counts)) => note_width(&counts),
-        _ => 0.,
-    };
-    dot + counts + idle_age(graph, name).map_or(0., |age| note_width(&age))
+    remote + idle_age(graph, name).map_or(0., |age| note_width(&age))
 }
 
 /// Where a local branch stands against the remote, as the cloud after its
@@ -1219,11 +1219,15 @@ fn remote_of(graph: &WorkflowGraph, name: &str) -> Option<Remote> {
     if branch.stale.iter().any(|reason| reason == "remote gone") {
         return Some(Remote::Gone);
     }
+    // A remote branch of the same name, `origin/<name>`.
     let pushed = branch.upstream.is_some()
-        || graph
-            .branches
-            .iter()
-            .any(|other| other.remote && other.name.ends_with(&format!("/{name}")));
+        || graph.branches.iter().any(|other| {
+            other.remote
+                && other
+                    .name
+                    .strip_suffix(name)
+                    .is_some_and(|remote| remote.ends_with('/'))
+        });
     if !pushed {
         return Some(Remote::Local);
     }
@@ -1237,17 +1241,7 @@ fn remote_of(graph: &WorkflowGraph, name: &str) -> Option<Remote> {
 /// against the days set in Settings; none for live work.
 fn idle_age(graph: &WorkflowGraph, name: &str) -> Option<String> {
     let branch = graph.branches.iter().find(|branch| branch.name == name)?;
-    let days = (crate::repo_view::now_seconds() - branch.time) / 86_400;
-    let live = branch.busy || branch.remote || branch.name == graph.main;
-    (!live
-        && branch.time > 0
-        && days
-            >= i64::from(
-                graph
-                    .idle_days
-                    .unwrap_or(crate::preferences::DEFAULT_IDLE_DAYS),
-            ))
-    .then(|| format!("{days}d"))
+    idle_days(graph, branch).map(|days| format!("{days}d"))
 }
 
 /// The cloud after a local branch's label: there when the branch is on

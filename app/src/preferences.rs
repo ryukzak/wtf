@@ -478,6 +478,15 @@ pub fn terminal_switch() -> bool {
     read().terminal_switch
 }
 
+/// Globs written a line each, blank lines left out.
+fn patterns(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Which of the app's commands the terminal prints; with `all`, every one.
 pub fn terminal_shown(all: bool) -> crate::console_view::Shown {
     let settings = read();
@@ -485,15 +494,7 @@ pub fn terminal_shown(all: bool) -> crate::console_view::Shown {
         changes: settings.terminal_changes,
         reads: settings.terminal_reads,
         refresh: settings.terminal_refresh,
-        hidden: settings
-            .terminal_hidden
-            .as_deref()
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect(),
+        hidden: patterns(settings.terminal_hidden.as_deref().unwrap_or_default()),
         all,
     }
 }
@@ -507,13 +508,7 @@ pub fn text_diff_rule(repo: &str) -> wtf_core::TextDiff {
         .parse()
         .unwrap_or(DEFAULT_TEXT_DIFF_ABOVE);
     wtf_core::TextDiff {
-        patterns: ProjectSetting::TextDiff
-            .value(&scope)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect(),
+        patterns: patterns(&ProjectSetting::TextDiff.value(&scope)),
         max_bytes: match kb {
             0 => usize::MAX,
             kb => kb * 1024,
@@ -524,13 +519,7 @@ pub fn text_diff_rule(repo: &str) -> wtf_core::TextDiff {
 /// Which files of `repo` wrap their lines in diffs on Auto.
 pub fn wrap_rule(repo: &str) -> wtf_core::TextDiff {
     wtf_core::TextDiff {
-        patterns: ProjectSetting::Wrap
-            .value(&Scope::Repo(repo.to_string()))
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect(),
+        patterns: patterns(&ProjectSetting::Wrap.value(&Scope::Repo(repo.to_string()))),
         max_bytes: usize::MAX,
     }
 }
@@ -591,7 +580,7 @@ impl Scope {
 
 /// What a project keeps of its own, a line a value where there are several;
 /// read from git config once, then as Settings change it.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Own {
     summary: Option<String>,
     message: Option<String>,
@@ -614,14 +603,27 @@ struct Own {
 static OWN: LazyLock<RwLock<std::collections::HashMap<String, Own>>> =
     LazyLock::new(Default::default);
 
-fn own(scope: &Scope) -> Own {
+/// Reads what `scope` keeps of its own with `read`, which picks only what
+/// it needs: settings are read as the window draws, and cloning them whole,
+/// prompts and all, would be done every frame.
+fn with_own<T>(scope: &Scope, read: impl FnOnce(&Own) -> T) -> T {
     if let Some(own) = OWN
         .read()
         .unwrap_or_else(|error| error.into_inner())
         .get(scope.key())
     {
-        return own.clone();
+        return read(own);
     }
+    let own = load_own(scope);
+    let value = read(&own);
+    OWN.write()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(scope.key().to_string(), own);
+    value
+}
+
+/// What `scope` keeps of its own, from git config.
+fn load_own(scope: &Scope) -> Own {
     let config = scope.config();
     let lines = |key: &str| {
         let values = wtf_core::project_values(config, key);
@@ -635,7 +637,7 @@ fn own(scope: &Scope) -> Own {
             .position(|option| crate::sync::label(true, option) == label)?;
         Some(at.to_string())
     });
-    let own = Own {
+    Own {
         summary: value(ProjectSetting::Summary),
         message: value(ProjectSetting::Message),
         text_diff: lines(ProjectSetting::TextDiff.key()),
@@ -650,11 +652,7 @@ fn own(scope: &Scope) -> Own {
         name: value(ProjectSetting::Name),
         email: value(ProjectSetting::Email),
         channels: wtf_core::project_values(config, "wtf.channel"),
-    };
-    OWN.write()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(scope.key().to_string(), own.clone());
-    own
+    }
 }
 
 /// A boolean as git config writes it.
@@ -723,7 +721,7 @@ fn reload_tabs(scope: &Scope, cx: &mut App) {
 
 /// The global channel patterns, for every repository.
 fn global_channels() -> Vec<String> {
-    own(&Scope::Global).channels
+    with_own(&Scope::Global, |own| own.channels.clone())
 }
 
 fn set_global_channels(patterns: &[String], cx: &mut App) {
@@ -901,22 +899,24 @@ impl ProjectSetting {
 
     /// The project's own value, if it has one.
     fn own(self, scope: &Scope) -> Option<String> {
-        let own = own(scope);
-        match self {
-            ProjectSetting::Summary => own.summary,
-            ProjectSetting::Message => own.message,
-            ProjectSetting::TextDiff => own.text_diff,
-            ProjectSetting::TextDiffAbove => own.text_diff_above,
-            ProjectSetting::Wrap => own.wrap,
-            ProjectSetting::IdleDays => own.idle_days,
-            ProjectSetting::FetchMinutes => own.fetch_minutes,
-            ProjectSetting::Prune => own.prune,
-            ProjectSetting::Preview => own.preview,
-            ProjectSetting::Pull => own.pull,
-            ProjectSetting::Push => own.push,
-            ProjectSetting::Name => own.name,
-            ProjectSetting::Email => own.email,
-        }
+        with_own(scope, |own| {
+            match self {
+                ProjectSetting::Summary => &own.summary,
+                ProjectSetting::Message => &own.message,
+                ProjectSetting::TextDiff => &own.text_diff,
+                ProjectSetting::TextDiffAbove => &own.text_diff_above,
+                ProjectSetting::Wrap => &own.wrap,
+                ProjectSetting::IdleDays => &own.idle_days,
+                ProjectSetting::FetchMinutes => &own.fetch_minutes,
+                ProjectSetting::Prune => &own.prune,
+                ProjectSetting::Preview => &own.preview,
+                ProjectSetting::Pull => &own.pull,
+                ProjectSetting::Push => &own.push,
+                ProjectSetting::Name => &own.name,
+                ProjectSetting::Email => &own.email,
+            }
+            .clone()
+        })
     }
 
     /// What the project goes by without its own: the global value, or the

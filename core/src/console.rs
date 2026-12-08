@@ -131,6 +131,12 @@ pub(crate) fn record(dir: &str, command: String, ok: bool, started: Instant, out
     }
 }
 
+/// The `seq` of the latest entry recorded, 0 before any: the entries
+/// after it are those still to come.
+pub fn log_seq() -> u64 {
+    LOG.lock().unwrap_or_else(|error| error.into_inner()).0
+}
+
 /// Entries recorded after `seq`, oldest first.
 pub fn log_since(seq: u64) -> Vec<LogEntry> {
     let log = LOG.lock().unwrap_or_else(|error| error.into_inner());
