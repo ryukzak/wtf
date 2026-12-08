@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use attention::{Attention, Scope};
 pub use channels::{add_channel, channel_patterns, glob, is_channel, remove_channel};
-pub use console::{CommandKind, LogEntry, log_since};
+pub use console::{CommandKind, LogEntry, log_seq, log_since};
 pub use git::{
     activity, changed_files, commit, discard, discard_lines, head_message, push, range_commits,
     reword, stage, stage_lines, stash_files, switch, unstage, worktree_status,

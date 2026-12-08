@@ -1152,9 +1152,7 @@ impl RepoView {
         if active {
             // The terminal goes on from here: what ran while away is not
             // printed.
-            self.log_seq = wtf_core::log_since(self.log_seq)
-                .last()
-                .map_or(self.log_seq, |entry| entry.seq);
+            self.log_seq = wtf_core::log_seq();
             match list || (!was_active && self.list_had_keys) {
                 true => self.commit_list_focus.focus(window),
                 false => self.focus.focus(window),
@@ -1190,9 +1188,7 @@ impl RepoView {
         self.history = 0;
         self.graph_error = None;
         // Older commands are skipped.
-        self.log_seq = wtf_core::log_since(self.log_seq)
-            .last()
-            .map_or(self.log_seq, |entry| entry.seq);
+        self.log_seq = wtf_core::log_seq();
         self.selected_nodes.clear();
         self.range = None;
         self.narrowed.clear();
