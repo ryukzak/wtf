@@ -1752,6 +1752,31 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_tracking_another_name_pushes_to_its_own() {
+        let fixture = forked();
+        let path = fixture.path();
+        fixture.git(".", &["init", "-q", "--bare", "remote.git"]);
+        fixture.git(
+            ".",
+            &["remote", "add", "origin", &format!("{path}/remote.git")],
+        );
+        crate::git::push(&path, None, &[]).unwrap();
+        // Made from master, it tracks master.
+        fixture.git(
+            ".",
+            &["switch", "-q", "-c", "topic", "--track", "origin/master"],
+        );
+        fixture.commit(".", "a.txt", "1\n2\n3\n4\n5\n", "c5");
+        crate::git::push(&path, None, &["--force-with-lease"]).unwrap();
+        let pushed = fixture.git("remote.git", &["rev-parse", "topic"]);
+        assert_eq!(pushed, fixture.git(".", &["rev-parse", "topic"]));
+        let master = fixture.git("remote.git", &["rev-parse", "master"]);
+        assert_ne!(master, pushed);
+        let upstream = fixture.git(".", &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+        assert_eq!(upstream.trim(), "origin/topic");
+    }
+
+    #[test]
     fn first_push_sets_the_upstream() {
         let fixture = forked();
         let path = fixture.path();

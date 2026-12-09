@@ -107,11 +107,21 @@ pub(crate) fn remote_within(
 pub fn push(path: &str, to: Option<&str>, options: &[&str]) -> Result<(), CoreError> {
     let mut args = vec!["push"];
     args.extend(options);
+    let branch = run(path, &["symbolic-ref", "--short", "HEAD"])?;
+    let branch = branch.trim();
     let upstream = run(path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).ok();
     let tracked = upstream
         .as_deref()
         .and_then(|upstream| upstream.trim().split_once('/'))
-        .map(|(remote, _)| remote.to_string());
+        .map(|(remote, name)| (remote.to_string(), name.to_string()));
+    // A branch tracking one of another name, as one made from main tracks
+    // main, goes to its own name and tracks that from then on: what it is
+    // called is where it is pushed.
+    let (tracked, renamed) = match tracked {
+        Some((remote, name)) if name == branch => (Some(remote), None),
+        Some((remote, _)) => (None, Some(remote)),
+        None => (None, None),
+    };
     match (to, &tracked) {
         (None, Some(_)) => return remote(path, &args),
         (Some(to), Some(tracked)) if to == tracked => return remote(path, &args),
@@ -122,8 +132,6 @@ pub fn push(path: &str, to: Option<&str>, options: &[&str]) -> Result<(), CoreEr
         }
         _ => {}
     }
-    let branch = run(path, &["symbolic-ref", "--short", "HEAD"])?;
-    let branch = branch.trim();
     let configured = |key: String| {
         run(path, &["config", "--get", &key])
             .ok()
@@ -132,6 +140,7 @@ pub fn push(path: &str, to: Option<&str>, options: &[&str]) -> Result<(), CoreEr
     };
     let to = to
         .map(str::to_string)
+        .or(renamed)
         .or_else(|| configured(format!("branch.{branch}.pushRemote")))
         .or_else(|| configured("remote.pushDefault".to_string()))
         .unwrap_or_else(|| "origin".to_string());
