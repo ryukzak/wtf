@@ -166,6 +166,7 @@ fn spawn_git<S: AsRef<OsStr>>(
 
     let started = Instant::now();
     let line = console::shell_line("git", args);
+    let id = console::started(dir, &line);
     // File names are paths, never patterns: `a*` names that one file.
     let mut command = Command::new("git");
     command
@@ -192,6 +193,7 @@ fn spawn_git<S: AsRef<OsStr>>(
             None => child.wait_with_output(),
         }
     });
+    console::finished(id);
     (line, started, output)
 }
 

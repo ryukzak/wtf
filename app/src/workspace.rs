@@ -61,11 +61,6 @@ pub struct Workspace {
     /// Whether the window was last set to hold still, so moves of the mouse
     /// need not tell macOS again.
     held_still: bool,
-    /// The options of the Pull (`false`) or Push (`true`) button, open.
-    sync_menu: Option<bool>,
-    /// A menu closed by the press that began a click, so the click on its
-    /// chevron does not open it again.
-    sync_menu_closed: Option<(bool, std::time::Instant)>,
     /// The list of every tab and its worktrees, open; and when a click
     /// outside it last closed it, so the click on its button does not open
     /// it again.
@@ -197,8 +192,6 @@ impl Workspace {
             tab_pressed: false,
             drop_at: None,
             held_still: false,
-            sync_menu: None,
-            sync_menu_closed: None,
             tabs_menu: false,
             tabs_menu_closed: None,
         };
@@ -559,22 +552,14 @@ impl Workspace {
         )
         .child(div().flex_1())
         .child({
-            let repo = self.tabs[self.active].read(cx).repo_path().is_some();
-            // Centred in the bar, whose tabs sit at its bottom; the picker
-            // first, so a longer name moves no other button.
+            // Centred in the bar, whose tabs sit at its bottom. Pull, Push
+            // and Submodules are in the side strip, by the terminal.
             div()
                 .h_full()
                 .flex()
                 .items_center()
                 .mr(px(8.))
                 .child(self.tabs_button(theme, window, cx))
-                .when(repo, |group| {
-                    group
-                        .child(self.sync_button(false, theme, cx))
-                        .child(self.sync_button(true, theme, cx))
-                        .child(self.fetch_button(theme, window, cx))
-                        .children(self.submodule_button(theme, window, cx))
-                })
         })
     }
 
@@ -608,337 +593,6 @@ impl Workspace {
                     .border_color(theme.separator),
             }
         })
-    }
-
-    /// Fetches every remote now, as the background fetches do; the graph
-    /// then marks branches whose remote is gone. It deletes nothing.
-    fn fetch_button(
-        &self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let view = self.tabs[self.active].read(cx);
-        let running = view.fetching();
-        let last = view
-            .fetched_at()
-            .map(|at| crate::repo_view::ago(at, crate::repo_view::now_seconds()));
-        crate::button::button("fetch-run", crate::button::Kind::Normal, theme)
-            .gap(px(4.))
-            .ml(px(6.))
-            .px(px(8.))
-            .when(running, |button| button.text_color(theme.secondary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    this.tab_pressed = true;
-                    set_window_movable(window, false);
-                }),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.sync_menu = None;
-                this.tabs[this.active].update(cx, |view, cx| view.fetch_now(cx));
-            }))
-            // ↻ is of the arrows of Pull and Push; while fetching, the
-            // working mark in its place keeps the button's size.
-            .child(match running {
-                true => crate::repo_view::working_mark(
-                    "fetch-working",
-                    crate::preferences::ui_size(),
-                    theme,
-                    window,
-                ),
-                false => div().child("↻").into_any_element(),
-            })
-            .tooltip(move |_, cx| {
-                let text = match &last {
-                    Some(age) => format!("Fetch all remotes · last {age}"),
-                    None => "Fetch all remotes".to_string(),
-                };
-                cx.new(|_| TabPreview(text)).into()
-            })
-    }
-
-    /// Initializes and updates the submodules, in a repository with any:
-    /// how many are not checked out as recorded shows on it.
-    fn submodule_button(
-        &self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        use wtf_core::SubmoduleSync;
-        let view = self.tabs[self.active].read(cx);
-        let states = view.submodule_states();
-        if states.is_empty() {
-            return None;
-        }
-        let running = view.updating_submodules();
-        let behind: Vec<String> = states
-            .iter()
-            .filter(|(_, state)| *state != SubmoduleSync::Current)
-            .map(|(path, state)| match state {
-                SubmoduleSync::Missing => format!("{path}: not checked out"),
-                SubmoduleSync::Moved => format!("{path}: at another commit"),
-                SubmoduleSync::Conflict => format!("{path}: in conflict"),
-                SubmoduleSync::Current => String::new(),
-            })
-            .collect();
-        let count = behind.len();
-        let total = states.len();
-        Some(
-            crate::button::button("submodules-run", crate::button::Kind::Normal, theme)
-                .gap(px(4.))
-                .ml(px(6.))
-                .px(px(8.))
-                .when(running, |button| button.text_color(theme.secondary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, _| {
-                        this.tab_pressed = true;
-                        set_window_movable(window, false);
-                    }),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.sync_menu = None;
-                    this.tabs[this.active].update(cx, |view, cx| view.update_submodules(cx));
-                }))
-                .child(match running {
-                    true => crate::repo_view::working_mark(
-                        "submodules-working",
-                        crate::preferences::ui_size(),
-                        theme,
-                        window,
-                    ),
-                    false => div().child("⧉").into_any_element(),
-                })
-                .when(count > 0 && !running, |button| {
-                    button.child(count.to_string())
-                })
-                .tooltip(move |_, cx| {
-                    let mut text = "git submodule update --init --recursive".to_string();
-                    match count {
-                        0 => text.push_str(&format!(
-                            "\n{} checked out as recorded",
-                            match total {
-                                1 => "The submodule is".to_string(),
-                                n => format!("All {n} submodules are"),
-                            }
-                        )),
-                        _ => {
-                            for line in &behind {
-                                text.push('\n');
-                                text.push_str(line);
-                            }
-                        }
-                    }
-                    cx.new(|_| TabPreview(text.clone())).into()
-                }),
-        )
-    }
-
-    /// The Pull or Push button: its main part runs the chosen option, its
-    /// chevron lists the options to choose from. Counts show what waits.
-    fn sync_button(&self, push: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.tabs[self.active].read(cx);
-        let (ahead, behind) = view.sync_counts();
-        let running = view.syncing() == Some(push);
-        let (arrow, count) = match push {
-            true => ("↑", ahead),
-            false => ("↓", behind),
-        };
-        let option = crate::preferences::sync_option(push, view.repo_path().unwrap_or_default());
-        let options = crate::sync::options(push);
-        let label = options
-            .get(option)
-            .map(|option| crate::sync::label(push, option))
-            .unwrap_or_default();
-        let open = self.sync_menu == Some(push);
-        let part = |id: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .h_full()
-                .cursor_pointer()
-                .hover(|part| part.bg(theme.foreground.opacity(0.08)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, _| {
-                        this.tab_pressed = true;
-                        set_window_movable(window, false);
-                    }),
-                )
-        };
-        div()
-            .flex()
-            .items_center()
-            .ml(px(6.))
-            .h(px(crate::button::HEIGHT))
-            // Two buttons in one, as the shared style draws a button.
-            .rounded(px(4.))
-            .bg(theme.foreground.opacity(0.1))
-            .overflow_hidden()
-            .child(
-                part(if push { "push-run" } else { "pull-run" })
-                    .gap(px(4.))
-                    .px(px(8.))
-                    .when(running, |part| part.text_color(theme.secondary))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.sync_menu = None;
-                        this.tabs[this.active]
-                            .update(cx, |view, cx| view.sync(push, option, window, cx));
-                    }))
-                    .child(arrow)
-                    .when(count > 0, |part| part.child(count.to_string()))
-                    .when(running, |part| part.child("…"))
-                    .tooltip(move |_, cx| cx.new(|_| TabPreview(format!("git {label}"))).into()),
-            )
-            .child(div().w(px(1.)).h_full().bg(theme.separator))
-            .child(
-                part(if push { "push-options" } else { "pull-options" })
-                    .px(px(5.))
-                    .when(open, |part| part.bg(theme.foreground.opacity(0.08)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let just_closed = this.sync_menu_closed.take().is_some_and(|(menu, at)| {
-                            menu == push && at.elapsed() < std::time::Duration::from_millis(500)
-                        });
-                        this.sync_menu = match (this.sync_menu, just_closed) {
-                            (Some(shown), _) if shown == push => None,
-                            (_, true) => None,
-                            _ => Some(push),
-                        };
-                        cx.notify();
-                    }))
-                    .child(crate::repo_view::chevron(
-                        true,
-                        theme.secondary,
-                        (crate::preferences::ui_size() * 0.75).round(),
-                    )),
-            )
-    }
-
-    /// The options of the open Pull or Push menu: each runs at once; the one
-    /// marked is what the button runs, as the project's settings choose.
-    fn sync_menu(
-        &self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let push = self.sync_menu?;
-        let options = crate::sync::options(push);
-        let repo = self.tabs[self.active]
-            .read(cx)
-            .repo_path()
-            .unwrap_or_default();
-        let chosen = crate::preferences::sync_option(push, repo);
-        let rows = options.iter().enumerate().map(|(k, option)| {
-            div()
-                .id(("sync-option", k))
-                .flex()
-                .items_center()
-                .gap(px(24.))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(|row| row.bg(theme.selection))
-                .when(k == chosen, |row| row.bg(theme.selection.opacity(0.5)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.sync_menu = None;
-                    this.tabs[this.active].update(cx, |view, cx| view.sync(push, k, window, cx));
-                }))
-                .child(div().flex_none().child(crate::sync::label(push, option)))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .italic()
-                        .text_color(theme.secondary)
-                        .child(option.about),
-                )
-        });
-        // With more than one remote, the Push menu picks where it goes.
-        let view = self.tabs[self.active].read(cx);
-        let remotes = match push {
-            true => view
-                .remotes()
-                .iter()
-                .map(|remote| remote.name.clone())
-                .collect(),
-            false => Vec::new(),
-        };
-        let target = view.push_remote();
-        let to = (remotes.len() > 1).then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .pt(px(4.))
-                .pb(px(6.))
-                .mb(px(2.))
-                .border_b_1()
-                .border_color(theme.separator)
-                .child(div().text_color(theme.secondary).child("Push to"))
-                .children(remotes.into_iter().map(|remote| {
-                    let picked = remote == target;
-                    div()
-                        .id(SharedString::from(format!("push-to-{remote}")))
-                        .px(px(8.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(match picked {
-                            true => theme.accent,
-                            false => theme.separator,
-                        })
-                        .when(picked, |chip| chip.bg(theme.selection))
-                        .cursor_pointer()
-                        .hover(|chip| chip.bg(theme.selection))
-                        .child(remote.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let remote = remote.clone();
-                            this.tabs[this.active]
-                                .update(cx, |view, cx| view.set_push_remote(remote, cx));
-                        }))
-                }))
-        });
-        let width = f32::from(window.viewport_size().width);
-        let panel = div()
-            .id("sync-menu")
-            .occlude()
-            .flex()
-            .flex_col()
-            .p(px(4.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.background)
-            .shadow_lg()
-            .text_sm()
-            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                this.sync_menu = None;
-                this.sync_menu_closed = Some((push, std::time::Instant::now()));
-                cx.notify();
-            }))
-            .children(to)
-            .children(rows);
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .anchor(gpui::Corner::TopRight)
-                    .position(point(px(width - 8.), px(TAB_BAR_HEIGHT)))
-                    .child(panel),
-            )
-            .with_priority(3)
-            .into_any_element(),
-        )
     }
 }
 
@@ -1472,14 +1126,13 @@ impl Render for Workspace {
                     return;
                 }
                 let tabs_menu = std::mem::take(&mut this.tabs_menu);
-                if this.sync_menu.take().is_some() || tabs_menu {
+                if tabs_menu {
                     cx.stop_propagation();
                     cx.notify();
                 }
             }))
             .child(self.tab_bar(&theme, window, cx))
             .child(div().flex_1().min_h_0().child(active))
-            .children(self.sync_menu(&theme, window, cx))
     }
 }
 

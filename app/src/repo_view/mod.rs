@@ -44,6 +44,7 @@ mod previews;
 mod search;
 mod stack;
 mod staging;
+mod sync_strip;
 mod text_select;
 mod time;
 mod trees;
@@ -341,8 +342,9 @@ struct CommitDraft {
 struct Remotes {
     /// A fetch of the remotes under way.
     fetch_task: Option<Task<()>>,
-    /// A pull or push under way: whether it is a push, and its task.
-    sync_task: Option<(bool, Task<()>)>,
+    /// A pull or push under way: whether it is a push, its git arguments,
+    /// when it started, and its task.
+    sync_task: Option<(bool, &'static [&'static str], std::time::Instant, Task<()>)>,
     /// The remote picked in the Push menu; `None` for where the branch
     /// tracks.
     push_remote: Option<String>,
@@ -353,7 +355,7 @@ struct Remotes {
     submodule_states: Vec<(String, wtf_core::SubmoduleSync)>,
     /// `git submodule update --init --recursive` under way: for one
     /// submodule, by its path, or every one with `None`.
-    submodule_task: Option<(Option<String>, Task<()>)>,
+    submodule_task: Option<(Option<String>, std::time::Instant, Task<()>)>,
     /// A fetch or prune of one remote under way, by its name, or of every
     /// remote with `None`; and its task.
     remote_task: Option<(Option<String>, Task<()>)>,
@@ -721,8 +723,9 @@ pub struct RepoView {
     keep_place: bool,
     /// The selection being made stands in for a saved one still to come.
     fallback: bool,
-    /// A notice at the foot of the window, and its timer.
-    notice: Option<String>,
+    /// How a job ended, beside the strip's button that started it, and
+    /// its timer.
+    notice: Option<(String, overlays::Anchor)>,
     notice_task: Option<Task<()>>,
     /// The commit box: what is typed in it and the model's part in it.
     draft: CommitDraft,
@@ -827,6 +830,14 @@ pub struct RepoView {
     /// When files, commits or checkouts last changed in the repository.
     changed_at: Option<std::time::Instant>,
     remotes: Remotes,
+    /// The Pull (`false`) or Push (`true`) options menu open in the strip,
+    /// and which closed last and when, so the click that closed it by
+    /// leaving does not open it again.
+    sync_menu: Option<bool>,
+    sync_menu_closed: Option<(bool, std::time::Instant)>,
+    /// Redraws the activity panel while a pull, push, fetch or submodule
+    /// update runs, for its time and moving bar.
+    activity_tick: Option<Task<()>>,
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
 }
@@ -1018,6 +1029,9 @@ impl RepoView {
             activity_task: None,
             changed_at: None,
             remotes: Remotes::default(),
+            activity_tick: None,
+            sync_menu: None,
+            sync_menu_closed: None,
             commits_task: None,
             files_task: None,
         }
@@ -1318,21 +1332,6 @@ impl RepoView {
         cx.notify();
     }
 
-    /// Fetches now, as the background fetches do: the graph then marks
-    /// branches whose remote is gone. Nothing is deleted.
-    pub fn fetch_now(&mut self, cx: &mut Context<Self>) {
-        self.fetch(false, cx);
-    }
-
-    pub fn fetching(&self) -> bool {
-        self.remotes.fetch_task.is_some()
-    }
-
-    /// When the remotes were last fetched, for the Fetch button's tooltip.
-    pub fn fetched_at(&self) -> Option<i64> {
-        self.remotes.fetched_at
-    }
-
     /// Runs a Pull or Push option in the worktree commands run in, then
     /// rebuilds the graph to show what moved.
     pub fn sync(&mut self, push: bool, option: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1358,16 +1357,50 @@ impl RepoView {
             return;
         }
         let to = self.remotes.push_remote.clone();
+        let started = std::time::Instant::now();
         let run = cx.background_executor().spawn(async move {
             match push {
-                true => wtf_core::push(&path, to.as_deref(), args),
-                false => wtf_core::pull(&path, args),
+                true => wtf_core::push(&path, to.as_deref(), args).map(|()| None),
+                // How many commits came: the upstream as it moved.
+                false => {
+                    let before = wtf_core::resolve(&path, "@{upstream}");
+                    wtf_core::pull(&path, args)?;
+                    let after = wtf_core::resolve(&path, "@{upstream}");
+                    Ok(match (before, after) {
+                        (Some(before), Some(after)) => {
+                            Some(wtf_core::commits_between(&path, &before, &after))
+                        }
+                        _ => None,
+                    })
+                }
             }
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
             this.update_in(cx, |this, window, cx| {
                 this.remotes.sync_task = None;
+                let took = overlays::took(started);
+                let (done, failed) = overlays::sync_words(push, args);
+                let text = match &result {
+                    Ok(Some(0)) => format!("{done}: already up to date"),
+                    Ok(Some(n)) => {
+                        format!("{done} {n} commit{}{took}", if *n == 1 { "" } else { "s" })
+                    }
+                    Ok(None) => format!("{done}{took}"),
+                    Err(_) => format!("{failed}{took}"),
+                };
+                this.announce_job(
+                    format!("{} {text}", if result.is_ok() { "✓" } else { "✗" }),
+                    result.is_ok(),
+                    cx,
+                );
+                if result.is_ok() {
+                    let anchor = match push {
+                        true => overlays::Anchor::Push,
+                        false => overlays::Anchor::Pull,
+                    };
+                    this.show_notice(text, anchor, cx);
+                }
                 // A pull fetches its remote on the way: the next background
                 // fetch waits from now.
                 if !push {
@@ -1378,14 +1411,17 @@ impl RepoView {
                     // The user asked for it, so a failure shows in the review
                     // area, as Git said it.
                     Err(error) => this.error_message = Some(error),
-                    Ok(()) => {}
+                    Ok(_) => {}
                 }
                 this.start_refresh(cx);
                 cx.notify();
             })
             .ok();
         });
-        self.remotes.sync_task = Some((push, task));
+        self.remotes.sync_task = Some((push, args, started, task));
+        let (doing, _) = overlays::sync_doing(push, args);
+        self.announce_job(format!("▸ {doing}"), true, cx);
+        self.tick_activities(cx);
         cx.notify();
     }
 
@@ -1419,22 +1455,12 @@ impl RepoView {
         .detach();
     }
 
-    /// The submodules of the worktree commands run in, each with whether
-    /// it is checked out as recorded.
-    pub fn submodule_states(&self) -> &[(String, wtf_core::SubmoduleSync)] {
-        &self.remotes.submodule_states
-    }
-
-    pub fn updating_submodules(&self) -> bool {
-        self.remotes.submodule_task.is_some()
-    }
-
     /// Whether the submodule at `path` is being updated, alone or with
     /// every other.
     pub(super) fn updating_submodule(&self, path: &str) -> bool {
         matches!(
             &self.remotes.submodule_task,
-            Some((only, _)) if only.as_deref().is_none_or(|only| only == path)
+            Some((only, ..)) if only.as_deref().is_none_or(|only| only == path)
         )
     }
 
@@ -1463,6 +1489,7 @@ impl RepoView {
             return;
         };
         let paths: Vec<String> = only.iter().cloned().collect();
+        let started = std::time::Instant::now();
         let run = cx
             .background_executor()
             .spawn(async move { wtf_core::update_submodules(&path, &paths) });
@@ -1470,6 +1497,12 @@ impl RepoView {
             let result = run.await;
             this.update(cx, |this, cx| {
                 this.remotes.submodule_task = None;
+                let took = overlays::took(started);
+                let (text, ok) = match &result {
+                    Ok(()) => (format!("✓ Updated submodules{took}"), true),
+                    Err(_) => (format!("✗ Submodule update failed{took}"), false),
+                };
+                this.announce_job(text, ok, cx);
                 // Asked for, a failure shows in the review area, as Git
                 // said it.
                 if let Err(error) = result {
@@ -1480,7 +1513,9 @@ impl RepoView {
             })
             .ok();
         });
-        self.remotes.submodule_task = Some((only, task));
+        self.remotes.submodule_task = Some((only, started, task));
+        self.announce_job("▸ Updating submodules".to_string(), true, cx);
+        self.tick_activities(cx);
         cx.notify();
     }
 
@@ -1667,11 +1702,6 @@ impl RepoView {
     pub fn set_push_remote(&mut self, remote: String, cx: &mut Context<Self>) {
         self.remotes.push_remote = Some(remote);
         cx.notify();
-    }
-
-    /// A pull (`false`) or push (`true`) under way.
-    pub fn syncing(&self) -> Option<bool> {
-        self.remotes.sync_task.as_ref().map(|(push, _)| *push)
     }
 
     /// The branch checked out where commands run.
@@ -3631,25 +3661,34 @@ impl RepoView {
             .child(div().w(px(16.)).h(px(1.)).bg(theme.separator))
             .child(self.view_toggles(theme, window, cx))
             .child(div().flex_1())
+            .when(self.repo_path.is_some(), |strip| {
+                strip
+                    .child(self.submodule_group(theme, cx))
+                    .child(self.sync_group(theme, cx))
+            })
             .child(
-                strip_group(theme).mb(px(STRIP_GAP)).child(
-                    strip_option("Terminal", self.console_open(cx), theme)
-                        .gap(px(2.))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
-                        )
-                        .child(vertical_label("Terminal", theme.foreground, window))
-                        // At the foot, towards the terminal: down closes
-                        // it, up opens it.
-                        .child(stroke_icon(
-                            match self.console_open(cx) {
-                                true => "M3.5 6 L8 10.5 L12.5 6",
-                                false => "M3.5 10 L8 5.5 L12.5 10",
-                            },
-                            theme.secondary,
-                            10.,
-                        )),
-                ),
+                strip_group(theme)
+                    .mb(px(STRIP_GAP))
+                    .relative()
+                    .children(self.activity_card(overlays::Anchor::Terminal, theme, cx))
+                    .child(
+                        strip_option("Terminal", self.console_open(cx), theme)
+                            .gap(px(2.))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
+                            )
+                            .child(vertical_label("Terminal", theme.foreground, window))
+                            // At the foot, towards the terminal: down closes
+                            // it, up opens it.
+                            .child(stroke_icon(
+                                match self.console_open(cx) {
+                                    true => "M3.5 6 L8 10.5 L12.5 6",
+                                    false => "M3.5 10 L8 5.5 L12.5 10",
+                                },
+                                theme.secondary,
+                                10.,
+                            )),
+                    ),
             )
             .into_any_element()
     }
@@ -3824,10 +3863,13 @@ impl Render for RepoView {
                 let keystroke = &event.keystroke;
                 // Esc closes an open menu.
                 if keystroke.key == "escape"
-                    && (this.context_menu.is_some() || this.dropdown.is_some())
+                    && (this.context_menu.is_some()
+                        || this.dropdown.is_some()
+                        || this.sync_menu.is_some())
                 {
                     this.context_menu = None;
                     this.dropdown = None;
+                    this.sync_menu = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -4062,8 +4104,6 @@ impl Render for RepoView {
                 )
             })
             .children(self.context_menu_view(&theme, window, cx))
-            .children(self.notice_view(&theme, cx))
-            .children(self.removals_view(&theme))
             .children(self.toast_view(&theme, cx))
             .children(self.dropdown_view(&theme, cx))
             .children(self.prompt_view(&theme, window, cx))

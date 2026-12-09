@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use attention::{Attention, Scope};
 pub use channels::{add_channel, channel_patterns, glob, is_channel, remove_channel};
-pub use console::{CommandKind, LogEntry, log_seq, log_since};
+pub use console::{CommandKind, LogEntry, Running, log_seq, log_since, running};
 pub use git::{
     activity, changed_files, commit, discard, discard_lines, head_message, push, range_commits,
     reword, stage, stage_lines, stash_files, switch, unstage, worktree_status,
@@ -407,6 +407,24 @@ pub fn fetch(repo: &str, prune: bool, background: bool) -> Result<(), CoreError>
         true => console::as_refresh(|| git::fetch(repo, prune)),
         false => git::fetch(repo, prune),
     }
+}
+
+/// A revision's commit in `path`, as `rev-parse` names it; asked
+/// quietly, so it is not logged.
+pub fn resolve(path: &str, revision: &str) -> Option<String> {
+    console::as_refresh(|| git::run(path, &["rev-parse", "--verify", "--quiet", revision]))
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// How many commits `to` has that `from` hasn't, asked quietly.
+pub fn commits_between(path: &str, from: &str, to: &str) -> usize {
+    let range = format!("{from}..{to}");
+    console::as_refresh(|| git::run(path, &["rev-list", "--count", &range]))
+        .ok()
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// Runs a pull or fetch, such as `["pull", "--rebase"]`, in a worktree.
