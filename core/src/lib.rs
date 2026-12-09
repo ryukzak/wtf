@@ -427,6 +427,18 @@ pub fn commits_between(path: &str, from: &str, to: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Brings local branch `name`, checked out nowhere, up to the remote
+/// branch it tracks, `upstream` such as `origin/main`: fetches that one
+/// straight into it, which git does only as a fast-forward, so a branch
+/// with commits of its own is refused, not rewritten.
+pub fn fast_forward(repo: &str, name: &str, upstream: &str) -> Result<(), CoreError> {
+    let Some((remote, branch)) = upstream.split_once('/') else {
+        return Err(CoreError::new(format!("{upstream} is not a remote branch")));
+    };
+    let refspec = format!("refs/heads/{branch}:refs/heads/{name}");
+    git::remote(repo, &["fetch", remote, &refspec])
+}
+
 /// Runs a pull or fetch, such as `["pull", "--rebase"]`, in a worktree.
 pub fn pull(path: &str, args: &[&str]) -> Result<(), CoreError> {
     git::remote(path, args)

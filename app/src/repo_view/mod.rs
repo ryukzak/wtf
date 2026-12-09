@@ -835,6 +835,9 @@ pub struct RepoView {
     /// leaving does not open it again.
     sync_menu: Option<bool>,
     sync_menu_closed: Option<(bool, std::time::Instant)>,
+    /// A branch checked out nowhere being brought up to where it tracks:
+    /// its name, when it started, and its task.
+    branch_pull: Option<(String, std::time::Instant, Task<()>)>,
     /// Redraws the activity panel while a pull, push, fetch or submodule
     /// update runs, for its time and moving bar.
     activity_tick: Option<Task<()>>,
@@ -1030,6 +1033,7 @@ impl RepoView {
             changed_at: None,
             remotes: Remotes::default(),
             activity_tick: None,
+            branch_pull: None,
             sync_menu: None,
             sync_menu_closed: None,
             commits_task: None,
@@ -1471,6 +1475,68 @@ impl RepoView {
             .submodule_states
             .iter()
             .any(|(at, state)| at == path && *state != wtf_core::SubmoduleSync::Current)
+    }
+
+    /// Fast-forwards `name`, a branch checked out nowhere, to `upstream`,
+    /// the remote branch it tracks, fetching it fresh; then reads the
+    /// graph again. One at a time.
+    pub(super) fn pull_branch(&mut self, name: String, upstream: String, cx: &mut Context<Self>) {
+        let Some(repo) = self
+            .repo_path
+            .clone()
+            .filter(|_| self.branch_pull.is_none())
+        else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let run = cx.background_executor().spawn({
+            let name = name.clone();
+            async move {
+                let before = wtf_core::resolve(&repo, &name);
+                wtf_core::fast_forward(&repo, &name, &upstream)?;
+                let after = wtf_core::resolve(&repo, &name);
+                Ok::<_, wtf_core::CoreError>(match (before, after) {
+                    (Some(before), Some(after)) => {
+                        wtf_core::commits_between(&repo, &before, &after)
+                    }
+                    _ => 0,
+                })
+            }
+        });
+        let task = cx.spawn({
+            let name = name.clone();
+            async move |this, cx| {
+                let result = run.await;
+                this.update(cx, |this, cx| {
+                    this.branch_pull = None;
+                    let took = overlays::took(started);
+                    match result {
+                        Ok(count) => {
+                            let text = match count {
+                                0 => format!("{name}: already up to date"),
+                                n => format!(
+                                    "Pulled {n} commit{} into {name}{took}",
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                            };
+                            this.announce_job(format!("✓ {text}"), true, cx);
+                            this.show_notice(text, overlays::Anchor::Pull, cx);
+                        }
+                        Err(error) => {
+                            this.announce_job(format!("✗ Pulling {name} failed{took}"), false, cx);
+                            this.error_message = Some(message(error));
+                        }
+                    }
+                    this.start_refresh(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.announce_job(format!("▸ Pulling {name}"), true, cx);
+        self.branch_pull = Some((name, started, task));
+        self.tick_activities(cx);
+        cx.notify();
     }
 
     /// Initializes and checks out every submodule, and theirs, at the

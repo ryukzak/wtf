@@ -9,6 +9,9 @@ pub enum Target {
         /// When nothing but the main branch grows from it: whether that has
         /// merged it.
         leaf: Option<bool>,
+        /// Checked out nowhere, the remote branch it tracks, such as
+        /// `origin/main`, and how many commits that has it lacks.
+        upstream: Option<(String, u32)>,
     },
     Worktree {
         path: String,
@@ -131,6 +134,8 @@ pub enum Command {
     RemoveWorktreeAndBranch,
     DeleteRemote,
     DeleteTag,
+    /// Fast-forwards a branch checked out nowhere to the one it tracks.
+    PullBranch,
     /// Hides the branch from attention.
     Hide,
     /// Pins a branch attention leaves out.
@@ -515,8 +520,24 @@ pub fn commands(
             }));
             items
         }
-        Target::Branch { name, commit, leaf } => {
-            let mut actions = switches(true);
+        Target::Branch {
+            name,
+            commit,
+            leaf,
+            upstream,
+        } => {
+            let mut actions = Vec::new();
+            // Brought up to where it tracks, without checking it out.
+            if let Some((upstream, behind)) = upstream {
+                actions.push(text(
+                    Command::PullBranch,
+                    match behind {
+                        0 => format!("Pull from {upstream}"),
+                        n => format!("Pull {n} from {upstream}"),
+                    },
+                ));
+            }
+            actions.extend(switches(true));
             actions.extend(rebase_here(name));
             actions.extend(merge_here(name));
             let mut removal = Vec::new();
@@ -970,18 +991,21 @@ mod tests {
             name: "master".to_string(),
             commit: "abc".to_string(),
             leaf: None,
+            upstream: None,
         };
         assert_eq!(labels(&main), ["Copy Name", "Copy SHA", "Copy Short SHA"]);
         let feature = Target::Branch {
             name: "feature".to_string(),
             commit: "abc".to_string(),
             leaf: None,
+            upstream: None,
         };
         assert!(has(&labels(&feature), "Hide"));
         let unmerged = Target::Branch {
             name: "try".to_string(),
             commit: "abc".to_string(),
             leaf: Some(false),
+            upstream: None,
         };
         assert!(has(&labels(&unmerged), "Delete with Commits…"));
         let left_out: Vec<String> = commands(&feature, "master", None, &[], false, false, &[], &[])
@@ -1068,6 +1092,7 @@ mod tests {
             name: "fix".to_string(),
             commit: "abc".to_string(),
             leaf: None,
+            upstream: None,
         };
         // The current worktree first; one with the branch already selects it.
         let mut wtf = Place::new("wtf", true, false);

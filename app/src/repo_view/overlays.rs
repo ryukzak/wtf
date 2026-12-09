@@ -540,6 +540,16 @@ impl RepoView {
                     self.show_prompt(PromptKind::OpenWith(path), last, window);
                 }
             }
+            Command::PullBranch => {
+                if let Target::Branch {
+                    name,
+                    upstream: Some((upstream, _)),
+                    ..
+                } = &target
+                {
+                    self.pull_branch(name.clone(), upstream.clone(), cx);
+                }
+            }
             Command::Rename => {
                 if let Some(name) = name {
                     self.show_prompt(PromptKind::Rename(name.clone()), name, window);
@@ -1079,7 +1089,9 @@ impl RepoView {
 
     /// Whether a pull, push or submodule update runs.
     fn timed_jobs(&self) -> bool {
-        self.remotes.sync_task.is_some() || self.remotes.submodule_task.is_some()
+        self.remotes.sync_task.is_some()
+            || self.remotes.submodule_task.is_some()
+            || self.branch_pull.is_some()
     }
 
     /// Redraws the activity panel often while a job of unknown length
@@ -1127,6 +1139,15 @@ impl RepoView {
                 },
                 what: doing.to_string(),
                 command: running_in(worktree.as_deref(), subcommands),
+                started: *started,
+                gone: None,
+            });
+        }
+        if let Some((name, started, _)) = &self.branch_pull {
+            rows.push(ActivityRow {
+                anchor: Anchor::Pull,
+                what: format!("Pulling {name}"),
+                command: running_in(self.repo_path.as_deref(), &["fetch"]),
                 started: *started,
                 gone: None,
             });

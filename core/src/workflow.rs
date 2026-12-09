@@ -1752,6 +1752,42 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_checked_out_nowhere_pulls_as_a_fast_forward() {
+        let fixture = forked();
+        let path = fixture.path();
+        // Inside .git, so no commit takes it in.
+        fixture.git(".", &["init", "-q", "--bare", ".git/remote.git"]);
+        fixture.git(
+            ".",
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("{path}/.git/remote.git"),
+            ],
+        );
+        crate::git::push(&path, None, &[]).unwrap();
+        // `old` tracks master from before its last commit.
+        fixture.git(".", &["branch", "old", "HEAD~1"]);
+        fixture.git(
+            ".",
+            &["branch", "-q", "--set-upstream-to", "origin/master", "old"],
+        );
+        crate::fast_forward(&path, "old", "origin/master").unwrap();
+        let old = fixture.git(".", &["rev-parse", "old"]);
+        assert_eq!(old, fixture.git(".", &["rev-parse", "master"]));
+        // With a commit of its own, it is refused and stays where it was.
+        fixture.git(".", &["switch", "-q", "old"]);
+        fixture.commit(".", "b.txt", "own\n", "own");
+        fixture.git(".", &["switch", "-q", "master"]);
+        fixture.commit(".", "a.txt", "1\n2\n3\n4\n5\n", "c5");
+        crate::git::push(&path, None, &[]).unwrap();
+        let own = fixture.git(".", &["rev-parse", "old"]);
+        assert!(crate::fast_forward(&path, "old", "origin/master").is_err());
+        assert_eq!(fixture.git(".", &["rev-parse", "old"]), own);
+    }
+
+    #[test]
     fn a_branch_tracking_another_name_pushes_to_its_own() {
         let fixture = forked();
         let path = fixture.path();

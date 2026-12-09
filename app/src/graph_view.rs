@@ -119,10 +119,16 @@ fn branch_target(graph: &WorkflowGraph, name: &str, commit: String) -> Target {
         .nodes
         .iter()
         .position(|node| node.kind != NodeKind::Uncommitted && node.refs.iter().any(|r| r == name));
+    let upstream = graph
+        .branches
+        .iter()
+        .find(|branch| branch.name == name && !branch.remote && !branch.worktree)
+        .and_then(|branch| Some((branch.upstream.clone()?, branch.behind)));
     Target::Branch {
         name: name.to_string(),
         commit,
         leaf: node.and_then(|node| grows_alone(graph, node, node)),
+        upstream,
     }
 }
 
