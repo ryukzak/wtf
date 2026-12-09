@@ -163,7 +163,15 @@ impl RepoView {
                 StackItem::Note(_) if after_header.is_some() => {}
                 StackItem::Header(file) if previewed(file) => {
                     items.push(StackItem::Header(file));
-                    let count = self.preview_row_count(file);
+                    // Folded, the header alone shows, as for any file.
+                    let folded = self
+                        .files
+                        .get(file)
+                        .is_some_and(|file| self.is_folded(file.path()));
+                    let count = match folded {
+                        true => 0,
+                        false => self.preview_row_count(file),
+                    };
                     items.extend((0..count).map(|line| StackItem::Preview(file, line)));
                     after_header = Some(file);
                     continue;
@@ -957,14 +965,9 @@ impl RepoView {
                     .font_family(crate::preferences::ui_font())
                     .text_size(px(crate::preferences::code_size() * 1.1))
                     .cursor_pointer()
-                    // A click folds it; a double click opens the file and
-                    // leaves the fold as it was.
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.toggle_fold(index, cx);
-                        if event.click_count() == 2 {
-                            this.open_file(index, cx);
-                        }
-                    }))
+                    // Each click folds or unfolds it, quick ones too; only a
+                    // double click on the file's name opens it.
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(index, cx)))
                     .on_mouse_down(MouseButton::Right, this_file_menu(index, cx))
                     .child(chevron(!folded, theme.secondary, preferences::code_size()))
                     .child(
@@ -983,9 +986,19 @@ impl RepoView {
                             .filter(|_| old_name(file).is_some())
                             .map(|old| div().text_color(theme.secondary).child(format!("{old} →"))),
                     )
+                    // Its name: a click folds, as anywhere on the header; a
+                    // double click opens the file, leaving the fold as it was.
                     .child(
                         div()
+                            .id(("file-name", index))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_fold(index, cx);
+                                if event.click_count() == 2 {
+                                    this.open_file(index, cx);
+                                }
+                            }))
                             .child(file.path().to_string()),
                     )
                     .when(
