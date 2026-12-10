@@ -87,6 +87,9 @@ struct ActivityRow {
 /// How wide a removal's progress bar is.
 const REMOVAL_BAR: f32 = 280.;
 
+/// How wide an activity card grows for its notice before it wraps.
+const NOTICE_WIDTH: f32 = 460.;
+
 /// How often the cards redraw while a job runs, for its time; the moving
 /// bars animate on their own, with every frame.
 const ACTIVITY_TICK: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1152,13 +1155,10 @@ impl RepoView {
                 gone: None,
             });
         }
-        if let Some((only, started, _)) = &self.remotes.submodule_task {
+        if let Some((job, started, _)) = &self.remotes.submodule_task {
             rows.push(ActivityRow {
                 anchor: Anchor::Submodules,
-                what: match only {
-                    Some(path) => format!("Updating submodule {}", folder(path)),
-                    None => "Updating submodules".to_string(),
-                },
+                what: super::submodule_words(job).0,
                 command: running_in(worktree.as_deref(), &["submodule"]),
                 started: *started,
                 gone: None,
@@ -1215,7 +1215,7 @@ impl RepoView {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(div().flex_1().child(text.clone()))
+                    .child(div().flex_1().min_w_0().child(text.clone()))
                     .child(
                         div()
                             .id("notice-close")
@@ -1304,7 +1304,10 @@ impl RepoView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .w(px(REMOVAL_BAR + 28.))
+            // As wide as its bars, wider for a long notice, wrapping past
+            // that.
+            .min_w(px(REMOVAL_BAR + 28.))
+            .max_w(px(NOTICE_WIDTH))
             .px(px(14.))
             .py(px(10.))
             .rounded(px(8.))

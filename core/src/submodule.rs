@@ -98,17 +98,72 @@ pub enum SubmoduleSync {
 /// whether it matches what the worktree records. None, without running git,
 /// in a worktree without `.gitmodules`.
 pub fn submodule_states(path: &str) -> Vec<(String, SubmoduleSync)> {
+    submodules(path)
+        .into_iter()
+        .map(|submodule| (submodule.path, submodule.state))
+        .collect()
+}
+
+/// A submodule of a worktree, as its menu lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submodule {
+    /// Its path in the worktree.
+    pub path: String,
+    pub state: SubmoduleSync,
+    /// The commit checked out in it; the one recorded when it is not
+    /// checked out.
+    pub commit: String,
+    /// What `git describe` calls the commit checked out: a tag, a branch.
+    pub name: Option<String>,
+    /// The commit the worktree's index records for it.
+    pub recorded: Option<String>,
+}
+
+/// The submodules of the worktree at `path`, in `.gitmodules` order, with
+/// what each has checked out and what is recorded for it. None, without
+/// running git, in a worktree without `.gitmodules`.
+pub fn submodules(path: &str) -> Vec<Submodule> {
     if !Path::new(path).join(".gitmodules").exists() {
         return Vec::new();
     }
-    let status =
-        crate::console::as_refresh(|| git::run(path, &["submodule", "status"])).unwrap_or_default();
-    status.lines().filter_map(parse_status_line).collect()
+    let quiet = |args: &[&str]| crate::console::as_refresh(|| git::run(path, args));
+    let status = quiet(&["submodule", "status"]).unwrap_or_default();
+    // Gitlinks in the index: `160000 <commit> <stage>\t<path>`.
+    let index = quiet(&["ls-files", "--stage"]).unwrap_or_default();
+    let recorded: Vec<(&str, &str)> = index
+        .lines()
+        .filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            let mut meta = meta.split(' ');
+            (meta.next()? == GITLINK_MODE).then_some(())?;
+            Some((path, meta.next()?))
+        })
+        .collect();
+    status
+        .lines()
+        .filter_map(parse_status)
+        .map(|mut submodule| {
+            submodule.recorded = recorded
+                .iter()
+                .find(|(at, _)| *at == submodule.path)
+                .map(|(_, commit)| commit.to_string());
+            submodule
+        })
+        .collect()
+}
+
+/// The mode git gives a submodule's entry in a tree or the index.
+const GITLINK_MODE: &str = "160000";
+
+/// A line of `git submodule status`, with its path and state.
+#[cfg(test)]
+fn parse_status_line(line: &str) -> Option<(String, SubmoduleSync)> {
+    parse_status(line).map(|submodule| (submodule.path, submodule.state))
 }
 
 /// A line of `git submodule status`: a mark, the commit, the path and,
 /// after it, a name in brackets.
-fn parse_status_line(line: &str) -> Option<(String, SubmoduleSync)> {
+fn parse_status(line: &str) -> Option<Submodule> {
     let mut chars = line.chars();
     let state = match chars.next()? {
         ' ' => SubmoduleSync::Current,
@@ -118,13 +173,71 @@ fn parse_status_line(line: &str) -> Option<(String, SubmoduleSync)> {
         _ => return None,
     };
     let rest = chars.as_str();
-    let (_, rest) = rest.split_once(' ')?;
+    let (commit, rest) = rest.split_once(' ')?;
     // A path may hold spaces; the name after it is in brackets.
-    let path = match rest.rfind(" (") {
-        Some(at) if rest.ends_with(')') => &rest[..at],
-        _ => rest,
+    let (path, name) = match rest.rfind(" (") {
+        Some(at) if rest.ends_with(')') => (&rest[..at], Some(&rest[at + 2..rest.len() - 1])),
+        _ => (rest, None),
     };
-    Some((path.to_string(), state))
+    Some(Submodule {
+        path: path.to_string(),
+        state,
+        commit: commit.to_string(),
+        name: name.map(str::to_string),
+        recorded: None,
+    })
+}
+
+/// Moves every submodule, and theirs, to the tip of the branch it follows
+/// on its remote, and stages the new pointers: `git submodule update
+/// --init --recursive --remote`, then `git add` of each.
+pub fn update_submodules_to_tips(path: &str) -> Result<(), crate::CoreError> {
+    git::remote(
+        path,
+        &["submodule", "update", "--init", "--recursive", "--remote"],
+    )?;
+    let paths: Vec<String> = submodules(path).into_iter().map(|s| s.path).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git::run(path, &args).map(|_| ())
+}
+
+/// Copies each submodule's url from `.gitmodules` into the repository's
+/// config, and theirs: `git submodule sync --recursive`.
+pub fn sync_submodule_urls(path: &str) -> Result<(), crate::CoreError> {
+    git::run(path, &["submodule", "sync", "--recursive"]).map(|_| ())
+}
+
+/// Fetches every branch and tag of the submodule at `submodule`, then
+/// checks it out at the commit recorded.
+pub fn fetch_submodule(path: &str, submodule: &str) -> Result<(), crate::CoreError> {
+    let dir = Path::new(path).join(submodule);
+    if dir.join(".git").exists() {
+        git::remote(&dir.to_string_lossy(), &["fetch", "--all", "--tags"])?;
+    }
+    update_submodules(path, &[submodule.to_string()])
+}
+
+/// Records the commit checked out in the submodule at `submodule` as the
+/// one the worktree's next commit has: `git add` of it.
+pub fn record_submodule(path: &str, submodule: &str) -> Result<(), crate::CoreError> {
+    git::run(path, &["add", "--", submodule]).map(|_| ())
+}
+
+/// Which submodule an update failed on, from what git said, and whether
+/// it was because its remote does not have the commit recorded.
+pub fn submodule_failure(error: &str) -> Option<(String, bool)> {
+    let path = error
+        .split("submodule path '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())?;
+    let missing = error.contains("not our ref")
+        || error.contains("did not contain")
+        || error.contains("upload-pack: not our ref");
+    Some((path.to_string(), missing))
 }
 
 /// Initializes and checks out the submodules at `only`, or every one with
@@ -323,6 +436,25 @@ mod status_tests {
             Some(("d".into(), SubmoduleSync::Conflict))
         );
         assert_eq!(line(""), None);
+        let full = parse_status("+13a5071 box/sof-test (3.0.0-ballot-44-g13a5071)").unwrap();
+        assert_eq!(full.commit, "13a5071");
+        assert_eq!(full.name.as_deref(), Some("3.0.0-ballot-44-g13a5071"));
+    }
+
+    #[test]
+    fn names_the_submodule_an_update_failed_on() {
+        let error = "fatal: remote error: upload-pack: not our ref 7969489\n\
+            fatal: Fetched in submodule path 'box/sof-test', but it did not contain 7969489. \
+            Direct fetching of that commit failed.";
+        assert_eq!(
+            submodule_failure(error),
+            Some(("box/sof-test".to_string(), true))
+        );
+        assert_eq!(
+            submodule_failure("fatal: clone of 'x' into submodule path 'lib' failed"),
+            Some(("lib".to_string(), false))
+        );
+        assert_eq!(submodule_failure("fatal: something else"), None);
     }
 
     #[test]
@@ -368,8 +500,19 @@ mod status_tests {
             submodule_states(&path),
             vec![("lib".to_string(), SubmoduleSync::Moved)]
         );
+        let listed = submodules(&path);
+        assert_eq!(listed[0].recorded.as_deref().map(str::len), Some(40));
+        assert_ne!(
+            listed[0].recorded.as_deref(),
+            Some(listed[0].commit.as_str())
+        );
         update_submodules(&path, &["lib".to_string()]).unwrap();
         assert!(!lib.join("b.txt").exists());
+        let listed = submodules(&path);
+        assert_eq!(
+            listed[0].recorded.as_deref(),
+            Some(listed[0].commit.as_str())
+        );
         // Taken out, it is checked out again.
         git(&outer, &["submodule", "deinit", "-q", "-f", "lib"]);
         assert_eq!(

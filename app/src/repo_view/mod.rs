@@ -352,10 +352,9 @@ struct Remotes {
     fetched_at: Option<i64>,
     /// The submodules of the worktree commands run in, each with whether
     /// it is checked out as recorded; read with every refresh.
-    submodule_states: Vec<(String, wtf_core::SubmoduleSync)>,
-    /// `git submodule update --init --recursive` under way: for one
-    /// submodule, by its path, or every one with `None`.
-    submodule_task: Option<(Option<String>, std::time::Instant, Task<()>)>,
+    submodule_states: Vec<wtf_core::Submodule>,
+    /// A submodule job under way, when it started, and its task.
+    submodule_task: Option<(SubmoduleJob, std::time::Instant, Task<()>)>,
     /// A fetch or prune of one remote under way, by its name, or of every
     /// remote with `None`; and its task.
     remote_task: Option<(Option<String>, Task<()>)>,
@@ -841,8 +840,40 @@ pub struct RepoView {
     /// Redraws the activity panel while a pull, push, fetch or submodule
     /// update runs, for its time and moving bar.
     activity_tick: Option<Task<()>>,
+    /// The Submodules menu is open.
+    submodule_menu: bool,
+    /// When the Submodules menu closed on a click outside it, so a click
+    /// on its chevron then does not open it again.
+    submodule_menu_closed: Option<std::time::Instant>,
+    /// Why the last submodule job failed, until one succeeds.
+    submodule_failure: Option<SubmoduleFailure>,
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
+}
+
+/// What a submodule job does.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum SubmoduleJob {
+    /// Checks out the commit recorded: in one submodule, by its path, or
+    /// in every one with `None`.
+    Update(Option<String>),
+    /// Moves every submodule to its branch's tip and stages the moves.
+    Tips,
+    /// Copies the urls from `.gitmodules` into the config.
+    Sync,
+    /// Fetches everything of one submodule, then updates it.
+    Fetch(String),
+    /// Records the commit checked out in one submodule.
+    Record(String),
+}
+
+/// Why a submodule job failed: on which submodule, when git said; whether
+/// its remote lacks the commit recorded; and git's own words.
+#[derive(Debug, Clone)]
+pub(super) struct SubmoduleFailure {
+    pub path: Option<String>,
+    pub missing: bool,
+    pub git: String,
 }
 
 fn message(error: CoreError) -> String {
@@ -1036,6 +1067,9 @@ impl RepoView {
             branch_pull: None,
             sync_menu: None,
             sync_menu_closed: None,
+            submodule_menu: false,
+            submodule_menu_closed: None,
+            submodule_failure: None,
             commits_task: None,
             files_task: None,
         }
@@ -1255,7 +1289,7 @@ impl RepoView {
                     .spawn(async move {
                         let graph = wtf_core::workflow_graph(&path, &attention, combine, history);
                         let submodules = command_path
-                            .map(|path| wtf_core::submodule_states(&path))
+                            .map(|path| wtf_core::submodules(&path))
                             .unwrap_or_default();
                         (graph, submodules)
                     })
@@ -1464,17 +1498,16 @@ impl RepoView {
     pub(super) fn updating_submodule(&self, path: &str) -> bool {
         matches!(
             &self.remotes.submodule_task,
-            Some((only, ..)) if only.as_deref().is_none_or(|only| only == path)
+            Some((SubmoduleJob::Update(only), ..)) if only.as_deref().is_none_or(|only| only == path)
         )
     }
 
     /// The submodule at `path` is not checked out at the commit the
     /// worktree records, so Update has something to do.
     pub(super) fn submodule_behind(&self, path: &str) -> bool {
-        self.remotes
-            .submodule_states
-            .iter()
-            .any(|(at, state)| at == path && *state != wtf_core::SubmoduleSync::Current)
+        self.remotes.submodule_states.iter().any(|submodule| {
+            submodule.path == path && submodule.state != wtf_core::SubmoduleSync::Current
+        })
     }
 
     /// Fast-forwards `name`, a branch checked out nowhere, to `upstream`,
@@ -1548,39 +1581,74 @@ impl RepoView {
 
     /// Updates the submodule at `only`, or every one with `None`.
     pub(super) fn update_submodule(&mut self, only: Option<String>, cx: &mut Context<Self>) {
+        self.submodule_job(SubmoduleJob::Update(only), cx);
+    }
+
+    /// Runs `job` in the background, one at a time, in the worktree
+    /// commands run in; then reads the repository again. A failure shows
+    /// on the submodule it happened in, in the Submodules menu.
+    pub(super) fn submodule_job(&mut self, job: SubmoduleJob, cx: &mut Context<Self>) {
         let Some(path) = self
             .command_path()
             .filter(|_| self.remotes.submodule_task.is_none())
         else {
             return;
         };
-        let paths: Vec<String> = only.iter().cloned().collect();
+        self.submodule_menu = false;
         let started = std::time::Instant::now();
-        let run = cx
-            .background_executor()
-            .spawn(async move { wtf_core::update_submodules(&path, &paths) });
-        let task = cx.spawn(async move |this, cx| {
-            let result = run.await;
-            this.update(cx, |this, cx| {
-                this.remotes.submodule_task = None;
-                let took = overlays::took(started);
-                let (text, ok) = match &result {
-                    Ok(()) => (format!("✓ Updated submodules{took}"), true),
-                    Err(_) => (format!("✗ Submodule update failed{took}"), false),
-                };
-                this.announce_job(text, ok, cx);
-                // Asked for, a failure shows in the review area, as Git
-                // said it.
-                if let Err(error) = result {
-                    this.error_message = Some(message(error));
+        let run = cx.background_executor().spawn({
+            let job = job.clone();
+            async move {
+                match job {
+                    SubmoduleJob::Update(only) => {
+                        let paths: Vec<String> = only.into_iter().collect();
+                        wtf_core::update_submodules(&path, &paths)
+                    }
+                    SubmoduleJob::Tips => wtf_core::update_submodules_to_tips(&path),
+                    SubmoduleJob::Sync => wtf_core::sync_submodule_urls(&path),
+                    SubmoduleJob::Fetch(sub) => wtf_core::fetch_submodule(&path, &sub),
+                    SubmoduleJob::Record(sub) => wtf_core::record_submodule(&path, &sub),
                 }
-                this.start_refresh(cx);
-                cx.notify();
-            })
-            .ok();
+            }
         });
-        self.remotes.submodule_task = Some((only, started, task));
-        self.announce_job("▸ Updating submodules".to_string(), true, cx);
+        let words = submodule_words(&job);
+        let task = cx.spawn({
+            let words = words.clone();
+            async move |this, cx| {
+                let result = run.await;
+                this.update(cx, |this, cx| {
+                    this.remotes.submodule_task = None;
+                    let took = overlays::took(started);
+                    match result {
+                        Ok(()) => {
+                            this.submodule_failure = None;
+                            let text = format!("✓ {}{took}", words.1);
+                            this.announce_job(text.clone(), true, cx);
+                            this.show_notice(text, overlays::Anchor::Submodules, cx);
+                        }
+                        Err(error) => {
+                            let git = message(error);
+                            let (path, missing) = match wtf_core::submodule_failure(&git) {
+                                Some((path, missing)) => (Some(path), missing),
+                                None => (None, false),
+                            };
+                            let text = match &path {
+                                Some(path) => format!("✗ {} failed{took} · {path}", words.0),
+                                None => format!("✗ {} failed{took}", words.0),
+                            };
+                            this.announce_job(text.clone(), false, cx);
+                            this.show_notice(text, overlays::Anchor::Submodules, cx);
+                            this.submodule_failure = Some(SubmoduleFailure { path, missing, git });
+                        }
+                    }
+                    this.start_refresh(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.remotes.submodule_task = Some((job, started, task));
+        self.announce_job(format!("▸ {}", words.0), true, cx);
         self.tick_activities(cx);
         cx.notify();
     }
@@ -3931,11 +3999,13 @@ impl Render for RepoView {
                 if keystroke.key == "escape"
                     && (this.context_menu.is_some()
                         || this.dropdown.is_some()
-                        || this.sync_menu.is_some())
+                        || this.sync_menu.is_some()
+                        || this.submodule_menu)
                 {
                     this.context_menu = None;
                     this.dropdown = None;
                     this.sync_menu = None;
+                    this.submodule_menu = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -5734,5 +5804,33 @@ mod tests {
                 "binary"
             ]
         );
+    }
+}
+
+/// What a submodule job is called while it runs, and once done.
+pub(super) fn submodule_words(job: &SubmoduleJob) -> (String, String) {
+    let folder = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    match job {
+        SubmoduleJob::Update(None) => ("Updating submodules".into(), "Updated submodules".into()),
+        SubmoduleJob::Update(Some(path)) => (
+            format!("Updating {}", folder(path)),
+            format!("Updated {}", folder(path)),
+        ),
+        SubmoduleJob::Tips => (
+            "Moving submodules to their tips".into(),
+            "Moved submodules to their tips, staged".into(),
+        ),
+        SubmoduleJob::Sync => (
+            "Syncing submodule URLs".into(),
+            "Synced submodule URLs".into(),
+        ),
+        SubmoduleJob::Fetch(path) => (
+            format!("Fetching {}", folder(path)),
+            format!("Fetched and updated {}", folder(path)),
+        ),
+        SubmoduleJob::Record(path) => (
+            format!("Recording {}", folder(path)),
+            format!("Staged {}", folder(path)),
+        ),
     }
 }
