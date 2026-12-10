@@ -221,6 +221,8 @@ pub struct Place {
     pub has: bool,
     /// The branch it has checked out, if any.
     pub branch: Option<String>,
+    /// The repository's main worktree, the one the others were added to.
+    pub main: bool,
 }
 
 impl Place {
@@ -230,6 +232,7 @@ impl Place {
             current,
             has,
             branch: None,
+            main: false,
         }
     }
 }
@@ -309,7 +312,8 @@ fn worktree_run(command: &Command) -> Option<u8> {
 
 /// The menu with each run of more than `limit` items into worktrees folded
 /// into one item, named for what they do, that opens them beside it; and
-/// the runs folded, their items naming only the worktree.
+/// the runs folded, their items naming only the worktree. The current
+/// worktree's item stays out of the fold, first, as the likeliest one.
 pub fn fold_worktrees(items: Vec<Item>, limit: usize) -> (Vec<Item>, Vec<Vec<(Command, Label)>>) {
     let mut folded: Vec<Item> = Vec::new();
     let mut runs: Vec<Vec<(Command, Label)>> = Vec::new();
@@ -325,6 +329,12 @@ pub fn fold_worktrees(items: Vec<Item>, limit: usize) -> (Vec<Item>, Vec<Vec<(Co
             Some(0) => "Checkout in".to_string(),
             _ => run[0].1.text.clone(),
         };
+        let current = run
+            .iter()
+            .position(|(_, label)| label.place.as_ref().is_some_and(|place| place.current));
+        if let Some(at) = current {
+            folded.push(Some(run.remove(at)));
+        }
         folded.push(Some(text(Command::Submenu(runs.len()), name)));
         runs.push(
             run.drain(..)
@@ -975,14 +985,17 @@ mod tests {
                     .map_or("—".to_string(), |(_, l)| l.to_string())
             })
             .collect();
-        // Seven checkouts fold; two cherry-picks stay as they are.
-        assert_eq!(names[0], "Checkout in");
-        assert!(matches!(menu[0], Some((Command::Submenu(0), _))));
+        // Seven checkouts fold, but the current worktree's, first; two
+        // cherry-picks stay as they are.
+        assert_eq!(names[0], "Checkout in · wt0");
+        assert!(matches!(menu[0], Some((Command::CheckoutIn(0), _))));
+        assert_eq!(names[1], "Checkout in");
+        assert!(matches!(menu[1], Some((Command::Submenu(0), _))));
         assert!(names.contains(&"Cherry-pick · wt1".to_string()));
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].len(), 7);
-        assert_eq!(runs[0][3].1.to_string(), " · wt3");
-        assert!(matches!(runs[0][3].0, Command::CheckoutIn(3)));
+        assert_eq!(runs[0].len(), 6);
+        assert_eq!(runs[0][2].1.to_string(), " · wt3");
+        assert!(matches!(runs[0][2].0, Command::CheckoutIn(3)));
     }
 
     #[test]

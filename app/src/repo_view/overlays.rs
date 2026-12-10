@@ -2915,6 +2915,7 @@ impl RepoView {
                     let mut place =
                         popups::Place::new(&crate::workspace::folder_name(path), is_current, has);
                     place.branch = node.branch.clone();
+                    place.main = self.graph.main_worktree.as_deref() == Some(path.as_str());
                     Some((path.clone(), place))
                 }
                 Revision::Commit(_) => None,
@@ -3552,8 +3553,29 @@ fn menu_label(
             highlights.push((at..from, style));
         }
     }
+    // In a submenu of worktrees an item is its worktree's name alone.
+    if label.text.is_empty()
+        && let Some(place) = &label.place
+    {
+        return div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .text_color(color)
+                    .when(place.current, |name| {
+                        name.font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .child(place.name.clone()),
+            )
+            .when(place.main, |row| {
+                row.child(div().text_color(theme.secondary).child("main"))
+            })
+            .into_any_element();
+    }
     let text = gpui::StyledText::new(label.text.clone()).with_highlights(highlights);
-    // In a submenu of worktrees an item is its worktree alone, on the left.
     let row = div()
         .flex()
         .items_center()
@@ -3579,7 +3601,10 @@ fn menu_label(
             .px(px(6.))
             .rounded(px(4.))
             .text_xs()
-            .child(format!("⌂ {}", place.name));
+            .child(match place.main {
+                true => format!("⌂ {} · main", place.name),
+                false => format!("⌂ {}", place.name),
+            });
         right = right.child(match place.current {
             true => chip
                 .bg(theme.accent)
