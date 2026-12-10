@@ -2815,31 +2815,6 @@ fn menu_label(
         .into_any_element()
 }
 
-/// A chevron pointing left or right, drawn so it sits on its box's centre
-/// whatever the font.
-pub fn chevron(left: bool, color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let (o, w, h) = (bounds.origin, bounds.size.width, bounds.size.height);
-            let (near, far) = match left {
-                true => (o.x + w * 0.25, o.x + w * 0.75),
-                false => (o.x + w * 0.75, o.x + w * 0.25),
-            };
-            let mut path = PathBuilder::stroke(px(z(2.)));
-            path.move_to(point(far, o.y + h * 0.1));
-            path.line_to(point(near, o.y + h * 0.5));
-            path.line_to(point(far, o.y + h * 0.9));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .flex_none()
-    .w(px(z(7.)))
-    .h(px(z(10.)))
-}
-
 /// The other half of a branch's pair: a local branch's remote one, or the
 /// local branch tracking a remote one.
 fn partner(graph: &WorkflowGraph, name: &str) -> Option<String> {
