@@ -544,14 +544,14 @@ impl RepoView {
     /// The graph's layout, made again only when the graph or what shapes it
     /// changes, not on every frame.
     pub(super) fn graph_layout(&self) -> Rc<graph_view::Layout> {
-        let key = (
-            self.worktree_order,
-            preferences::graph(),
-            graph_view::zoom().to_bits(),
-            self.graph.idle_days,
-            preferences::sync_badges(),
-            now_seconds() / 3_600,
-        );
+        let key = LayoutKey {
+            order: self.worktree_order,
+            style: preferences::graph(),
+            zoom: graph_view::zoom().to_bits(),
+            idle_days: self.graph.idle_days,
+            sync_badges: preferences::sync_badges(),
+            hour: now_seconds() / 3_600,
+        };
         let mut cache = self.graph_layout.borrow_mut();
         if let Some((cached, layout)) = cache.as_ref()
             && *cached == key

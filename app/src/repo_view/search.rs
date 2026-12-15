@@ -109,7 +109,7 @@ impl RepoView {
             return;
         }
         self.snapshot.searching = Some(wanted.clone());
-        self.snapshot_tasks[3] = Some(cx.spawn(async move |this, cx| {
+        self.snapshot_tasks.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_PAUSE).await;
             let found = cx
                 .background_executor()

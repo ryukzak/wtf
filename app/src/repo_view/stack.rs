@@ -111,8 +111,8 @@ impl RepoView {
             .iter()
             .filter_map(|item| match *item {
                 // Wrapped, a file's lines never scroll sideways.
-                StackItem::Row(file, _, _) if self.wraps_file(file) => None,
-                StackItem::Row(file, row, 0) => match self.stacked_diffs.get(file) {
+                StackItem::Row { file, .. } if self.wraps_file(file) => None,
+                StackItem::Row { file, row, part: 0 } => match self.stacked_diffs.get(file) {
                     Some(Ok(diff)) => self.shown_rows(diff).get(row),
                     _ => None,
                 },
@@ -153,12 +153,12 @@ impl RepoView {
             let previewed = |file: usize| self.previews.contains_key(&file);
             match item {
                 // A hunk's header goes with the pad row above it.
-                StackItem::Hunk(file, ..) if previewed(file) => {
+                StackItem::Hunk { file, .. } if previewed(file) => {
                     if matches!(items.last(), Some(StackItem::HeaderPad)) {
                         items.pop();
                     }
                 }
-                StackItem::Row(file, ..) | StackItem::Gap(file, ..) if previewed(file) => {}
+                StackItem::Row { file, .. } | StackItem::Gap { file, .. } if previewed(file) => {}
                 // "No visible changes" under a previewed file: it shows.
                 StackItem::Note(_) if after_header.is_some() => {}
                 StackItem::Header(file) if previewed(file) => {
@@ -764,7 +764,7 @@ impl RepoView {
         // Rows share one height, so a section's, file's or hunk's header
         // fills its own row and the pad row above it, from where it is drawn.
         match item {
-            StackItem::Header(_) | StackItem::Section(..) | StackItem::Hunk(..) => {
+            StackItem::Header(_) | StackItem::Section(..) | StackItem::Hunk { .. } => {
                 let height = diff_view::row_height();
                 div()
                     .relative()
@@ -804,8 +804,10 @@ impl RepoView {
             StackItem::Preview(file, line) => {
                 rows(file).is_some() && line < self.preview_row_count(file)
             }
-            StackItem::Row(file, index, _) => rows(file).is_some_and(|n| index < n),
-            StackItem::Hunk(file, _, end) => rows(file).is_some_and(|n| end <= n),
+            StackItem::Row {
+                file, row: index, ..
+            } => rows(file).is_some_and(|n| index < n),
+            StackItem::Hunk { file, end, .. } => rows(file).is_some_and(|n| end <= n),
             _ => true,
         }
     }
@@ -1122,7 +1124,11 @@ impl RepoView {
                     }))
                     .into_any_element()
             }
-            &StackItem::Row(file, index, part) => {
+            &StackItem::Row {
+                file,
+                row: index,
+                part,
+            } => {
                 let fit = self.fit(self.file_cols(file), part);
                 let colors = self.diff_colors(Some(file), theme, cx);
                 match &self.stacked_diffs[file] {
@@ -1216,7 +1222,7 @@ impl RepoView {
                     Err(_) => row().into_any_element(),
                 }
             }
-            &StackItem::Hunk(file, start, end) => {
+            &StackItem::Hunk { file, start, end } => {
                 let staged = self.worktree_split.is_some_and(|split| file >= split);
                 // Lines picked in the hunk: its buttons take just those.
                 let picked: Vec<usize> = match &self.line_selection {
@@ -1296,7 +1302,7 @@ impl RepoView {
                     })
                     .into_any_element()
             }
-            &StackItem::Gap(file, start, end) => self.gap_row(file, start, end, theme, cx),
+            &StackItem::Gap { file, start, end } => self.gap_row(file, start, end, theme, cx),
             &StackItem::Preview(file, line) => self.preview_rows(file, line, theme, cx),
             StackItem::HeaderPad => row().into_any_element(),
             StackItem::Note(text) => row()
@@ -1407,7 +1413,7 @@ pub(super) fn stack_items(
             (Some(cols), Ok(diff)) => diff_view::parts(&diff_view::shown(diff, one)[row], cols),
             _ => 1,
         };
-        (0..parts).map(move |part| StackItem::Row(file, row, part))
+        (0..parts).map(move |part| StackItem::Row { file, row, part })
     };
     // Why every file is folded, when there are too many to open at once.
     if many {
@@ -1461,7 +1467,7 @@ pub(super) fn stack_items(
         let mut k = 0;
         while k < shown.len() {
             if let diff_view::Shown::Gap(start, end) = shown[k] {
-                items.push(StackItem::Gap(file, start, end));
+                items.push(StackItem::Gap { file, start, end });
                 k += 1;
                 continue;
             }
@@ -1477,7 +1483,11 @@ pub(super) fn stack_items(
             if split.is_some() {
                 items.extend([
                     StackItem::HeaderPad,
-                    StackItem::Hunk(file, rows[0], rows[rows.len() - 1] + 1),
+                    StackItem::Hunk {
+                        file,
+                        start: rows[0],
+                        end: rows[rows.len() - 1] + 1,
+                    },
                 ]);
             }
             items.extend(rows.into_iter().flat_map(|row| lines(file, row)));

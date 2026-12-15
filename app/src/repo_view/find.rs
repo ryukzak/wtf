@@ -224,7 +224,7 @@ impl RepoView {
                 .stacked
                 .iter()
                 .filter_map(|item| match *item {
-                    StackItem::Row(file, row, 0) => Some((file, row)),
+                    StackItem::Row { file, row, part: 0 } => Some((file, row)),
                     _ => None,
                 })
                 .flat_map(|(file, row)| match self.stacked_diffs.get(file) {

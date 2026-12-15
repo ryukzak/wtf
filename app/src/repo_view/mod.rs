@@ -143,8 +143,17 @@ actions!(
     ]
 );
 
-/// What a file's history was read for: folder, line tip, state and file.
-type HistoryKey = (String, String, String, String);
+/// What a file's history was read for.
+#[derive(Clone, PartialEq)]
+struct HistoryKey {
+    /// The folder git runs in: the repository, or the worktree shown.
+    dir: String,
+    /// The newest commit of the line the history is read along.
+    tip: String,
+    /// The state shown.
+    at: String,
+    file: String,
+}
 
 /// The repository as it is after the selection, shown in Snapshot mode:
 /// every file, and the one open.
@@ -191,6 +200,19 @@ struct Snapshot {
     /// The open text's lines as drawn, those too long cut: made once a
     /// text is read, not every frame.
     lines: RefCell<Option<Rc<Vec<String>>>>,
+}
+
+/// The Snapshot's reads under way.
+#[derive(Default)]
+struct SnapshotTasks {
+    /// Its files.
+    files: Option<Task<()>>,
+    /// The open file's text.
+    text: Option<Task<()>>,
+    /// The commits that changed the open file.
+    history: Option<Task<()>>,
+    /// The lines of text a search finds.
+    search: Option<Task<()>>,
 }
 
 /// The Snapshot's file tree as drawn: its files, its folders with whether
@@ -268,12 +290,24 @@ enum StackItem {
     Section(bool, usize),
     Header(usize),
     /// A file's diff row, and which of its lines when wrapped.
-    Row(usize, usize, usize),
+    Row {
+        file: usize,
+        row: usize,
+        part: usize,
+    },
     /// A hunk of a worktree file: its first row and the row after its last.
-    Hunk(usize, usize, usize),
+    Hunk {
+        file: usize,
+        start: usize,
+        end: usize,
+    },
     /// Rows `start..end` of a file skipped between, before or after its
     /// hunks.
-    Gap(usize, usize, usize),
+    Gap {
+        file: usize,
+        start: usize,
+        end: usize,
+    },
     Note(String),
     /// A binary file's sizes, in place of its rows: which of its
     /// `diff_view::binary_rows()` rows.
@@ -358,6 +392,26 @@ enum Dropdown {
     Modes(usize),
 }
 
+/// The Go To picker or the command palette, when open.
+struct Goto {
+    query: crate::text_field::Field,
+    /// The highlighted result.
+    highlighted: usize,
+    /// It lists commands: the command palette.
+    palette: bool,
+}
+
+/// Lines being picked by dragging.
+struct LineDrag {
+    file: usize,
+    /// The line the drag runs from.
+    anchor: usize,
+    /// The lines picked before it that stay.
+    before: Vec<usize>,
+    /// It has left its first line.
+    moved: bool,
+}
+
 /// A small panel asking for one line of text.
 struct Prompt {
     kind: PromptKind,
@@ -380,18 +434,19 @@ enum PromptKind {
 /// Code colors are cached by path, appearance and all-files entry.
 type ColorKey = (String, bool, Option<usize>);
 
-/// What a graph's layout depends on besides the graph: the worktree order,
-/// the graph's look, the settings that change label widths, and the hour,
-/// as branches' idle days grow.
-type LayoutKey = (
-    WorktreeOrder,
-    preferences::GraphStyle,
-    // The graph's zoom, as bits.
-    u32,
-    Option<u32>,
-    bool,
-    i64,
-);
+/// What a graph's layout depends on besides the graph.
+#[derive(PartialEq)]
+struct LayoutKey {
+    order: WorktreeOrder,
+    style: preferences::GraphStyle,
+    /// The graph's zoom, as bits.
+    zoom: u32,
+    /// The settings that change label widths.
+    idle_days: Option<u32>,
+    sync_badges: bool,
+    /// The hour, as branches' idle days grow.
+    hour: i64,
+}
 
 /// A worktree, or a branch no worktree has, the context menu's commits can
 /// be cherry-picked into.
@@ -452,9 +507,7 @@ pub struct RepoView {
     /// A drag of the prune dialog under way: where the mouse and the dialog
     /// were as it started.
     prune_drag: Option<(Point<Pixels>, Point<Pixels>)>,
-    /// The Go To picker or the command palette, when open: the query, the
-    /// highlighted result, and whether it lists commands.
-    goto: Option<(crate::text_field::Field, usize, bool)>,
+    goto: Option<Goto>,
     /// The Stash picker, open on a worktree: its path and the highlighted
     /// row, the first one running the stash.
     stash_picker: Option<(String, usize)>,
@@ -466,8 +519,7 @@ pub struct RepoView {
     /// selection, the Files panel the whole tree.
     snapshot_mode: bool,
     snapshot: Snapshot,
-    /// Reading the files, the open file, and its history.
-    snapshot_tasks: [Option<Task<()>>; 4],
+    snapshot_tasks: SnapshotTasks,
     snapshot_scroll: UniformListScrollHandle,
     /// The Snapshot file's rows as drawn: each a line's bytes, many to a
     /// line that wraps.
@@ -653,10 +705,7 @@ pub struct RepoView {
     /// Diff rows picked for staging, all in one file.
     line_selection: Option<(usize, Vec<usize>)>,
     line_anchor: Option<usize>,
-    /// Lines being picked by dragging: the file, the line the drag runs
-    /// from, the lines picked before it that stay, and whether it has left
-    /// its first line yet.
-    line_drag: Option<(usize, usize, Vec<usize>, bool)>,
+    line_drag: Option<LineDrag>,
     /// Code selected as text, to copy, and whether a drag is selecting it.
     text_selection: Option<text_select::TextSelection>,
     selecting_text: bool,
@@ -873,7 +922,7 @@ impl RepoView {
             goto_focus: cx.focus_handle(),
             snapshot_mode: false,
             snapshot: Snapshot::default(),
-            snapshot_tasks: [None, None, None, None],
+            snapshot_tasks: SnapshotTasks::default(),
             snapshot_scroll: UniformListScrollHandle::new(),
             snapshot_rows: RefCell::new(Rc::new(Vec::new())),
             snapshot_x: Cell::new(0.),
@@ -3292,7 +3341,7 @@ impl RepoView {
                     let cols = self.file_cols(hit.file);
                     let part = Self::wrapped_part(&side.text, hit.range.start, cols);
                     let at = self.stacked.iter().position(|item| {
-                        matches!(*item, StackItem::Row(file, row, p) if (file, row, p) == (hit.file, hit.row, part))
+                        matches!(*item, StackItem::Row { file, row, part: p } if (file, row, p) == (hit.file, hit.row, part))
                     });
                     if let Some(at) = at {
                         self.stacked_scroll
@@ -4212,7 +4261,7 @@ impl RepoView {
                 let files = wtf_core::snapshot_files(&repo, &wanted);
                 (files, wtf_core::snapshot_submodules(&repo, &wanted))
             });
-            self.snapshot_tasks[0] = Some(cx.spawn(async move |this, cx| {
+            self.snapshot_tasks.files = Some(cx.spawn(async move |this, cx| {
                 let (files, submodules) = load.await;
                 this.update(cx, |this, cx| {
                     if this.snapshot.loading.as_ref() == Some(&listing) {
@@ -4251,7 +4300,7 @@ impl RepoView {
         let load = cx
             .background_executor()
             .spawn(async move { wtf_core::snapshot_file(&repo, &revision, &path) });
-        self.snapshot_tasks[1] = Some(cx.spawn(async move |this, cx| {
+        self.snapshot_tasks.text = Some(cx.spawn(async move |this, cx| {
             let text = load.await.map_err(message);
             this.update(cx, |this, cx| {
                 if this.snapshot.text_loading.as_ref() == Some(&wanted) {
@@ -4323,12 +4372,17 @@ impl RepoView {
             .snapshot
             .history
             .as_ref()
-            .filter(|((d, _, _, p), history, _)| *d == dir && p == path && history.contains(&at))
-            .map(|((_, tip, _, _), _, _)| tip.clone());
+            .filter(|(key, history, _)| key.dir == dir && key.file == path && history.contains(&at))
+            .map(|(key, _, _)| key.tip.clone());
         let tip = kept_tip
             .or_else(|| self.line_tip())
             .unwrap_or_else(|| at.clone());
-        let key: HistoryKey = (dir, tip, at, path.to_string());
+        let key = HistoryKey {
+            dir,
+            tip,
+            at,
+            file: path.to_string(),
+        };
         let read = self
             .snapshot
             .history
@@ -4340,10 +4394,9 @@ impl RepoView {
         self.snapshot.history_loading = Some(key.clone());
         let wanted = key.clone();
         let load = cx.background_executor().spawn(async move {
-            let (dir, tip, at, file) = wanted;
-            wtf_core::file_history(&dir, &tip, &at, &file)
+            wtf_core::file_history(&wanted.dir, &wanted.tip, &wanted.at, &wanted.file)
         });
-        self.snapshot_tasks[2] = Some(cx.spawn(async move |this, cx| {
+        self.snapshot_tasks.history = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
                 if this.snapshot.history_loading.as_ref() == Some(&key) {
@@ -5488,8 +5541,8 @@ mod tests {
         .map(|item| match item {
             StackItem::Section(staged, count) => format!("{staged}:{count}"),
             StackItem::Header(file) => format!("H{file}"),
-            StackItem::Hunk(file, start, end) => format!("@{file}:{start}-{end}"),
-            StackItem::Row(file, row, _) => format!("{file}:{row}"),
+            StackItem::Hunk { file, start, end } => format!("@{file}:{start}-{end}"),
+            StackItem::Row { file, row, .. } => format!("{file}:{row}"),
             _ => "?".to_string(),
         })
         .collect();
@@ -5519,7 +5572,11 @@ mod tests {
             .filter(|item| matches!(item, StackItem::Header(_)))
             .count();
         assert_eq!(headers, 3);
-        assert!(!many.iter().any(|item| matches!(item, StackItem::Row(..))));
+        assert!(
+            !many
+                .iter()
+                .any(|item| matches!(item, StackItem::Row { .. }))
+        );
 
         let nothing_staged = stack_items(
             &diffs[..1],
@@ -5609,9 +5666,9 @@ mod tests {
             .map(|item| match item {
                 StackItem::Section(staged, count) => format!("S{staged}:{count}"),
                 StackItem::Header(file) => format!("H{file}"),
-                StackItem::Row(file, row, _) => format!("{file}:{row}"),
-                StackItem::Hunk(..) => "@".to_string(),
-                StackItem::Gap(..) => "…".to_string(),
+                StackItem::Row { file, row, .. } => format!("{file}:{row}"),
+                StackItem::Hunk { .. } => "@".to_string(),
+                StackItem::Gap { .. } => "…".to_string(),
                 StackItem::Note(text) => text.clone(),
                 StackItem::Binary(file, 0) => format!("B{file}"),
                 StackItem::Binary(..) => "b".to_string(),

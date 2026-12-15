@@ -2015,7 +2015,7 @@ impl RepoView {
     /// The palette: the commands it matches and those run before on the
     /// worktree; with ⌥ held, the query itself run on the worktree.
     fn goto_found(&self, window: &Window) -> Vec<goto::Entry> {
-        let Some((query, _, palette)) = &self.goto else {
+        let Some(Goto { query, palette, .. }) = &self.goto else {
             return Vec::new();
         };
         let query = query.text();
@@ -2072,7 +2072,11 @@ impl RepoView {
     }
 
     pub(super) fn open_goto(&mut self, palette: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.goto = Some((Default::default(), 0, palette));
+        self.goto = Some(Goto {
+            query: Default::default(),
+            highlighted: 0,
+            palette,
+        });
         self.goto_focus.focus(window);
         cx.notify();
     }
@@ -2117,7 +2121,12 @@ impl RepoView {
         let entries = self.goto_found(window);
         let path = self.command_path();
         let completions = std::mem::take(&mut self.completions);
-        let Some((query, highlighted, palette)) = &mut self.goto else {
+        let Some(Goto {
+            query,
+            highlighted,
+            palette,
+        }) = &mut self.goto
+        else {
             return;
         };
         let keystroke = &event.keystroke;
@@ -2194,7 +2203,11 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (query, highlighted, commands) = self.goto.as_ref()?;
+        let Goto {
+            query,
+            highlighted,
+            palette: commands,
+        } = self.goto.as_ref()?;
         let found = self.goto_found(window);
         let highlighted = &(*highlighted).min(found.len().saturating_sub(1));
         let running = *commands && window.modifiers().alt && !query.text().trim().is_empty();
@@ -2211,7 +2224,7 @@ impl RepoView {
             Vec::new(),
             &self.goto_focus,
             theme,
-            |this: &mut Self| this.goto.as_mut().map(|(query, _, _)| query),
+            |this: &mut Self| this.goto.as_mut().map(|goto| &mut goto.query),
             cx,
         );
         let rows = found.iter().take(GOTO_ROWS).enumerate().map(|(k, entry)| {

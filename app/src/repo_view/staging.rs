@@ -37,9 +37,11 @@ impl RepoView {
         self.stacked
             .iter()
             .find_map(|item| match *item {
-                StackItem::Hunk(f, start, end) if f == file && (start..end).contains(&row) => {
-                    Some(start..end)
-                }
+                StackItem::Hunk {
+                    file: f,
+                    start,
+                    end,
+                } if f == file && (start..end).contains(&row) => Some(start..end),
                 _ => None,
             })
             .unwrap_or(0..usize::MAX)
@@ -121,7 +123,12 @@ impl RepoView {
             _ => row,
         };
         self.select_line(file, row, modifiers, cx);
-        self.line_drag = Some((file, anchor, before, false));
+        self.line_drag = Some(LineDrag {
+            file,
+            anchor,
+            before,
+            moved: false,
+        });
     }
 
     /// The mouse over a line while a drag picks lines: the lines from where
@@ -133,7 +140,12 @@ impl RepoView {
         pressed: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some((from_file, anchor, _, _)) = &self.line_drag else {
+        let Some(LineDrag {
+            file: from_file,
+            anchor,
+            ..
+        }) = &self.line_drag
+        else {
             return;
         };
         if !pressed {
@@ -143,7 +155,13 @@ impl RepoView {
         // Dragged out of its hunk, it stops at the hunk's edge.
         let hunk = self.hunk_of(*from_file, *anchor);
         let row = row.clamp(hunk.start, hunk.end.saturating_sub(1));
-        let Some((from_file, anchor, before, moved)) = &mut self.line_drag else {
+        let Some(LineDrag {
+            file: from_file,
+            anchor,
+            before,
+            moved,
+        }) = &mut self.line_drag
+        else {
             return;
         };
         // Over its first line still, it is a click so far.
