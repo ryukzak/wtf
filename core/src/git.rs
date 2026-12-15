@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gix::ObjectId;
 
@@ -16,6 +16,10 @@ const NULL_ID: &str = "0000000000000000000000000000000000000000";
 
 /// Caps commit lists that reach back to the root commit.
 const MAX_COMMITS: &str = "--max-count=1000";
+
+/// How long a command that talks to a remote may take: a connection gone
+/// dead, as after sleep, would hang it, and its ssh, forever.
+const REMOTE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 fn open(repo_path: &str) -> Result<gix::Repository, CoreError> {
     gix::open(repo_path).map_err(CoreError::new)
@@ -72,19 +76,29 @@ pub fn activity(repo_path: &str) -> u64 {
 /// that needs one fails rather than waits.
 pub fn fetch(repo: &str, prune: bool) -> Result<(), CoreError> {
     let prune = if prune { "--prune" } else { "--no-prune" };
-    let args = ["fetch", "--all", "--quiet", prune];
-    run_with_env(repo, &args, None, &[("GIT_TERMINAL_PROMPT", "0")]).map(|_| ())
+    remote(repo, &["fetch", "--all", "--quiet", prune])
 }
 
 /// An object's raw bytes, such as `HEAD:src/main.rs`, recorded like [`run`].
 pub fn show(dir: &str, object: &str) -> Result<Vec<u8>, CoreError> {
-    run_bytes(dir, &["show", object], None, &[])
+    run_bytes(dir, &["show", object], None, &[], None)
 }
 
 /// Runs a git command that talks to a remote, such as `pull --rebase`, in
-/// `path`. As with [`fetch`], git asks no password.
+/// `path`. Git asks no password, and is stopped past [`REMOTE_LIMIT`].
 pub fn remote(path: &str, args: &[&str]) -> Result<(), CoreError> {
-    run_with_env(path, args, None, &[("GIT_TERMINAL_PROMPT", "0")]).map(|_| ())
+    remote_within(path, args, Some(REMOTE_LIMIT))
+}
+
+/// Runs a git command that talks to a remote, as [`remote`] does, for no
+/// longer than `limit`, or as long as it takes with `None`.
+pub(crate) fn remote_within(
+    path: &str,
+    args: &[&str],
+    limit: Option<Duration>,
+) -> Result<(), CoreError> {
+    let env = [("GIT_TERMINAL_PROMPT", "0")];
+    run_limited(path, args, None, &env, limit).map(|_| ())
 }
 
 /// Pushes the branch checked out in `path` with `options`, to `to` or else
@@ -137,21 +151,24 @@ fn reads_config<S: AsRef<OsStr>>(args: &[S]) -> bool {
 }
 
 /// Starts git in `dir` with `input`, if any, on stdin and extra
-/// environment variables, and waits for it: its shell line, when it
-/// started and what it did.
+/// environment variables, and waits for it, for no longer than `limit`
+/// when one is given: its shell line, when it started and what it did.
 fn spawn_git<S: AsRef<OsStr>>(
     dir: &str,
     args: &[S],
     input: Option<&str>,
     env: &[(&str, &str)],
+    limit: Option<Duration>,
 ) -> (String, Instant, std::io::Result<std::process::Output>) {
     use std::io::Write;
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     let started = Instant::now();
     let line = console::shell_line("git", args);
     // File names are paths, never patterns: `a*` names that one file.
-    let spawned = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args(args)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .envs(env.iter().copied())
@@ -161,15 +178,65 @@ fn spawn_git<S: AsRef<OsStr>>(
             None => Stdio::null(),
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let output = spawned.and_then(|mut child| {
+        .stderr(Stdio::piped());
+    // In a group of its own, so what it starts, as ssh, goes with it.
+    if limit.is_some() {
+        command.process_group(0);
+    }
+    let output = command.spawn().and_then(|mut child| {
         if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
             stdin.write_all(input.as_bytes())?;
         }
-        child.wait_with_output()
+        match limit {
+            Some(limit) => wait_within(child, limit),
+            None => child.wait_with_output(),
+        }
     });
     (line, started, output)
+}
+
+/// Waits for `child`, started in a group of its own, as `wait_with_output`
+/// does, but for no longer than `limit`: then it and all it started are
+/// killed.
+fn wait_within(
+    mut child: std::process::Child,
+    limit: Duration,
+) -> std::io::Result<std::process::Output> {
+    // Read as it runs, so a full pipe never holds it up.
+    fn read_all(
+        pipe: Option<impl std::io::Read + Send + 'static>,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut out).ok();
+            }
+            out
+        })
+    }
+    let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: kill only sends a signal, to the group the child leads.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            child.wait()?;
+            let minutes = limit.as_secs().div_ceil(60);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("No answer in {minutes} min, so it was stopped"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// Runs a git command that answers yes, exiting with 0, or no, with 1,
@@ -181,7 +248,7 @@ pub(crate) fn run_answer<S: AsRef<OsStr>>(
     input: Option<&str>,
     env: &[(&str, &str)],
 ) -> Result<(bool, String), CoreError> {
-    let (line, started, output) = spawn_git(dir, args, input, env);
+    let (line, started, output) = spawn_git(dir, args, input, env, None);
     let output = output.map_err(|error| {
         console::record(dir, line.clone(), false, started, error.to_string());
         CoreError::new(error)
@@ -209,7 +276,18 @@ pub(crate) fn run_with_env<S: AsRef<OsStr>>(
     input: Option<&str>,
     env: &[(&str, &str)],
 ) -> Result<String, CoreError> {
-    run_bytes(dir, args, input, env).map(|out| String::from_utf8_lossy(&out).into_owned())
+    run_limited(dir, args, input, env, None)
+}
+
+/// Runs git as [`run_with_env`] does, for no longer than `limit` if given.
+fn run_limited<S: AsRef<OsStr>>(
+    dir: &str,
+    args: &[S],
+    input: Option<&str>,
+    env: &[(&str, &str)],
+    limit: Option<Duration>,
+) -> Result<String, CoreError> {
+    run_bytes(dir, args, input, env, limit).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Runs git as [`run_with_env`] does, and gives what it printed as it is.
@@ -218,8 +296,9 @@ fn run_bytes<S: AsRef<OsStr>>(
     args: &[S],
     input: Option<&str>,
     env: &[(&str, &str)],
+    limit: Option<Duration>,
 ) -> Result<Vec<u8>, CoreError> {
-    let (line, started, output) = spawn_git(dir, args, input, env);
+    let (line, started, output) = spawn_git(dir, args, input, env, limit);
     let output = match output {
         Ok(output) => output,
         Err(error) => {
@@ -995,6 +1074,30 @@ mod shortstat_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sh -c script` in a group of its own, its output piped.
+    fn grouped_sh(script: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_command_past_its_limit_is_stopped_with_what_it_started() {
+        let started = Instant::now();
+        let child = grouped_sh("sleep 30 & wait");
+        let error = wait_within(child, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let done = wait_within(grouped_sh("echo hi"), Duration::from_secs(5)).unwrap();
+        assert!(done.status.success());
+        assert_eq!(done.stdout, b"hi\n");
+    }
 
     #[test]
     fn activity_changes_with_edits_and_commits() {

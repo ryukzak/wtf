@@ -130,14 +130,15 @@ fn parse_status_line(line: &str) -> Option<(String, SubmoduleSync)> {
 /// Initializes and checks out the submodules at `only`, or every one with
 /// none given, and theirs, at the commits the worktree at `path` records:
 /// `git submodule update --init --recursive`. Git asks no password, as
-/// with every fetch.
+/// with every fetch; as it may clone whole repositories, it has no time
+/// limit.
 pub fn update_submodules(path: &str, only: &[String]) -> Result<(), crate::CoreError> {
     let mut args = vec!["submodule", "update", "--init", "--recursive"];
     if !only.is_empty() {
         args.push("--");
         args.extend(only.iter().map(String::as_str));
     }
-    git::remote(path, &args)
+    git::remote_within(path, &args, None)
 }
 
 /// Whether the repository at `dir` has nothing that deleting it would
