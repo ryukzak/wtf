@@ -812,6 +812,12 @@ fn message(error: CoreError) -> String {
     message
 }
 
+/// Git refused a pull as the branch and its remote have diverged: plain
+/// `pull` with no `pull.rebase` set, or `pull --ff-only`.
+fn diverged(error: &str) -> bool {
+    error.contains("divergent branches") || error.contains("Not possible to fast-forward")
+}
+
 impl RepoView {
     pub fn new(
         terminal: Entity<TerminalView>,
@@ -1347,15 +1353,28 @@ impl RepoView {
 
     /// Runs a Pull or Push option in the worktree commands run in, then
     /// rebuilds the graph to show what moved.
-    pub fn sync(&mut self, push: bool, option: usize, cx: &mut Context<Self>) {
-        let options = crate::sync::options(push);
-        let (Some(path), Some(option)) = (self.command_path(), options.get(option)) else {
+    pub fn sync(&mut self, push: bool, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(option) = crate::sync::options(push).get(option) {
+            self.run_sync(push, option.args, window, cx);
+        }
+    }
+
+    /// Runs `git` with `args` for a pull, or `git push` with them. A pull
+    /// that stops as the branch and its remote have diverged asks whether
+    /// to rebase or merge, and pulls again so.
+    fn run_sync(
+        &mut self,
+        push: bool,
+        args: &'static [&'static str],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.command_path() else {
             return;
         };
         if self.sync_task.is_some() {
             return;
         }
-        let args = option.args;
         let to = self.push_remote.clone();
         let run = cx.background_executor().spawn(async move {
             match push {
@@ -1363,19 +1382,21 @@ impl RepoView {
                 false => wtf_core::pull(&path, args),
             }
         });
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.sync_task = None;
                 // A pull fetches its remote on the way: the next background
                 // fetch waits from now.
                 if !push {
                     this.fetched_at = Some(now_seconds());
                 }
-                // The user asked for it, so a failure shows in the review
-                // area, as Git said it.
-                if let Err(error) = result {
-                    this.error_message = Some(message(error));
+                match result.map_err(message) {
+                    Err(error) if !push && diverged(&error) => this.ask_how_to_pull(window, cx),
+                    // The user asked for it, so a failure shows in the review
+                    // area, as Git said it.
+                    Err(error) => this.error_message = Some(error),
+                    Ok(()) => {}
                 }
                 this.start_refresh(cx);
                 cx.notify();
@@ -1384,6 +1405,36 @@ impl RepoView {
         });
         self.sync_task = Some((push, task));
         cx.notify();
+    }
+
+    /// Asks how to pull a branch that has diverged from its remote, then
+    /// pulls so; Cancel leaves it as it is.
+    fn ask_how_to_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (ahead, behind) = self.sync_counts();
+        let detail = format!(
+            "The branch has {ahead} commit(s) the remote does not, and the remote {behind} \
+             it does not. Rebase puts yours on top of the remote's; Merge joins both with a \
+             merge commit."
+        );
+        let answer = window.prompt(
+            PromptLevel::Info,
+            "The branch and its remote have diverged",
+            Some(&detail),
+            &["Rebase", "Merge", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let args: &'static [&'static str] = match answer.await {
+                Ok(0) => &["pull", "--rebase"],
+                Ok(1) => &["pull", "--no-rebase"],
+                _ => return,
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.run_sync(false, args, window, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The submodules of the worktree commands run in, each with whether

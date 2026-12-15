@@ -776,10 +776,11 @@ impl Workspace {
                     .gap(px(4.))
                     .px(px(8.))
                     .when(running, |part| part.text_color(theme.secondary))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.sync_menu = None;
-                        this.tabs[this.active].update(cx, |view, cx| view.sync(push, option, cx));
+                        this.tabs[this.active]
+                            .update(cx, |view, cx| view.sync(push, option, window, cx));
                     }))
                     .child(arrow)
                     .when(count > 0, |part| part.child(count.to_string()))
@@ -838,9 +839,9 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|row| row.bg(theme.selection))
                 .when(k == chosen, |row| row.bg(theme.selection.opacity(0.5)))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.sync_menu = None;
-                    this.tabs[this.active].update(cx, |view, cx| view.sync(push, k, cx));
+                    this.tabs[this.active].update(cx, |view, cx| view.sync(push, k, window, cx));
                 }))
                 .child(div().flex_none().child(crate::sync::label(push, option)))
                 .child(div().flex_1())
