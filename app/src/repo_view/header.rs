@@ -477,7 +477,7 @@ impl RepoView {
         };
         let group = || strip_group(theme);
         let mode = |label: &'static str, mode: DiffMode| {
-            option(label, self.diff_mode == mode)
+            option(label, self.diff_pane.mode == mode)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_diff_mode(mode, cx)))
         };
         // As many of the pairs as the strip has room for, in order; the
@@ -496,10 +496,10 @@ impl RepoView {
             // Old and new side by side, or in one column; a split diff with
             // too little room shows in one column anyway.
             group()
-                .child(option("Split", !self.one_column.get()).on_click(
+                .child(option("Split", !self.diff_pane.one_column.get()).on_click(
                     cx.listener(|this, _, window, cx| this.set_unified(false, window, cx)),
                 ))
-                .child(option("Unified", self.one_column.get()).on_click(
+                .child(option("Unified", self.diff_pane.one_column.get()).on_click(
                     cx.listener(|this, _, window, cx| this.set_unified(true, window, cx)),
                 ))
                 .into_any_element(),
@@ -517,7 +517,7 @@ impl RepoView {
                         ("No Wrap", WrapMode::NoWrap),
                     ]
                     .map(|(label, wrap)| {
-                        option(label, self.wrap == wrap).on_click(
+                        option(label, self.diff_pane.wrap == wrap).on_click(
                             cx.listener(move |this, _, window, cx| this.set_wrap(wrap, window, cx)),
                         )
                     }),

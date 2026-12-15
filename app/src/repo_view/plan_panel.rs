@@ -2059,7 +2059,10 @@ impl RepoView {
         let open_color = gpui::hsla(0.09, 0.9, 0.55, 0.16);
         let choices = self.shown_choices();
         let windows = plan::windows(regions);
-        let one = self.unified.unwrap_or(self.one_column.get());
+        let one = self
+            .diff_pane
+            .unified
+            .unwrap_or(self.diff_pane.one_column.get());
         let onto = match &view.plan.onto {
             Onto::Worktree(_) => view.place.clone(),
             Onto::Branch(branch) => branch.clone(),

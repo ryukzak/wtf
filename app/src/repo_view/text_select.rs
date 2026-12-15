@@ -46,14 +46,14 @@ impl RepoView {
         let width = f32::from(bounds.size.width);
         let gutter = diff_view::gutter_width();
         let half = (width - 1.) / 2.;
-        let (pane, left) = match (self.one_column.get(), pane) {
+        let (pane, left) = match (self.diff_pane.one_column.get(), pane) {
             (true, _) => (Pane::Unified, 2. * gutter),
             (false, Some(Pane::Left)) => (Pane::Left, gutter),
             (false, Some(_)) => (Pane::Right, half + 1. + gutter),
             (false, None) if x < half => (Pane::Left, gutter),
             (false, None) => (Pane::Right, half + 1. + gutter),
         };
-        if self.scroll_room.get().1 <= 0. {
+        if self.diff_pane.scroll_room.get().1 <= 0. {
             return None;
         }
         Some((pane, (x - left + self.shift(file)) / self.char_width()))
@@ -95,12 +95,12 @@ impl RepoView {
     fn shift(&self, file: usize) -> f32 {
         match self.file_cols(file) {
             Some(_) => 0.,
-            None => self.diff_x.get(),
+            None => self.diff_pane.x.get(),
         }
     }
 
     fn char_width(&self) -> f32 {
-        self.scroll_room.get().1.max(1.)
+        self.diff_pane.scroll_room.get().1.max(1.)
     }
 
     /// A press on the code: starts a selection there, a word's on a double

@@ -174,7 +174,7 @@ impl RepoView {
         if !self.find.open || query.is_empty() {
             return Rc::new(Vec::new());
         }
-        let one = self.one_column.get();
+        let one = self.diff_pane.one_column.get();
         let sought = match self.find_view() {
             FindView::Snapshot(text) => Sought {
                 query: query.to_string(),
@@ -264,7 +264,7 @@ impl RepoView {
         if self.is_stacked() {
             return FindView::Stacked;
         }
-        match &self.diff {
+        match &self.diff_pane.diff {
             Some(diff) => FindView::Diff(diff),
             None => FindView::None,
         }
@@ -326,10 +326,11 @@ impl RepoView {
         if cols.is_some() {
             return;
         }
-        let (room, char_width) = self.scroll_room.get();
-        let x = self.diff_x.get();
-        let max = self.diff_max_x.get();
-        self.diff_x
+        let (room, char_width) = self.diff_pane.scroll_room.get();
+        let x = self.diff_pane.x.get();
+        let max = self.diff_pane.max_x.get();
+        self.diff_pane
+            .x
             .set(Self::reveal_sideways(text, range, x, room, char_width, max));
     }
 

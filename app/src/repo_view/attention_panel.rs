@@ -772,13 +772,13 @@ impl RepoView {
                 let checks = [
                     !self.snapshot_mode,
                     self.snapshot_mode,
-                    !self.one_column.get(),
-                    self.one_column.get(),
-                    self.diff_mode == DiffMode::Structural,
-                    self.diff_mode == DiffMode::Text,
-                    self.wrap == WrapMode::Wrap,
-                    self.wrap == WrapMode::Auto,
-                    self.wrap == WrapMode::NoWrap,
+                    !self.diff_pane.one_column.get(),
+                    self.diff_pane.one_column.get(),
+                    self.diff_pane.mode == DiffMode::Structural,
+                    self.diff_pane.mode == DiffMode::Text,
+                    self.diff_pane.wrap == WrapMode::Wrap,
+                    self.diff_pane.wrap == WrapMode::Auto,
+                    self.diff_pane.wrap == WrapMode::NoWrap,
                 ];
                 // Where each pair's first mode is among the checks.
                 let first = |pair: usize| -> usize {

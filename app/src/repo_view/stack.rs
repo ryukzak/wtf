@@ -31,7 +31,7 @@ impl RepoView {
             self.stack.scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.stack.loading = true;
         }
-        let (files, mode) = (self.files.clone(), self.diff_mode);
+        let (files, mode) = (self.files.clone(), self.diff_pane.mode);
         // With too many files to open at once, folded ones wait to be opened
         // before their diffs are worked out.
         let skip: Vec<bool> = files
@@ -117,7 +117,7 @@ impl RepoView {
                     .cloned()
                     .unwrap_or_default()
             },
-            self.one_column.get(),
+            self.diff_pane.one_column.get(),
         );
         self.preview_stack();
         // Only changed rows shown count: folded files, the lines between
@@ -345,7 +345,7 @@ impl RepoView {
 
     /// A diff's rows as they show now: split or in one column.
     pub(super) fn shown_rows<'a>(&self, diff: &'a FileDiff) -> &'a [wtf_core::DiffRow] {
-        diff_view::shown(diff, self.one_column.get())
+        diff_view::shown(diff, self.diff_pane.one_column.get())
     }
 
     /// Shows diffs in one column, or split, until the room changes enough
@@ -356,8 +356,8 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.unified = Some(unified);
-        self.diff_x.set(0.);
+        self.diff_pane.unified = Some(unified);
+        self.diff_pane.x.set(0.);
         self.sync_wrap(window, cx);
         cx.notify();
     }
@@ -377,11 +377,11 @@ impl RepoView {
     /// chosen, with Auto in the files Settings always wrap, nowhere with
     /// No Wrap.
     pub(super) fn file_cols(&self, file: usize) -> Option<usize> {
-        self.wrap_cols.filter(|_| self.wraps_file(file))
+        self.diff_pane.wrap_cols.filter(|_| self.wraps_file(file))
     }
 
     pub(super) fn wraps_file(&self, file: usize) -> bool {
-        match self.wrap {
+        match self.diff_pane.wrap {
             WrapMode::Wrap => true,
             WrapMode::NoWrap => false,
             WrapMode::Auto => self.wrapped_files.get(file).copied().unwrap_or(false),
@@ -391,8 +391,8 @@ impl RepoView {
     /// Wraps long diff lines, lets them run on to scroll sideways, or, on
     /// Auto, wraps those of the files Settings name.
     pub(super) fn set_wrap(&mut self, wrap: WrapMode, window: &mut Window, cx: &mut Context<Self>) {
-        self.wrap = wrap;
-        self.diff_x.set(0.);
+        self.diff_pane.wrap = wrap;
+        self.diff_pane.x.set(0.);
         self.snapshot_x.set(0.);
         self.sync_wrap(window, cx);
         cx.notify();
@@ -405,9 +405,9 @@ impl RepoView {
         let width = |scroll: &UniformListScrollHandle| {
             f32::from(scroll.0.borrow().base_handle.bounds().size.width)
         };
-        let widths = (width(&self.stack.scroll), width(&self.diff_scroll));
-        if widths != self.diff_width.get() {
-            self.diff_width.set(widths);
+        let widths = (width(&self.stack.scroll), width(&self.diff_pane.scroll));
+        if widths != self.diff_pane.width.get() {
+            self.diff_pane.width.set(widths);
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         // One column or two, by choice or by the room there is; picked
@@ -420,15 +420,16 @@ impl RepoView {
         // stands until then.
         let fits = self.one_column_for(width, !self.stack.items.is_empty(), window);
         if self
+            .diff_pane
             .one_column_by_room
             .replace(Some(fits))
             .is_some_and(|was| was != fits)
         {
-            self.unified = None;
+            self.diff_pane.unified = None;
         }
-        let one = self.unified.unwrap_or(fits);
-        if one != self.one_column.get() {
-            self.one_column.set(one);
+        let one = self.diff_pane.unified.unwrap_or(fits);
+        if one != self.diff_pane.one_column.get() {
+            self.diff_pane.one_column.set(one);
             self.line_selection = None;
             // Rows count differently in one column than in two.
             self.revealed_rows.clear();
@@ -456,8 +457,8 @@ impl RepoView {
             .is_some_and(preferences::preview_files);
         let default_changed = preview_default != self.preview_default;
         self.preview_default = preview_default;
-        if cols != self.wrap_cols || previews_moved || default_changed {
-            self.wrap_cols = cols;
+        if cols != self.diff_pane.wrap_cols || previews_moved || default_changed {
+            self.diff_pane.wrap_cols = cols;
             self.restack();
         }
     }
@@ -481,7 +482,7 @@ impl RepoView {
     /// of it, less the line numbers and, where lines are picked for staging,
     /// the bar marking them.
     fn code_width(&self, width: f32, stacked: bool) -> f32 {
-        match self.one_column.get() {
+        match self.diff_pane.one_column.get() {
             true => (width - self.line_bar(stacked) - 2. * diff_view::gutter_width()).max(0.),
             false => self.split_code_width(width, stacked),
         }
@@ -508,9 +509,11 @@ impl RepoView {
             true => (widest as f32 * code_char_width(window) - room + 8.).max(0.),
             false => 0.,
         };
-        self.diff_max_x.set(max);
-        self.scroll_room.set((room, code_char_width(window)));
-        self.diff_x.set(self.diff_x.get().min(max));
+        self.diff_pane.max_x.set(max);
+        self.diff_pane
+            .scroll_room
+            .set((room, code_char_width(window)));
+        self.diff_pane.x.set(self.diff_pane.x.get().min(max));
     }
 
     /// How a row's code fits: wrapped at `cols`, as its line `part`, or
@@ -520,13 +523,13 @@ impl RepoView {
             Some(cols) => diff_view::Fit::Wrap { cols, part },
             None => {
                 // The characters up to the view's right edge, as scrolled.
-                let (room, char_width) = self.scroll_room.get();
+                let (room, char_width) = self.diff_pane.scroll_room.get();
                 let shown = match char_width > 0. && room > 0. {
-                    true => ((self.diff_x.get() + room) / char_width).floor() as usize,
+                    true => ((self.diff_pane.x.get() + room) / char_width).floor() as usize,
                     false => usize::MAX,
                 };
                 diff_view::Fit::Scroll {
-                    x: self.diff_x.get(),
+                    x: self.diff_pane.x.get(),
                     shown,
                 }
             }
@@ -541,13 +544,13 @@ impl RepoView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.wrap == WrapMode::Wrap {
+        if self.diff_pane.wrap == WrapMode::Wrap {
             return;
         }
         let dx = f32::from(event.delta.pixel_delta(px(diff_view::row_height())).x);
-        let x = (self.diff_x.get() - dx).clamp(0., self.diff_max_x.get());
-        if x != self.diff_x.get() {
-            self.diff_x.set(x);
+        let x = (self.diff_pane.x.get() - dx).clamp(0., self.diff_pane.max_x.get());
+        if x != self.diff_pane.x.get() {
+            self.diff_pane.x.set(x);
             cx.notify();
         }
     }
@@ -585,7 +588,7 @@ impl RepoView {
             .get(file)
             .and_then(|diff| diff.as_ref().ok())
             .map_or(0, |diff| {
-                diff_view::shown(diff, self.one_column.get()).len()
+                diff_view::shown(diff, self.diff_pane.one_column.get()).len()
             });
         let (above, below) = (start > 0, end < rows);
         let count = end - start;
@@ -730,7 +733,10 @@ impl RepoView {
                 self.files.get(file)?,
                 self.stack.diffs.get(file)?.as_ref().ok()?,
             ),
-            None => (self.files.get(self.selected_file?)?, self.diff.as_ref()?),
+            None => (
+                self.files.get(self.selected_file?)?,
+                self.diff_pane.diff.as_ref()?,
+            ),
         };
         let path = path.path().to_string();
         let dark = theme.dark;
@@ -1207,7 +1213,7 @@ impl RepoView {
                                     theme,
                                     colors.as_deref(),
                                     fit,
-                                    self.one_column.get(),
+                                    self.diff_pane.one_column.get(),
                                     self.selected_in(file, index),
                                     &self.found_in(file, index, theme),
                                 )
@@ -1228,7 +1234,7 @@ impl RepoView {
                                         .when(bottom, |f| f.border_b_2().rounded_b(px(3.)))
                                         .border_color(theme.accent.opacity(0.85))
                                 };
-                                match self.one_column.get() {
+                                match self.diff_pane.one_column.get() {
                                     true => line.child(frame().left_0().right_0()),
                                     false => line
                                         .child(frame().left_0().w(gpui::relative(0.5)))

@@ -202,6 +202,57 @@ struct Snapshot {
     lines: RefCell<Option<Rc<Vec<String>>>>,
 }
 
+/// The diff pane: how it shows diffs, and the open file's diff when files
+/// show one at a time.
+struct DiffPane {
+    /// The open file's diff, when files show one at a time.
+    diff: Option<FileDiff>,
+    task: Option<Task<()>>,
+    loading: bool,
+    scroll: UniformListScrollHandle,
+    mode: DiffMode,
+    /// Long diff lines wrap; otherwise they run on and scroll sideways.
+    wrap: WrapMode,
+    /// Diffs in one column or split, as chosen by hand; `None` to go by
+    /// the room there is.
+    unified: Option<bool>,
+    /// What the room called for when last drawn: a change drops a choice.
+    one_column_by_room: Cell<Option<bool>>,
+    /// Whether diffs show in one column now, by choice or for want of room.
+    one_column: Cell<bool>,
+    /// How far the diff's code is scrolled sideways, and how far it can go.
+    x: Cell<f32>,
+    max_x: Cell<f32>,
+    /// The room for code a side has, and a character's width: where lines
+    /// run past the edge.
+    scroll_room: Cell<(f32, f32)>,
+    /// The diff's width when last drawn, and the characters a side then
+    /// holds, which the wrapped all-files view is laid out at.
+    width: Cell<(f32, f32)>,
+    wrap_cols: Option<usize>,
+}
+
+impl Default for DiffPane {
+    fn default() -> Self {
+        Self {
+            diff: None,
+            task: None,
+            loading: false,
+            scroll: UniformListScrollHandle::new(),
+            mode: DiffMode::Text,
+            wrap: WrapMode::Auto,
+            unified: None,
+            one_column_by_room: Cell::new(None),
+            one_column: Cell::new(false),
+            x: Cell::new(0.),
+            max_x: Cell::new(0.),
+            scroll_room: Cell::new((0., 0.)),
+            width: Cell::new((-1., -1.)),
+            wrap_cols: None,
+        }
+    }
+}
+
 /// The Snapshot's reads under way.
 #[derive(Default)]
 struct SnapshotTasks {
@@ -640,28 +691,8 @@ pub struct RepoView {
     /// Where Shift-click ranges in the commit list start.
     commit_anchor: Option<usize>,
     files: Vec<ChangedFile>,
-    diff: Option<FileDiff>,
     selected_file: Option<usize>,
-    diff_mode: DiffMode,
-    /// Long diff lines wrap; otherwise they run on and scroll sideways.
-    wrap: WrapMode,
-    /// Diffs in one column or split, as chosen by hand; `None` to go by
-    /// the room there is.
-    unified: Option<bool>,
-    /// What the room called for when last drawn: a change drops a choice.
-    one_column_by_room: Cell<Option<bool>>,
-    /// Whether diffs show in one column now, by choice or for want of room.
-    one_column: Cell<bool>,
-    /// How far the diff's code is scrolled sideways, and how far it can go.
-    diff_x: Cell<f32>,
-    diff_max_x: Cell<f32>,
-    /// The room for code a side has, and a character's width: where lines
-    /// run past the edge.
-    scroll_room: Cell<(f32, f32)>,
-    /// The diff's width when last drawn, and the characters a side then
-    /// holds, which the wrapped all-files view is laid out at.
-    diff_width: Cell<(f32, f32)>,
-    wrap_cols: Option<usize>,
+    diff_pane: DiffPane,
     /// Markdown files show as they read, not as their source.
     /// Files switched to show as they read, or as written, by path; the
     /// rest go by the project's setting.
@@ -793,7 +824,6 @@ pub struct RepoView {
     /// What a diff changes, by its range: files, lines added and removed.
     totals: Option<(DiffRange, (usize, u64, u64))>,
     totals_task: Option<Task<()>>,
-    is_loading_diff: bool,
     error_message: Option<String>,
 
     /// The window is the one in front; with `active`, how often to refresh.
@@ -834,8 +864,6 @@ pub struct RepoView {
     remotes: Remotes,
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
-    diff_task: Option<Task<()>>,
-    diff_scroll: UniformListScrollHandle,
 }
 
 fn message(error: CoreError) -> String {
@@ -953,18 +981,8 @@ impl RepoView {
             narrowed: Vec::new(),
             commit_anchor: None,
             files: Vec::new(),
-            diff: None,
             selected_file: None,
-            diff_mode: DiffMode::Text,
-            wrap: WrapMode::Auto,
-            unified: None,
-            one_column_by_room: Cell::new(None),
-            one_column: Cell::new(false),
-            diff_x: Cell::new(0.),
-            diff_max_x: Cell::new(0.),
-            scroll_room: Cell::new((0., 0.)),
-            diff_width: Cell::new((-1., -1.)),
-            wrap_cols: None,
+            diff_pane: DiffPane::default(),
             previewed: HashMap::new(),
             preview_default: false,
             previews: HashMap::new(),
@@ -1030,7 +1048,6 @@ impl RepoView {
             strip_height: Cell::new(0.),
             totals: None,
             totals_task: None,
-            is_loading_diff: false,
             error_message: None,
             show_all_commands: false,
             window_active: true,
@@ -1051,8 +1068,6 @@ impl RepoView {
             remotes: Remotes::default(),
             commits_task: None,
             files_task: None,
-            diff_task: None,
-            diff_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -2795,8 +2810,8 @@ impl RepoView {
     }
 
     fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
-        if self.diff_mode != mode {
-            self.diff_mode = mode;
+        if self.diff_pane.mode != mode {
+            self.diff_pane.mode = mode;
             self.reload_changes(cx);
         }
     }
@@ -2845,28 +2860,28 @@ impl RepoView {
 
     /// A refresh keeps the current diff and scroll position until the new one is ready.
     fn load_diff(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        self.diff_task = None;
+        self.diff_pane.task = None;
         if !refresh {
-            self.diff = None;
-            self.is_loading_diff = false;
+            self.diff_pane.diff = None;
+            self.diff_pane.loading = false;
         }
         let (Some(repo_path), Some(file)) = (
             self.repo_path.clone(),
             self.selected_file.and_then(|index| self.files.get(index)),
         ) else {
-            self.diff = None;
+            self.diff_pane.diff = None;
             return;
         };
-        self.is_loading_diff = !refresh;
-        let (file, mode) = (file.clone(), self.diff_mode);
+        self.diff_pane.loading = !refresh;
+        let (file, mode) = (file.clone(), self.diff_pane.mode);
         let text_diff = preferences::text_diff_rule(&repo_path);
         let load = cx
             .background_executor()
             .spawn(async move { wtf_core::file_diff(&repo_path, &file, mode, &text_diff) });
-        self.diff_task = Some(cx.spawn(async move |this, cx| {
+        self.diff_pane.task = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
-                this.is_loading_diff = false;
+                this.diff_pane.loading = false;
                 match result {
                     Ok(diff) => {
                         if !refresh {
@@ -2877,10 +2892,11 @@ impl RepoView {
                                 0 => 0,
                                 row => this.below_bar(row),
                             };
-                            this.diff_scroll
+                            this.diff_pane
+                                .scroll
                                 .scroll_to_item_strict(row, ScrollStrategy::Top);
                         }
-                        this.diff = Some(diff);
+                        this.diff_pane.diff = Some(diff);
                         this.syntax.borrow_mut().clear();
                         this.syntax_generation.set(this.syntax_generation.get() + 1);
                         this.error_message = None;
@@ -2943,13 +2959,13 @@ impl RepoView {
         });
         let console = self.console_open(cx).then_some("console");
         let snapshot = self.snapshot_mode.then_some("snapshot");
-        let structural = (self.diff_mode == DiffMode::Structural).then_some("structural");
-        let wrap = match self.wrap {
+        let structural = (self.diff_pane.mode == DiffMode::Structural).then_some("structural");
+        let wrap = match self.diff_pane.wrap {
             WrapMode::Wrap => Some("wrap"),
             WrapMode::Auto => None,
             WrapMode::NoWrap => Some("nowrap"),
         };
-        let unified = self.unified.map(|one| match one {
+        let unified = self.diff_pane.unified.map(|one| match one {
             true => "one-column",
             false => "split",
         });
@@ -2980,7 +2996,7 @@ impl RepoView {
                     self.snapshot_mode = true;
                     self.side_panel = Some(SidePanel::Files);
                 }
-                "structural" => self.diff_mode = DiffMode::Structural,
+                "structural" => self.diff_pane.mode = DiffMode::Structural,
                 _ if panel.starts_with(PREVIEW_PANEL) => {
                     let rest = &panel[PREVIEW_PANEL.len()..];
                     if let Some(path) = rest.get(1..) {
@@ -2988,10 +3004,10 @@ impl RepoView {
                             .insert(path.to_string(), rest.starts_with('1'));
                     }
                 }
-                "wrap" => self.wrap = WrapMode::Wrap,
-                "nowrap" => self.wrap = WrapMode::NoWrap,
-                "one-column" => self.unified = Some(true),
-                "split" => self.unified = Some(false),
+                "wrap" => self.diff_pane.wrap = WrapMode::Wrap,
+                "nowrap" => self.diff_pane.wrap = WrapMode::NoWrap,
+                "one-column" => self.diff_pane.unified = Some(true),
+                "split" => self.diff_pane.unified = Some(false),
                 _ => {}
             }
         }
@@ -3122,7 +3138,7 @@ impl RepoView {
             .as_deref()
             .and_then(|path| Path::new(path).file_name());
         let name = name.map_or("wtf".into(), |name| name.to_string_lossy());
-        match &self.diff {
+        match &self.diff_pane.diff {
             Some(diff) => format!("{name} — {}", diff.language),
             None => name.into_owned(),
         }
@@ -3412,21 +3428,29 @@ impl RepoView {
                 ))
                 .into_any_element();
         }
-        if self.is_loading_diff {
+        if self.diff_pane.loading {
             return self.with_header(placeholder("Loading…", None, theme), theme, window, cx);
         }
-        let shown = match &self.diff {
+        let shown = match &self.diff_pane.diff {
             Some(diff) if !self.shown_rows(diff).is_empty() => {
                 let spacers = self.header_rows();
-                let width = self.diff_scroll.0.borrow().base_handle.bounds().size.width;
+                let width = self
+                    .diff_pane
+                    .scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .bounds()
+                    .size
+                    .width;
                 let cols =
                     self.wrap_cols_for(f32::from(width), false, window)
                         .filter(|_| match self.selected_file {
                             Some(file) => self.wraps_file(file),
-                            None => self.wrap == WrapMode::Wrap,
+                            None => self.diff_pane.wrap == WrapMode::Wrap,
                         });
                 let widest = diff_view::widest_changed(self.shown_rows(diff));
-                let one = self.one_column.get();
+                let one = self.diff_pane.one_column.get();
                 self.track_widest(widest, f32::from(width), false, window);
                 // Wrapped, each row takes as many list rows as it has lines.
                 let lines: Rc<Vec<(usize, usize)>> = Rc::new(match cols {
@@ -3449,7 +3473,8 @@ impl RepoView {
                     {
                         let part = Self::wrapped_part(&side.text, hit.range.start, cols);
                         if let Some(at) = lines.iter().position(|&line| line == (hit.row, part)) {
-                            self.diff_scroll
+                            self.diff_pane
+                                .scroll
                                 .scroll_to_item(spacers + at, ScrollStrategy::Center);
                         }
                         self.reveal_diff_sideways(&side.text, &hit.range, cols);
@@ -3461,6 +3486,7 @@ impl RepoView {
                     cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let theme = Theme::for_appearance(window.appearance());
                         let rows = this
+                            .diff_pane
                             .diff
                             .as_ref()
                             .map_or(&[][..], |diff| diff_view::shown(diff, one));
@@ -3487,14 +3513,14 @@ impl RepoView {
                             .collect()
                     }),
                 ))
-                .track_scroll(self.diff_scroll.clone())
+                .track_scroll(self.diff_pane.scroll.clone())
                 .size_full()
                 .font_family(preferences::code_font())
                 .font_weight(preferences::code_weight())
                 .text_size(px(preferences::code_size()))
                 .line_height(px(diff_view::row_height()));
                 let scroll_y =
-                    f32::from(-self.diff_scroll.0.borrow().base_handle.offset().y).max(0.);
+                    f32::from(-self.diff_pane.scroll.0.borrow().base_handle.offset().y).max(0.);
                 // The pane takes its parent's height, as the all-files one does
                 // in its column; otherwise the list has none and shows nothing.
                 return div()
@@ -4289,7 +4315,9 @@ impl RepoView {
     fn changed_lines(&self, path: &str) -> HashSet<u32> {
         let index = self.files.iter().position(|file| file.path() == path);
         let diff = match index {
-            Some(i) if self.selected_file == Some(i) && self.diff.is_some() => self.diff.as_ref(),
+            Some(i) if self.selected_file == Some(i) && self.diff_pane.diff.is_some() => {
+                self.diff_pane.diff.as_ref()
+            }
             Some(i) => self.stack.diffs.get(i).and_then(|diff| diff.as_ref().ok()),
             None => None,
         };
@@ -4958,7 +4986,7 @@ impl RepoView {
         let fresh = self.snapshot_text_is_current(&path)
             && self.files_task.is_none()
             && !self.stack.loading
-            && !self.is_loading_diff;
+            && !self.diff_pane.loading;
         let kept = self.snapshot.tints.borrow().clone();
         let changed: Rc<HashSet<u32>> = match (fresh, kept) {
             (true, _) => {
@@ -4977,7 +5005,7 @@ impl RepoView {
             .filter(|(shown, _, _)| *shown == path)
             .map(|&(_, anchor, head)| (anchor.min(head), anchor.max(head)));
         // Long lines wrap at the view's edge, or run on and scroll sideways.
-        let wraps = match self.wrap {
+        let wraps = match self.diff_pane.wrap {
             WrapMode::Wrap => true,
             WrapMode::NoWrap => false,
             WrapMode::Auto => self.wrap_rule.takes(&path, 0),
