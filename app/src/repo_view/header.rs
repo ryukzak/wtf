@@ -800,9 +800,7 @@ impl RepoView {
                     .p(px(2.))
                     .cursor_pointer()
                     .child(match summarizing {
-                        true => {
-                            working_mark("summary-mark-working", size, theme).into_any_element()
-                        }
+                        true => working_mark("summary-mark-working", size, theme, window),
                         false => ai_mark(size, None, theme).into_any_element(),
                     })
                     .tooltip(move |_, cx| {

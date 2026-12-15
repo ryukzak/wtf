@@ -114,7 +114,7 @@ impl RepoView {
             cx.processor(|this, row: usize, window, cx| {
                 let theme = Theme::for_appearance(window.appearance());
                 this.next_bar_summary(cx);
-                this.line_row(row, &theme, cx)
+                this.line_row(row, &theme, window, cx)
             }),
         );
         // The wheel, taken before the list sees it: GPUI's list adds up the
@@ -568,7 +568,13 @@ impl RepoView {
         rows
     }
 
-    fn line_row(&self, row: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn line_row(
+        &self,
+        row: usize,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(line_row) = self.commit_rows.borrow().get(row).cloned() else {
             return div().into_any_element();
         };
@@ -593,7 +599,7 @@ impl RepoView {
                     _ => (String::new(), false),
                 };
                 let mark = match waiting {
-                    true => working_mark("summarizing-unpushed", size, theme).into_any_element(),
+                    true => working_mark("summarizing-unpushed", size, theme, window),
                     false => ai_mark(size, None, theme).into_any_element(),
                 };
                 // Waiting on the first one, a shimmer says what is coming.
@@ -719,7 +725,7 @@ impl RepoView {
                 count,
                 covered,
                 folded,
-            } => self.bar_header(index, count, covered, folded, theme, cx),
+            } => self.bar_header(index, count, covered, folded, theme, window, cx),
             LineRow::Detached(info) => {
                 let current = self.current_worktree_node();
                 let label = current
@@ -892,6 +898,7 @@ impl RepoView {
 
     /// A bar's caption, on one line: a chevron that folds it, its summary
     /// or what stands for one, then its count and age.
+    #[allow(clippy::too_many_arguments)]
     fn bar_header(
         &self,
         index: usize,
@@ -899,6 +906,7 @@ impl RepoView {
         covered: bool,
         folded: bool,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let node = &self.graph.nodes[index];
@@ -954,7 +962,7 @@ impl RepoView {
         // with the commits' summaries.
         let size = (preferences::ui_size() * 0.7).round();
         let mark = match (waiting, summarized) {
-            (true, _) => Some(working_mark(("summarizing", index), size, theme).into_any_element()),
+            (true, _) => Some(working_mark(("summarizing", index), size, theme, window)),
             (false, true) => Some(ai_mark(size, None, theme).into_any_element()),
             _ => None,
         };

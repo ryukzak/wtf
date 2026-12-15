@@ -350,13 +350,23 @@ pub fn working_mark(
     id: impl Into<gpui::ElementId>,
     size: f32,
     theme: &Theme,
-) -> gpui::AnimationElement<gpui::Div> {
+    window: &Window,
+) -> AnyElement {
     let (bright, dim) = (theme.foreground, theme.secondary);
+    // Each frame of it draws the whole window again: in one not in use, it
+    // keeps still.
+    if !window.is_window_active() {
+        return div()
+            .flex_none()
+            .child(dots(size, None, bright, dim))
+            .into_any_element();
+    }
     div()
         .flex_none()
         .with_animation(id, working_animation(), move |mark, delta| {
             mark.child(dots(size, Some(delta), bright, dim))
         })
+        .into_any_element()
 }
 
 /// `from` blended toward `to` by `amount`, 0 to 1, in RGB.

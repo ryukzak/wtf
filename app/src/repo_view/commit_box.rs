@@ -539,6 +539,7 @@ impl RepoView {
                                         "writing-message",
                                         (preferences::ui_size() * 0.85).round(),
                                         theme,
+                                        window,
                                     ))
                                     .child(shimmer(
                                         "writing-message-text",

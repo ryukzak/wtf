@@ -572,8 +572,8 @@ impl Workspace {
                     group
                         .child(self.sync_button(false, theme, cx))
                         .child(self.sync_button(true, theme, cx))
-                        .child(self.fetch_button(theme, cx))
-                        .children(self.submodule_button(theme, cx))
+                        .child(self.fetch_button(theme, window, cx))
+                        .children(self.submodule_button(theme, window, cx))
                 })
         })
     }
@@ -612,7 +612,12 @@ impl Workspace {
 
     /// Fetches every remote now, as the background fetches do; the graph
     /// then marks branches whose remote is gone. It deletes nothing.
-    fn fetch_button(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn fetch_button(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let view = self.tabs[self.active].read(cx);
         let running = view.fetching();
         let last = view
@@ -642,8 +647,8 @@ impl Workspace {
                     "fetch-working",
                     crate::preferences::ui_size(),
                     theme,
-                )
-                .into_any_element(),
+                    window,
+                ),
                 false => div().child("↻").into_any_element(),
             })
             .tooltip(move |_, cx| {
@@ -657,7 +662,12 @@ impl Workspace {
 
     /// Initializes and updates the submodules, in a repository with any:
     /// how many are not checked out as recorded shows on it.
-    fn submodule_button(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn submodule_button(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         use wtf_core::SubmoduleSync;
         let view = self.tabs[self.active].read(cx);
         let states = view.submodule_states();
@@ -700,8 +710,8 @@ impl Workspace {
                         "submodules-working",
                         crate::preferences::ui_size(),
                         theme,
-                    )
-                    .into_any_element(),
+                        window,
+                    ),
                     false => div().child("⧉").into_any_element(),
                 })
                 .when(count > 0 && !running, |button| {
