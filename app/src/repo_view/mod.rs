@@ -136,6 +136,7 @@ actions!(
         PruneRemotes,
         UpdateSubmodules,
         StashChanges,
+        CreateBranch,
         UndoRewrite,
         OpenWorktreeWith,
         ToggleSnapshot,
@@ -3914,6 +3915,19 @@ impl Render for RepoView {
             .on_action(cx.listener(|this, _: &StashChanges, window, cx| {
                 if let Some(path) = this.command_path() {
                     this.open_stash_picker(path, window, cx);
+                }
+            }))
+            // A new branch at the HEAD of the worktree commands run in.
+            .on_action(cx.listener(|this, _: &CreateBranch, window, _| {
+                if let Some(commit) = this
+                    .command_path()
+                    .and_then(|path| wtf_core::resolve(&path, "HEAD"))
+                {
+                    let kind = PromptKind::NewBranch {
+                        commit,
+                        worktree: false,
+                    };
+                    this.show_prompt(kind, String::new(), window);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSnapshot, window, cx| {
