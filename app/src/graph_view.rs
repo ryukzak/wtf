@@ -119,10 +119,16 @@ fn branch_target(graph: &WorkflowGraph, name: &str, commit: String) -> Target {
         .nodes
         .iter()
         .position(|node| node.kind != NodeKind::Uncommitted && node.refs.iter().any(|r| r == name));
+    let upstream = graph
+        .branches
+        .iter()
+        .find(|branch| branch.name == name && !branch.remote && !branch.worktree)
+        .and_then(|branch| Some((branch.upstream.clone()?, branch.behind)));
     Target::Branch {
         name: name.to_string(),
         commit,
         leaf: node.and_then(|node| grows_alone(graph, node, node)),
+        upstream,
     }
 }
 
@@ -1169,13 +1175,70 @@ pub fn sync_badge(graph: &WorkflowGraph, name: &str) -> Option<String> {
         .branches
         .iter()
         .find(|branch| branch.name == name && !branch.remote)?;
-    let counts = [("↑", branch.ahead), ("↓", branch.behind)];
+    // Diverged, by what the commits are: rewritten, new, and lost to a
+    // force-push; those from the main branch are not the branch's own.
+    let counts = match branch.divergence {
+        Some(d) => vec![("↻", d.rewritten), ("↑", d.new), ("↓", d.lost)],
+        None => vec![("↑", branch.ahead), ("↓", branch.behind)],
+    };
     let parts: Vec<String> = counts
         .iter()
         .filter(|(_, count)| *count > 0)
         .map(|(arrow, count)| format!("{arrow}{count}"))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// What a diverged branch's badge stands for, in words: how it differs
+/// from its upstream, and what a push does to that.
+pub fn sync_tip(graph: &WorkflowGraph, name: &str) -> Option<String> {
+    let branch = graph
+        .branches
+        .iter()
+        .find(|branch| branch.name == name && !branch.remote)?;
+    let d = branch.divergence?;
+    let upstream = branch.upstream.as_deref()?;
+    let mut parts = Vec::new();
+    if d.rewritten > 0 {
+        parts.push(format!("{} rewritten", d.rewritten));
+    }
+    if d.new > 0 {
+        parts.push(format!("{} new", d.new));
+    }
+    if d.from_main > 0 {
+        parts.push(format!("{} from {}", d.from_main, graph.main));
+    }
+    let lead = match d.rewritten > 0 && d.from_main > 0 {
+        true => format!("Rebased onto {}", graph.main),
+        false => format!("Apart from {upstream}"),
+    };
+    let push = match force_push_loss(branch) {
+        Some(words) => format!("A force-push {words}."),
+        None => {
+            let remote = upstream
+                .split_once('/')
+                .map_or("origin", |(remote, _)| remote);
+            format!("A push goes to {remote}/{name}; {upstream} stays as it is.")
+        }
+    };
+    Some(format!("{lead}: {}. {push}", parts.join(", ")))
+}
+
+/// What a force-push of a diverged branch does to its upstream, as "loses
+/// nothing on origin/fix"; none when the branch pushes to its own name, as
+/// one tracking an upstream of another name does, leaving that alone.
+pub fn force_push_loss(branch: &wtf_core::Branch) -> Option<String> {
+    let d = branch.divergence?;
+    let upstream = branch.upstream.as_deref()?;
+    let (_, name) = upstream.split_once('/')?;
+    if name != branch.name {
+        return None;
+    }
+    Some(match d.lost {
+        0 => format!("loses nothing on {upstream}"),
+        1 => format!("drops 1 commit only {upstream} has"),
+        n => format!("drops {n} commits only {upstream} has"),
+    })
 }
 
 /// How much a stale note widens its label, roughly.
@@ -1325,6 +1388,8 @@ struct BranchLook {
     remote: Option<Remote>,
     faded: bool,
     age: Option<String>,
+    /// What its counts stand for, when it has diverged from its upstream.
+    tip: Option<String>,
 }
 
 impl BranchLook {
@@ -1337,6 +1402,7 @@ impl BranchLook {
             remote: remote_of(graph, name),
             faded: stale_note(graph, name).is_some(),
             age: idle_age(graph, name),
+            tip: sync_tip(graph, name),
         }
     }
 
@@ -1363,12 +1429,21 @@ impl BranchLook {
             .as_ref()
             .and_then(|remote| remote_cloud(remote, dot_color, theme));
         let counts = match &self.remote {
-            Some(Remote::Apart(counts)) => Some(
-                div()
+            Some(Remote::Apart(counts)) => {
+                let counts = div()
                     .ml(px(z(NOTE_GAP) / 2.))
                     .opacity(0.8)
-                    .child(counts.clone()),
-            ),
+                    .child(counts.clone());
+                Some(match self.tip.clone() {
+                    Some(tip) => counts
+                        .id(SharedString::from(format!("sync-tip-{shown}")))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::workspace::TabPreview(tip.clone())).into()
+                        })
+                        .into_any_element(),
+                    None => counts.into_any_element(),
+                })
+            }
             _ => None,
         };
         let age = self
@@ -2809,31 +2884,6 @@ fn menu_label(
         .into_any_element()
 }
 
-/// A chevron pointing left or right, drawn so it sits on its box's centre
-/// whatever the font.
-pub fn chevron(left: bool, color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let (o, w, h) = (bounds.origin, bounds.size.width, bounds.size.height);
-            let (near, far) = match left {
-                true => (o.x + w * 0.25, o.x + w * 0.75),
-                false => (o.x + w * 0.75, o.x + w * 0.25),
-            };
-            let mut path = PathBuilder::stroke(px(z(2.)));
-            path.move_to(point(far, o.y + h * 0.1));
-            path.line_to(point(near, o.y + h * 0.5));
-            path.line_to(point(far, o.y + h * 0.9));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .flex_none()
-    .w(px(z(7.)))
-    .h(px(z(10.)))
-}
-
 /// The other half of a branch's pair: a local branch's remote one, or the
 /// local branch tracking a remote one.
 fn partner(graph: &WorkflowGraph, name: &str) -> Option<String> {
@@ -3870,5 +3920,55 @@ mod tests {
         assert!(place.y < main_y, "above the main row");
         assert!(place.x > layout.nodes[0].1, "after its commit");
         assert_eq!(layout.nodes[1].2, main_y, "history stays in its row");
+    }
+
+    #[test]
+    fn a_rebased_branch_says_what_its_commits_are() {
+        let rebased = |name: &str, upstream: &str, lost: u32| wtf_core::Branch {
+            name: name.to_string(),
+            upstream: Some(upstream.to_string()),
+            ahead: 20,
+            behind: 7 + lost,
+            divergence: Some(wtf_core::Divergence {
+                new: 0,
+                rewritten: 7,
+                from_main: 13,
+                lost,
+            }),
+            ..Default::default()
+        };
+        let graph = WorkflowGraph {
+            main: "master".to_string(),
+            branches: vec![
+                rebased("fix", "origin/fix", 0),
+                rebased("late", "origin/late", 2),
+                rebased("sync-strip", "origin/wip", 0),
+            ],
+            ..Default::default()
+        };
+        // The commits by what they are, not by hash: nothing new, none lost.
+        assert_eq!(sync_badge(&graph, "fix").as_deref(), Some("↻7"));
+        assert_eq!(
+            sync_tip(&graph, "fix").as_deref(),
+            Some(
+                "Rebased onto master: 7 rewritten, 13 from master. \
+                 A force-push loses nothing on origin/fix."
+            )
+        );
+        // What only the remote has is what a force-push drops.
+        assert_eq!(sync_badge(&graph, "late").as_deref(), Some("↻7 ↓2"));
+        assert!(
+            sync_tip(&graph, "late")
+                .unwrap()
+                .ends_with("drops 2 commits only origin/late has.")
+        );
+        // Tracking an upstream of another name, it pushes to its own.
+        assert_eq!(
+            sync_tip(&graph, "sync-strip").as_deref(),
+            Some(
+                "Rebased onto master: 7 rewritten, 13 from master. \
+                 A push goes to origin/sync-strip; origin/wip stays as it is."
+            )
+        );
     }
 }

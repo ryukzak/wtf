@@ -44,6 +44,7 @@ mod previews;
 mod search;
 mod stack;
 mod staging;
+mod sync_strip;
 mod text_select;
 mod time;
 mod trees;
@@ -135,6 +136,7 @@ actions!(
         PruneRemotes,
         UpdateSubmodules,
         StashChanges,
+        CreateBranch,
         UndoRewrite,
         OpenWorktreeWith,
         ToggleSnapshot,
@@ -341,8 +343,9 @@ struct CommitDraft {
 struct Remotes {
     /// A fetch of the remotes under way.
     fetch_task: Option<Task<()>>,
-    /// A pull or push under way: whether it is a push, and its task.
-    sync_task: Option<(bool, Task<()>)>,
+    /// A pull or push under way: whether it is a push, its git arguments,
+    /// when it started, and its task.
+    sync_task: Option<(bool, &'static [&'static str], std::time::Instant, Task<()>)>,
     /// The remote picked in the Push menu; `None` for where the branch
     /// tracks.
     push_remote: Option<String>,
@@ -350,10 +353,9 @@ struct Remotes {
     fetched_at: Option<i64>,
     /// The submodules of the worktree commands run in, each with whether
     /// it is checked out as recorded; read with every refresh.
-    submodule_states: Vec<(String, wtf_core::SubmoduleSync)>,
-    /// `git submodule update --init --recursive` under way: for one
-    /// submodule, by its path, or every one with `None`.
-    submodule_task: Option<(Option<String>, Task<()>)>,
+    submodule_states: Vec<wtf_core::Submodule>,
+    /// A submodule job under way, when it started, and its task.
+    submodule_task: Option<(SubmoduleJob, std::time::Instant, Task<()>)>,
     /// A fetch or prune of one remote under way, by its name, or of every
     /// remote with `None`; and its task.
     remote_task: Option<(Option<String>, Task<()>)>,
@@ -721,8 +723,9 @@ pub struct RepoView {
     keep_place: bool,
     /// The selection being made stands in for a saved one still to come.
     fallback: bool,
-    /// A notice at the foot of the window, and its timer.
-    notice: Option<String>,
+    /// How a job ended, beside the strip's button that started it, and
+    /// its timer.
+    notice: Option<(String, overlays::Anchor)>,
     notice_task: Option<Task<()>>,
     /// The commit box: what is typed in it and the model's part in it.
     draft: CommitDraft,
@@ -827,8 +830,51 @@ pub struct RepoView {
     /// When files, commits or checkouts last changed in the repository.
     changed_at: Option<std::time::Instant>,
     remotes: Remotes,
+    /// The Pull (`false`) or Push (`true`) options menu open in the strip,
+    /// and which closed last and when, so the click that closed it by
+    /// leaving does not open it again.
+    sync_menu: Option<bool>,
+    sync_menu_closed: Option<(bool, std::time::Instant)>,
+    /// A branch checked out nowhere being brought up to where it tracks:
+    /// its name, when it started, and its task.
+    branch_pull: Option<(String, std::time::Instant, Task<()>)>,
+    /// Redraws the activity panel while a pull, push, fetch or submodule
+    /// update runs, for its time and moving bar.
+    activity_tick: Option<Task<()>>,
+    /// The Submodules menu is open.
+    submodule_menu: bool,
+    /// When the Submodules menu closed on a click outside it, so a click
+    /// on its chevron then does not open it again.
+    submodule_menu_closed: Option<std::time::Instant>,
+    /// Why the last submodule job failed, until one succeeds.
+    submodule_failure: Option<SubmoduleFailure>,
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
+}
+
+/// What a submodule job does.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum SubmoduleJob {
+    /// Checks out the commit recorded: in one submodule, by its path, or
+    /// in every one with `None`.
+    Update(Option<String>),
+    /// Moves every submodule to its branch's tip and stages the moves.
+    Tips,
+    /// Copies the urls from `.gitmodules` into the config.
+    Sync,
+    /// Fetches everything of one submodule, then updates it.
+    Fetch(String),
+    /// Records the commit checked out in one submodule.
+    Record(String),
+}
+
+/// Why a submodule job failed: on which submodule, when git said; whether
+/// its remote lacks the commit recorded; and git's own words.
+#[derive(Debug, Clone)]
+pub(super) struct SubmoduleFailure {
+    pub path: Option<String>,
+    pub missing: bool,
+    pub git: String,
 }
 
 fn message(error: CoreError) -> String {
@@ -1018,6 +1064,13 @@ impl RepoView {
             activity_task: None,
             changed_at: None,
             remotes: Remotes::default(),
+            activity_tick: None,
+            branch_pull: None,
+            sync_menu: None,
+            sync_menu_closed: None,
+            submodule_menu: false,
+            submodule_menu_closed: None,
+            submodule_failure: None,
             commits_task: None,
             files_task: None,
         }
@@ -1237,7 +1290,7 @@ impl RepoView {
                     .spawn(async move {
                         let graph = wtf_core::workflow_graph(&path, &attention, combine, history);
                         let submodules = command_path
-                            .map(|path| wtf_core::submodule_states(&path))
+                            .map(|path| wtf_core::submodules(&path))
                             .unwrap_or_default();
                         (graph, submodules)
                     })
@@ -1318,21 +1371,6 @@ impl RepoView {
         cx.notify();
     }
 
-    /// Fetches now, as the background fetches do: the graph then marks
-    /// branches whose remote is gone. Nothing is deleted.
-    pub fn fetch_now(&mut self, cx: &mut Context<Self>) {
-        self.fetch(false, cx);
-    }
-
-    pub fn fetching(&self) -> bool {
-        self.remotes.fetch_task.is_some()
-    }
-
-    /// When the remotes were last fetched, for the Fetch button's tooltip.
-    pub fn fetched_at(&self) -> Option<i64> {
-        self.remotes.fetched_at
-    }
-
     /// Runs a Pull or Push option in the worktree commands run in, then
     /// rebuilds the graph to show what moved.
     pub fn sync(&mut self, push: bool, option: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1358,16 +1396,50 @@ impl RepoView {
             return;
         }
         let to = self.remotes.push_remote.clone();
+        let started = std::time::Instant::now();
         let run = cx.background_executor().spawn(async move {
             match push {
-                true => wtf_core::push(&path, to.as_deref(), args),
-                false => wtf_core::pull(&path, args),
+                true => wtf_core::push(&path, to.as_deref(), args).map(|()| None),
+                // How many commits came: the upstream as it moved.
+                false => {
+                    let before = wtf_core::resolve(&path, "@{upstream}");
+                    wtf_core::pull(&path, args)?;
+                    let after = wtf_core::resolve(&path, "@{upstream}");
+                    Ok(match (before, after) {
+                        (Some(before), Some(after)) => {
+                            Some(wtf_core::commits_between(&path, &before, &after))
+                        }
+                        _ => None,
+                    })
+                }
             }
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
             this.update_in(cx, |this, window, cx| {
                 this.remotes.sync_task = None;
+                let took = overlays::took(started);
+                let (done, failed) = overlays::sync_words(push, args);
+                let text = match &result {
+                    Ok(Some(0)) => format!("{done}: already up to date"),
+                    Ok(Some(n)) => {
+                        format!("{done} {n} commit{}{took}", if *n == 1 { "" } else { "s" })
+                    }
+                    Ok(None) => format!("{done}{took}"),
+                    Err(_) => format!("{failed}{took}"),
+                };
+                this.announce_job(
+                    format!("{} {text}", if result.is_ok() { "✓" } else { "✗" }),
+                    result.is_ok(),
+                    cx,
+                );
+                if result.is_ok() {
+                    let anchor = match push {
+                        true => overlays::Anchor::Push,
+                        false => overlays::Anchor::Pull,
+                    };
+                    this.show_notice(text, anchor, cx);
+                }
                 // A pull fetches its remote on the way: the next background
                 // fetch waits from now.
                 if !push {
@@ -1378,14 +1450,17 @@ impl RepoView {
                     // The user asked for it, so a failure shows in the review
                     // area, as Git said it.
                     Err(error) => this.error_message = Some(error),
-                    Ok(()) => {}
+                    Ok(_) => {}
                 }
                 this.start_refresh(cx);
                 cx.notify();
             })
             .ok();
         });
-        self.remotes.sync_task = Some((push, task));
+        self.remotes.sync_task = Some((push, args, started, task));
+        let (doing, _) = overlays::sync_doing(push, args);
+        self.announce_job(format!("▸ {doing}"), true, cx);
+        self.tick_activities(cx);
         cx.notify();
     }
 
@@ -1419,32 +1494,83 @@ impl RepoView {
         .detach();
     }
 
-    /// The submodules of the worktree commands run in, each with whether
-    /// it is checked out as recorded.
-    pub fn submodule_states(&self) -> &[(String, wtf_core::SubmoduleSync)] {
-        &self.remotes.submodule_states
-    }
-
-    pub fn updating_submodules(&self) -> bool {
-        self.remotes.submodule_task.is_some()
-    }
-
     /// Whether the submodule at `path` is being updated, alone or with
     /// every other.
     pub(super) fn updating_submodule(&self, path: &str) -> bool {
         matches!(
             &self.remotes.submodule_task,
-            Some((only, _)) if only.as_deref().is_none_or(|only| only == path)
+            Some((SubmoduleJob::Update(only), ..)) if only.as_deref().is_none_or(|only| only == path)
         )
     }
 
     /// The submodule at `path` is not checked out at the commit the
     /// worktree records, so Update has something to do.
     pub(super) fn submodule_behind(&self, path: &str) -> bool {
-        self.remotes
-            .submodule_states
-            .iter()
-            .any(|(at, state)| at == path && *state != wtf_core::SubmoduleSync::Current)
+        self.remotes.submodule_states.iter().any(|submodule| {
+            submodule.path == path && submodule.state != wtf_core::SubmoduleSync::Current
+        })
+    }
+
+    /// Fast-forwards `name`, a branch checked out nowhere, to `upstream`,
+    /// the remote branch it tracks, fetching it fresh; then reads the
+    /// graph again. One at a time.
+    pub(super) fn pull_branch(&mut self, name: String, upstream: String, cx: &mut Context<Self>) {
+        let Some(repo) = self
+            .repo_path
+            .clone()
+            .filter(|_| self.branch_pull.is_none())
+        else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let run = cx.background_executor().spawn({
+            let name = name.clone();
+            async move {
+                let before = wtf_core::resolve(&repo, &name);
+                wtf_core::fast_forward(&repo, &name, &upstream)?;
+                let after = wtf_core::resolve(&repo, &name);
+                Ok::<_, wtf_core::CoreError>(match (before, after) {
+                    (Some(before), Some(after)) => {
+                        wtf_core::commits_between(&repo, &before, &after)
+                    }
+                    _ => 0,
+                })
+            }
+        });
+        let task = cx.spawn({
+            let name = name.clone();
+            async move |this, cx| {
+                let result = run.await;
+                this.update(cx, |this, cx| {
+                    this.branch_pull = None;
+                    let took = overlays::took(started);
+                    match result {
+                        Ok(count) => {
+                            let text = match count {
+                                0 => format!("{name}: already up to date"),
+                                n => format!(
+                                    "Pulled {n} commit{} into {name}{took}",
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                            };
+                            this.announce_job(format!("✓ {text}"), true, cx);
+                            this.show_notice(text, overlays::Anchor::Pull, cx);
+                        }
+                        Err(error) => {
+                            this.announce_job(format!("✗ Pulling {name} failed{took}"), false, cx);
+                            this.error_message = Some(message(error));
+                        }
+                    }
+                    this.start_refresh(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.announce_job(format!("▸ Pulling {name}"), true, cx);
+        self.branch_pull = Some((name, started, task));
+        self.tick_activities(cx);
+        cx.notify();
     }
 
     /// Initializes and checks out every submodule, and theirs, at the
@@ -1456,31 +1582,75 @@ impl RepoView {
 
     /// Updates the submodule at `only`, or every one with `None`.
     pub(super) fn update_submodule(&mut self, only: Option<String>, cx: &mut Context<Self>) {
+        self.submodule_job(SubmoduleJob::Update(only), cx);
+    }
+
+    /// Runs `job` in the background, one at a time, in the worktree
+    /// commands run in; then reads the repository again. A failure shows
+    /// on the submodule it happened in, in the Submodules menu.
+    pub(super) fn submodule_job(&mut self, job: SubmoduleJob, cx: &mut Context<Self>) {
         let Some(path) = self
             .command_path()
             .filter(|_| self.remotes.submodule_task.is_none())
         else {
             return;
         };
-        let paths: Vec<String> = only.iter().cloned().collect();
-        let run = cx
-            .background_executor()
-            .spawn(async move { wtf_core::update_submodules(&path, &paths) });
-        let task = cx.spawn(async move |this, cx| {
-            let result = run.await;
-            this.update(cx, |this, cx| {
-                this.remotes.submodule_task = None;
-                // Asked for, a failure shows in the review area, as Git
-                // said it.
-                if let Err(error) = result {
-                    this.error_message = Some(message(error));
+        self.submodule_menu = false;
+        let started = std::time::Instant::now();
+        let run = cx.background_executor().spawn({
+            let job = job.clone();
+            async move {
+                match job {
+                    SubmoduleJob::Update(only) => {
+                        let paths: Vec<String> = only.into_iter().collect();
+                        wtf_core::update_submodules(&path, &paths)
+                    }
+                    SubmoduleJob::Tips => wtf_core::update_submodules_to_tips(&path),
+                    SubmoduleJob::Sync => wtf_core::sync_submodule_urls(&path),
+                    SubmoduleJob::Fetch(sub) => wtf_core::fetch_submodule(&path, &sub),
+                    SubmoduleJob::Record(sub) => wtf_core::record_submodule(&path, &sub),
                 }
-                this.start_refresh(cx);
-                cx.notify();
-            })
-            .ok();
+            }
         });
-        self.remotes.submodule_task = Some((only, task));
+        let words = submodule_words(&job);
+        let task = cx.spawn({
+            let words = words.clone();
+            async move |this, cx| {
+                let result = run.await;
+                this.update(cx, |this, cx| {
+                    this.remotes.submodule_task = None;
+                    let took = overlays::took(started);
+                    match result {
+                        Ok(()) => {
+                            this.submodule_failure = None;
+                            let text = format!("✓ {}{took}", words.1);
+                            this.announce_job(text.clone(), true, cx);
+                            this.show_notice(text, overlays::Anchor::Submodules, cx);
+                        }
+                        Err(error) => {
+                            let git = message(error);
+                            let (path, missing) = match wtf_core::submodule_failure(&git) {
+                                Some((path, missing)) => (Some(path), missing),
+                                None => (None, false),
+                            };
+                            let text = match &path {
+                                Some(path) => format!("✗ {} failed{took} · {path}", words.0),
+                                None => format!("✗ {} failed{took}", words.0),
+                            };
+                            this.announce_job(text.clone(), false, cx);
+                            this.show_notice(text, overlays::Anchor::Submodules, cx);
+                            this.submodule_failure = Some(SubmoduleFailure { path, missing, git });
+                        }
+                    }
+                    this.start_refresh(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.remotes.submodule_task = Some((job, started, task));
+        self.announce_job(format!("▸ {}", words.0), true, cx);
+        self.tick_activities(cx);
         cx.notify();
     }
 
@@ -1667,11 +1837,6 @@ impl RepoView {
     pub fn set_push_remote(&mut self, remote: String, cx: &mut Context<Self>) {
         self.remotes.push_remote = Some(remote);
         cx.notify();
-    }
-
-    /// A pull (`false`) or push (`true`) under way.
-    pub fn syncing(&self) -> Option<bool> {
-        self.remotes.sync_task.as_ref().map(|(push, _)| *push)
     }
 
     /// The branch checked out where commands run.
@@ -3631,25 +3796,34 @@ impl RepoView {
             .child(div().w(px(16.)).h(px(1.)).bg(theme.separator))
             .child(self.view_toggles(theme, window, cx))
             .child(div().flex_1())
+            .when(self.repo_path.is_some(), |strip| {
+                strip
+                    .child(self.submodule_group(theme, cx))
+                    .child(self.sync_group(theme, cx))
+            })
             .child(
-                strip_group(theme).mb(px(STRIP_GAP)).child(
-                    strip_option("Terminal", self.console_open(cx), theme)
-                        .gap(px(2.))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
-                        )
-                        .child(vertical_label("Terminal", theme.foreground, window))
-                        // At the foot, towards the terminal: down closes
-                        // it, up opens it.
-                        .child(stroke_icon(
-                            match self.console_open(cx) {
-                                true => "M3.5 6 L8 10.5 L12.5 6",
-                                false => "M3.5 10 L8 5.5 L12.5 10",
-                            },
-                            theme.secondary,
-                            10.,
-                        )),
-                ),
+                strip_group(theme)
+                    .mb(px(STRIP_GAP))
+                    .relative()
+                    .children(self.activity_card(overlays::Anchor::Terminal, theme, cx))
+                    .child(
+                        strip_option("Terminal", self.console_open(cx), theme)
+                            .gap(px(2.))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
+                            )
+                            .child(vertical_label("Terminal", theme.foreground, window))
+                            // At the foot, towards the terminal: down closes
+                            // it, up opens it.
+                            .child(stroke_icon(
+                                match self.console_open(cx) {
+                                    true => "M3.5 6 L8 10.5 L12.5 6",
+                                    false => "M3.5 10 L8 5.5 L12.5 10",
+                                },
+                                theme.secondary,
+                                10.,
+                            )),
+                    ),
             )
             .into_any_element()
     }
@@ -3743,6 +3917,19 @@ impl Render for RepoView {
                     this.open_stash_picker(path, window, cx);
                 }
             }))
+            // A new branch at the HEAD of the worktree commands run in.
+            .on_action(cx.listener(|this, _: &CreateBranch, window, _| {
+                if let Some(commit) = this
+                    .command_path()
+                    .and_then(|path| wtf_core::resolve(&path, "HEAD"))
+                {
+                    let kind = PromptKind::NewBranch {
+                        commit,
+                        worktree: false,
+                    };
+                    this.show_prompt(kind, String::new(), window);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSnapshot, window, cx| {
                 let on = !this.snapshot_mode;
                 this.set_snapshot_mode(on, window, cx)
@@ -3824,10 +4011,15 @@ impl Render for RepoView {
                 let keystroke = &event.keystroke;
                 // Esc closes an open menu.
                 if keystroke.key == "escape"
-                    && (this.context_menu.is_some() || this.dropdown.is_some())
+                    && (this.context_menu.is_some()
+                        || this.dropdown.is_some()
+                        || this.sync_menu.is_some()
+                        || this.submodule_menu)
                 {
                     this.context_menu = None;
                     this.dropdown = None;
+                    this.sync_menu = None;
+                    this.submodule_menu = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -4062,8 +4254,6 @@ impl Render for RepoView {
                 )
             })
             .children(self.context_menu_view(&theme, window, cx))
-            .children(self.notice_view(&theme, cx))
-            .children(self.removals_view(&theme))
             .children(self.toast_view(&theme, cx))
             .children(self.dropdown_view(&theme, cx))
             .children(self.prompt_view(&theme, window, cx))
@@ -5628,5 +5818,33 @@ mod tests {
                 "binary"
             ]
         );
+    }
+}
+
+/// What a submodule job is called while it runs, and once done.
+pub(super) fn submodule_words(job: &SubmoduleJob) -> (String, String) {
+    let folder = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    match job {
+        SubmoduleJob::Update(None) => ("Updating submodules".into(), "Updated submodules".into()),
+        SubmoduleJob::Update(Some(path)) => (
+            format!("Updating {}", folder(path)),
+            format!("Updated {}", folder(path)),
+        ),
+        SubmoduleJob::Tips => (
+            "Moving submodules to their tips".into(),
+            "Moved submodules to their tips, staged".into(),
+        ),
+        SubmoduleJob::Sync => (
+            "Syncing submodule URLs".into(),
+            "Synced submodule URLs".into(),
+        ),
+        SubmoduleJob::Fetch(path) => (
+            format!("Fetching {}", folder(path)),
+            format!("Fetched and updated {}", folder(path)),
+        ),
+        SubmoduleJob::Record(path) => (
+            format!("Recording {}", folder(path)),
+            format!("Staged {}", folder(path)),
+        ),
     }
 }

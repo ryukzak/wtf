@@ -25,12 +25,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use attention::{Attention, Scope};
 pub use channels::{add_channel, channel_patterns, glob, is_channel, remove_channel};
-pub use console::{CommandKind, LogEntry, log_seq, log_since};
+pub use console::{CommandKind, LogEntry, Running, log_seq, log_since, running};
 pub use git::{
     activity, changed_files, commit, discard, discard_lines, head_message, push, range_commits,
     reword, stage, stage_lines, stash_files, switch, unstage, worktree_status,
 };
-pub use pick::{Forecast, has_commit, has_merges, pick_forecast, pick_onto_branch, picking};
+pub use pick::{
+    Forecast, has_commit, has_merges, merge_into_branch, pick_forecast, pick_onto_branch, picking,
+};
 pub use project::{ConfigScope, project_value, project_values, set_project_values};
 pub use remotes::{
     Remote, add_remote, fetch_remote, prune_remote, push_default, remotes, remove_remote,
@@ -38,10 +40,12 @@ pub use remotes::{
 };
 pub use removal::{Census, delete_branch, drop_stash, remove_worktree};
 pub use submodule::{
-    SubmoduleSync, force_removal_losses, force_removal_safe, submodule_states, update_submodules,
+    Submodule, SubmoduleSync, fetch_submodule, force_removal_losses, force_removal_safe,
+    record_submodule, submodule_failure, submodule_states, submodules, sync_submodule_urls,
+    update_submodules, update_submodules_to_tips,
 };
 pub use tools::{ToolCheck, check_tools};
-pub use workflow::{Branch, GraphNode, NodeKind, WorkflowGraph};
+pub use workflow::{Branch, Divergence, GraphNode, NodeKind, WorkflowGraph};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -407,6 +411,36 @@ pub fn fetch(repo: &str, prune: bool, background: bool) -> Result<(), CoreError>
         true => console::as_refresh(|| git::fetch(repo, prune)),
         false => git::fetch(repo, prune),
     }
+}
+
+/// A revision's commit in `path`, as `rev-parse` names it; asked
+/// quietly, so it is not logged.
+pub fn resolve(path: &str, revision: &str) -> Option<String> {
+    console::as_refresh(|| git::run(path, &["rev-parse", "--verify", "--quiet", revision]))
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// How many commits `to` has that `from` hasn't, asked quietly.
+pub fn commits_between(path: &str, from: &str, to: &str) -> usize {
+    let range = format!("{from}..{to}");
+    console::as_refresh(|| git::run(path, &["rev-list", "--count", &range]))
+        .ok()
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Brings local branch `name`, checked out nowhere, up to the remote
+/// branch it tracks, `upstream` such as `origin/main`: fetches that one
+/// straight into it, which git does only as a fast-forward, so a branch
+/// with commits of its own is refused, not rewritten.
+pub fn fast_forward(repo: &str, name: &str, upstream: &str) -> Result<(), CoreError> {
+    let Some((remote, branch)) = upstream.split_once('/') else {
+        return Err(CoreError::new(format!("{upstream} is not a remote branch")));
+    };
+    let refspec = format!("refs/heads/{branch}:refs/heads/{name}");
+    git::remote(repo, &["fetch", remote, &refspec])
 }
 
 /// Runs a pull or fetch, such as `["pull", "--rebase"]`, in a worktree.

@@ -11,7 +11,9 @@ enum Edge {
 }
 
 /// How tall the chips at the graph's edges are.
-const EDGE_CHIP: f32 = 18.;
+/// How tall the arrows at the graph's edges, to a worktree or its row's
+/// ends out of view, are.
+const AWAY_CHIP: f32 = 24.;
 /// How near the right edge a worktree's name starts and still counts as out
 /// of view.
 const EDGE_ROOM: f32 = 24.;
@@ -275,16 +277,25 @@ impl RepoView {
         }
         let offset = self.band.scroll.offset();
         let (left, top) = (-f32::from(offset.x), -f32::from(offset.y));
-        let arrow = if end < left {
-            "←"
+        // Above or below first, aslant when off to a side as well: a row
+        // in view has its edge chevrons already.
+        let side = if end < left {
+            -1
         } else if start > left + width {
-            "→"
-        } else if y < top {
-            "↑"
-        } else if y > top + height {
-            "↓"
+            1
         } else {
-            return None;
+            0
+        };
+        let arrow = match (y < top, y > top + height, side) {
+            (true, _, -1) => "↖",
+            (true, _, 1) => "↗",
+            (true, _, _) => "↑",
+            (_, true, -1) => "↙",
+            (_, true, 1) => "↘",
+            (_, true, _) => "↓",
+            (_, _, -1) => "←",
+            (_, _, 1) => "→",
+            _ => return None,
         };
         Some((w, arrow))
     }
@@ -319,7 +330,7 @@ impl RepoView {
             let y = y + pad - top;
             // Whole, or not at all: a chip cut by the band's edge reads as
             // something else.
-            if y < EDGE_CHIP / 2. || y > height - EDGE_CHIP / 2. {
+            if y < AWAY_CHIP / 2. || y > height - AWAY_CHIP / 2. {
                 continue;
             }
             // Its mark, and the labels before it, all out of view.
@@ -378,7 +389,7 @@ impl RepoView {
                     // own on the row.
                     false => graph_view::worktree_label(node, graph_view::WorktreeNames::Folder),
                 };
-                let chevron = graph_view::chevron(left, if open { gpui::white() } else { color });
+                let chevron = pointing(if left { "←" } else { "→" }, gpui::white());
                 // The branch's standing, as its label shows it.
                 let notes = match left {
                     true => node.branch.as_deref().and_then(|branch| {
@@ -394,27 +405,24 @@ impl RepoView {
                         true => chip.left(px(4.)),
                         false => chip.right(px(4.)),
                     })
-                    .top(px(y - EDGE_CHIP / 2.))
-                    .h(px(EDGE_CHIP))
-                    .min_w(px(EDGE_CHIP))
-                    .px(px(5.))
+                    .top(px(y - AWAY_CHIP / 2.))
+                    .h(px(AWAY_CHIP))
+                    .min_w(px(AWAY_CHIP))
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap(px(5.))
-                    .rounded(px(EDGE_CHIP / 2.))
-                    .border_1()
-                    .shadow_sm()
+                    .rounded(px(AWAY_CHIP / 2.))
+                    .bg(color)
+                    .border_2()
+                    .border_color(theme.graph_background)
+                    .shadow_md()
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .text_xs()
+                    .text_color(gpui::white())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .map(|chip| match open {
-                        true => chip.bg(color).border_color(color).text_color(gpui::white()),
-                        false => chip
-                            .bg(theme.graph_background)
-                            .border_color(color.opacity(0.6)),
-                    })
+                    .when(open, |chip| chip.px(px(8.)))
                     .map(|chip| match left {
                         true => chip.child(chevron).children(text),
                         false => chip.children(text).child(chevron),
@@ -475,37 +483,33 @@ impl RepoView {
         // Where it is, in the view, held inside the view's edges.
         let x = (end + pad + f32::from(offset.x)).clamp(12., (width - 12.).max(12.));
         let y = (y + pad + f32::from(offset.y)).clamp(12., (height - 12.).max(12.));
-        let (glyph, label) = match arrow {
-            "←" => ("‹", format!("‹ {name}")),
-            "→" => ("›", format!("{name} ›")),
-            "↑" => ("↑", format!("↑ {name}")),
-            _ => ("↓", format!("↓ {name}")),
-        };
+        let icon = || pointing(arrow, gpui::white());
+        let text = open.then(|| div().child(name));
+        // A filled disc in the worktree's color, its chevron white; with
+        // the name beside it while the pointer is on it.
         let chip = div()
             .id("graph-worktree")
             .absolute()
-            .h(px(20.))
+            .h(px(AWAY_CHIP))
+            .min_w(px(AWAY_CHIP))
             .flex()
             .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .rounded(px(AWAY_CHIP / 2.))
+            .bg(color)
+            .border_2()
+            .border_color(theme.graph_background)
+            .shadow_md()
             .whitespace_nowrap()
             .cursor_pointer()
             .text_xs()
+            .text_color(gpui::white())
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .map(|chip| match open {
-                true => chip
-                    .px(px(8.))
-                    .rounded(px(10.))
-                    .bg(color)
-                    .text_color(gpui::white())
-                    .child(label),
-                false => chip
-                    .px(px(4.))
-                    .text_color(color)
-                    .text_size(px(match arrow {
-                        "←" | "→" => 18.,
-                        _ => 14.,
-                    }))
-                    .child(glyph),
+            .when(open, |chip| chip.px(px(8.)))
+            .map(|chip| match arrow {
+                "→" | "↗" | "↘" => chip.children(text).child(icon()),
+                _ => chip.child(icon()).children(text),
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.band.edge_hovered = match hovered {
@@ -521,17 +525,21 @@ impl RepoView {
                 this.band.reveal.set(Some(w));
                 cx.notify();
             }));
+        let half = AWAY_CHIP / 2.;
         match arrow {
-            "←" => chip.left(px(4.)).top(px(y - 10.)),
-            "→" => chip.right(px(4.)).top(px(y - 10.)),
-            // Up or down, it grows away from the nearer side edge.
-            "↑" => chip.top(px(4.)),
+            "←" => chip.left(px(4.)).top(px(y - half)),
+            "→" => chip.right(px(4.)).top(px(y - half)),
+            // Up or down, it grows away from the nearer side edge; aslant,
+            // it sits in its corner.
+            "↑" | "↖" | "↗" => chip.top(px(4.)),
             _ => chip.bottom(px(4.)),
         }
         .map(|chip| match arrow {
             "←" | "→" => chip,
-            _ if x > width / 2. => chip.right(px(width - x - 10.)),
-            _ => chip.left(px(x - 10.)),
+            "↖" | "↙" => chip.left(px(4.)),
+            "↗" | "↘" => chip.right(px(4.)),
+            _ if x > width / 2. => chip.right(px(width - x - half)),
+            _ => chip.left(px(x - half)),
         })
         .into_any_element()
     }
@@ -722,7 +730,7 @@ impl RepoView {
         // arrow to it is for when its row is above or below the view.
         let worktree = self
             .worktree_away(&layout)
-            .filter(|&(_, arrow)| arrow == "↑" || arrow == "↓");
+            .filter(|&(_, arrow)| arrow != "←" && arrow != "→");
         self.band
             .worktree_arrow
             .set(worktree.map(|(_, arrow)| arrow));
@@ -866,4 +874,43 @@ impl RepoView {
             ))
             .into_any_element()
     }
+}
+
+/// A chevron pointing the way `arrow` does, ←, →, ↑ or ↓, drawn the same
+/// whichever way, on its box's centre.
+fn pointing(arrow: &'static str, color: gpui::Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let c = bounds.center();
+            let (half, depth) = (bounds.size.width * 0.4, bounds.size.width * 0.22);
+            // Its tip and two ends, as for →, turned the way it points.
+            let angle: f32 = match arrow {
+                "↘" => 45.,
+                "↓" => 90.,
+                "↙" => 135.,
+                "←" => 180.,
+                "↖" => 225.,
+                "↑" => 270.,
+                "↗" => 315.,
+                _ => 0.,
+            };
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let turn = |along: Pixels, across: Pixels| {
+                point(
+                    c.x + along * cos - across * sin,
+                    c.y + along * sin + across * cos,
+                )
+            };
+            let mut path = gpui::PathBuilder::stroke(px(2.));
+            path.move_to(turn(-depth, -half));
+            path.line_to(turn(depth, px(0.)));
+            path.line_to(turn(-depth, half));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .flex_none()
+    .size(px(12.))
 }

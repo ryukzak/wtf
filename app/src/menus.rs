@@ -7,10 +7,10 @@ use crate::workspace::{
 };
 
 use crate::repo_view::{
-    CommandPalette, Fetch, Find, FindNext, FindPrevious, GoTo, ManageRemotes, Minimize,
-    OpenRepository, OpenWorktreeWith, Prune, PruneRemotes, StashChanges, StructuralDiff, TextDiff,
-    ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands, ToggleSidePanel, ToggleSnapshot,
-    UndoRewrite, UpdateSubmodules, Zoom,
+    CommandPalette, CreateBranch, Fetch, Find, FindNext, FindPrevious, GoTo, ManageRemotes,
+    Minimize, OpenRepository, OpenWorktreeWith, Prune, PruneRemotes, StashChanges, StructuralDiff,
+    TextDiff, ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands, ToggleSidePanel,
+    ToggleSnapshot, UndoRewrite, UpdateSubmodules, Zoom,
 };
 
 actions!(
@@ -317,6 +317,7 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
                 MenuItem::action("Prune Remote Branches", PruneRemotes),
                 MenuItem::action("Remotes…", ManageRemotes),
                 MenuItem::action("Update Submodules", UpdateSubmodules),
+                MenuItem::action("New Branch…", CreateBranch),
                 MenuItem::action("Stash Changes", StashChanges),
                 MenuItem::action("Undo Last Rewrite", UndoRewrite),
                 MenuItem::action("Toggle Side Panel", ToggleSidePanel),

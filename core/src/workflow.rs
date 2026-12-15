@@ -119,6 +119,26 @@ pub struct Branch {
     /// Commits it has that its upstream lacks, and the other way round.
     pub ahead: u32,
     pub behind: u32,
+    /// When it and its upstream each have commits the other lacks: what
+    /// those commits are.
+    pub divergence: Option<Divergence>,
+}
+
+/// How a branch and its upstream differ when each has commits the other
+/// lacks, sorted by what the commits are rather than counted by hash: a
+/// rebase gives every commit a new hash, and brings in its new base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Divergence {
+    /// Commits only the branch has: not copies of the upstream's, nor from
+    /// the main branch.
+    pub new: u32,
+    /// Upstream commits the branch has rewritten, as a rebase or an amend
+    /// does: a force-push replaces them and loses nothing.
+    pub rewritten: u32,
+    /// Commits the branch has from the main branch: the base it moved onto.
+    pub from_main: u32,
+    /// Upstream commits with no copy in the branch: a force-push drops them.
+    pub lost: u32,
 }
 
 impl WorkflowGraph {
@@ -1004,6 +1024,10 @@ fn mark_stale(
             let (ahead, behind) = parse_track(track);
             branch.upstream = (!upstream.is_empty()).then(|| upstream.to_string());
             (branch.ahead, branch.behind) = (ahead, behind);
+            if ahead > 0 && behind > 0 {
+                let base = (branch.name != main).then_some(main);
+                branch.divergence = divergence(repo_path, &branch.name, upstream, base).ok();
+            }
             if track == "gone" && !branch.channel {
                 branch.stale.push("remote gone".to_string());
             }
@@ -1013,6 +1037,71 @@ fn mark_stale(
         }
     }
     Ok(())
+}
+
+/// How `branch` and `upstream` differ, each having commits the other
+/// lacks; `main`, unless it is the branch itself, is the base it may have
+/// moved onto. A commit rewritten by a rebase or an amend keeps its author,
+/// author date and subject, so a pair sharing them is one commit rewritten,
+/// even where resolving conflicts changed its patch.
+fn divergence(
+    repo_path: &str,
+    branch: &str,
+    upstream: &str,
+    main: Option<&str>,
+) -> Result<Divergence, CoreError> {
+    let format = "--format=%H%x09%ae%x09%at%x09%s";
+    let ahead = git::run(
+        repo_path,
+        &["log", format, &format!("{upstream}..{branch}")],
+    )?;
+    let behind = git::run(
+        repo_path,
+        &["log", format, &format!("{branch}..{upstream}")],
+    )?;
+    // Each commit by its hash, and by what a rewrite keeps.
+    let split = |text: &str| -> Vec<(String, String)> {
+        text.lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(hash, key)| (hash.to_string(), key.to_string()))
+            .collect()
+    };
+    let (ahead, behind) = (split(&ahead), split(&behind));
+    let own: HashSet<String> = match main {
+        Some(main) => git::run(
+            repo_path,
+            &[
+                "rev-list",
+                branch,
+                &format!("^{upstream}"),
+                &format!("^{main}"),
+            ],
+        )?
+        .lines()
+        .map(str::to_string)
+        .collect(),
+        None => ahead.iter().map(|(hash, _)| hash.clone()).collect(),
+    };
+    let copies: HashSet<&str> = ahead.iter().map(|(_, key)| key.as_str()).collect();
+    let originals: HashSet<&str> = behind.iter().map(|(_, key)| key.as_str()).collect();
+    let count = |n: usize| n as u32;
+    let rewritten = count(
+        behind
+            .iter()
+            .filter(|(_, key)| copies.contains(key.as_str()))
+            .count(),
+    );
+    Ok(Divergence {
+        new: count(
+            ahead
+                .iter()
+                .filter(|(hash, key)| own.contains(hash) && !originals.contains(key.as_str()))
+                .count(),
+        ),
+        rewritten,
+        from_main: count(ahead.iter().filter(|(hash, _)| !own.contains(hash)).count()),
+        lost: count(behind.len()) - rewritten,
+    })
 }
 
 /// Reads git's `ahead 2, behind 1` into the two counts.
@@ -1752,6 +1841,67 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_checked_out_nowhere_pulls_as_a_fast_forward() {
+        let fixture = forked();
+        let path = fixture.path();
+        // Inside .git, so no commit takes it in.
+        fixture.git(".", &["init", "-q", "--bare", ".git/remote.git"]);
+        fixture.git(
+            ".",
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("{path}/.git/remote.git"),
+            ],
+        );
+        crate::git::push(&path, None, &[]).unwrap();
+        // `old` tracks master from before its last commit.
+        fixture.git(".", &["branch", "old", "HEAD~1"]);
+        fixture.git(
+            ".",
+            &["branch", "-q", "--set-upstream-to", "origin/master", "old"],
+        );
+        crate::fast_forward(&path, "old", "origin/master").unwrap();
+        let old = fixture.git(".", &["rev-parse", "old"]);
+        assert_eq!(old, fixture.git(".", &["rev-parse", "master"]));
+        // With a commit of its own, it is refused and stays where it was.
+        fixture.git(".", &["switch", "-q", "old"]);
+        fixture.commit(".", "b.txt", "own\n", "own");
+        fixture.git(".", &["switch", "-q", "master"]);
+        fixture.commit(".", "a.txt", "1\n2\n3\n4\n5\n", "c5");
+        crate::git::push(&path, None, &[]).unwrap();
+        let own = fixture.git(".", &["rev-parse", "old"]);
+        assert!(crate::fast_forward(&path, "old", "origin/master").is_err());
+        assert_eq!(fixture.git(".", &["rev-parse", "old"]), own);
+    }
+
+    #[test]
+    fn a_branch_tracking_another_name_pushes_to_its_own() {
+        let fixture = forked();
+        let path = fixture.path();
+        fixture.git(".", &["init", "-q", "--bare", "remote.git"]);
+        fixture.git(
+            ".",
+            &["remote", "add", "origin", &format!("{path}/remote.git")],
+        );
+        crate::git::push(&path, None, &[]).unwrap();
+        // Made from master, it tracks master.
+        fixture.git(
+            ".",
+            &["switch", "-q", "-c", "topic", "--track", "origin/master"],
+        );
+        fixture.commit(".", "a.txt", "1\n2\n3\n4\n5\n", "c5");
+        crate::git::push(&path, None, &["--force-with-lease"]).unwrap();
+        let pushed = fixture.git("remote.git", &["rev-parse", "topic"]);
+        assert_eq!(pushed, fixture.git(".", &["rev-parse", "topic"]));
+        let master = fixture.git("remote.git", &["rev-parse", "master"]);
+        assert_ne!(master, pushed);
+        let upstream = fixture.git(".", &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+        assert_eq!(upstream.trim(), "origin/topic");
+    }
+
+    #[test]
     fn first_push_sets_the_upstream() {
         let fixture = forked();
         let path = fixture.path();
@@ -1950,6 +2100,46 @@ mod tests {
                 .iter()
                 .any(|node| node.kind == NodeKind::Uncommitted && node.refs == ["agent"])
         );
+    }
+
+    #[test]
+    fn a_rebased_branch_tells_rewritten_new_and_lost_commits_apart() {
+        let fixture = Fixture::new();
+        fixture.commit(".", "a.txt", "1\n", "c1");
+        fixture.git(".", &["checkout", "-q", "-b", "feature"]);
+        fixture.commit(".", "f1.txt", "1\n", "f1");
+        fixture.commit(".", "f2.txt", "1\n", "f2");
+        // The upstream as pushed, with one commit pushed from elsewhere.
+        fixture.git(".", &["branch", "pushed"]);
+        fixture.git(".", &["checkout", "-q", "master"]);
+        fixture.commit(".", "a.txt", "1\n2\n", "c2");
+        // Rebased onto master, with a new commit on top.
+        fixture.git(".", &["checkout", "-q", "feature"]);
+        fixture.git(".", &["rebase", "-q", "master"]);
+        fixture.commit(".", "f3.txt", "1\n", "f3");
+        fixture.git(".", &["checkout", "-q", "pushed"]);
+        fixture.commit(".", "o1.txt", "1\n", "o1");
+        fixture.git(".", &["checkout", "-q", "master"]);
+        fixture.git(
+            ".",
+            &["branch", "-q", "--set-upstream-to=pushed", "feature"],
+        );
+
+        let graph = fixture.graph();
+        let feature = graph.branches.iter().find(|b| b.name == "feature").unwrap();
+        assert_eq!((feature.ahead, feature.behind), (4, 3));
+        assert_eq!(
+            feature.divergence,
+            Some(Divergence {
+                new: 1,
+                rewritten: 2,
+                from_main: 1,
+                lost: 1,
+            })
+        );
+        // A branch only ahead is counted as it always was.
+        let master = graph.branches.iter().find(|b| b.name == "master").unwrap();
+        assert_eq!(master.divergence, None);
     }
 
     #[test]

@@ -560,11 +560,14 @@ impl RepoView {
             + STRIP_GAP
             + tab("Files")
             + STRIP_GAP
+            + tab("Rewrite")
+            + STRIP_GAP
             + 1.
             + STRIP_GAP
             + STRIP_GAP
             + tab("Terminal")
-            + STRIP_GAP;
+            + STRIP_GAP
+            + sync_strip::SYNC_STRIP_HEIGHT;
         let more = STRIP_GAP + strip_group_height(&["…"], 0., window);
         let mut used = fixed;
         for (k, pair) in STRIP_PAIRS.iter().enumerate() {

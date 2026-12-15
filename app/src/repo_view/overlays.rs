@@ -18,8 +18,84 @@ fn elapsed(seconds: u64) -> String {
     }
 }
 
+/// How long a job took, as " in 12s"; nothing under two seconds.
+pub(super) fn took(started: std::time::Instant) -> String {
+    match started.elapsed().as_secs() {
+        0..2 => String::new(),
+        seconds => format!(" in {}", elapsed(seconds)),
+    }
+}
+
+/// What a pull or push option is doing, as "Pulling", and the git
+/// commands it runs.
+pub(super) fn sync_doing(push: bool, args: &[&str]) -> (&'static str, &'static [&'static str]) {
+    match (push, args.first()) {
+        (true, _) => ("Pushing", &["push"]),
+        (false, Some(&"fetch")) => ("Fetching", &["fetch"]),
+        (false, _) => ("Pulling", &["pull"]),
+    }
+}
+
+/// How a pull or push option ended, done or failed.
+pub(super) fn sync_words(push: bool, args: &[&str]) -> (&'static str, &'static str) {
+    match (push, args.first()) {
+        (true, _) => ("Pushed", "Push failed"),
+        (false, Some(&"fetch")) => ("Fetched", "Fetch failed"),
+        (false, _) => ("Pulled", "Pull failed"),
+    }
+}
+
+/// The newest git command running in `dir` whose subcommand is one of
+/// `subcommands`, as the activity panel shows it.
+fn running_in(dir: Option<&str>, subcommands: &[&str]) -> Option<String> {
+    let dir = dir?.trim_end_matches('/');
+    wtf_core::running()
+        .into_iter()
+        .rev()
+        .find(|command| {
+            command.dir.trim_end_matches('/') == dir
+                && command
+                    .command
+                    .split_whitespace()
+                    .skip(1)
+                    .find(|word| !word.starts_with('-') && !word.contains('='))
+                    .is_some_and(|sub| subcommands.contains(&sub))
+        })
+        .map(|command| command.command)
+}
+
+/// The strip button a job's card stands beside: the one that started
+/// it, or Terminal for removals and prunes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Anchor {
+    Push,
+    Pull,
+    Submodules,
+    Terminal,
+}
+
+/// A row of an activity card: what runs, the git command under way,
+/// since when, and how much is done when that can be told.
+struct ActivityRow {
+    anchor: Anchor,
+    what: String,
+    command: Option<String>,
+    started: std::time::Instant,
+    gone: Option<f32>,
+}
+
 /// How wide a removal's progress bar is.
 const REMOVAL_BAR: f32 = 280.;
+
+/// How wide an activity card grows for its notice before it wraps.
+const NOTICE_WIDTH: f32 = 460.;
+
+/// How often the cards redraw while a job runs, for its time; the moving
+/// bars animate on their own, with every frame.
+const ACTIVITY_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long the moving bar takes to cross.
+pub(super) const SWEEP: std::time::Duration = std::time::Duration::from_millis(1400);
 
 /// How wide the forced removal dialog is.
 const FORCE_WIDTH: f32 = 480.;
@@ -417,6 +493,23 @@ impl RepoView {
                     self.run_in_terminal(popups::merge(&path, name), window, cx);
                 }
             }
+            // The current worktree's branch into the one right-clicked: in
+            // the worktree that has it checked out, else without checking
+            // it out.
+            Command::MergeInto => {
+                let places = self.checkout_worktrees(&target);
+                let from = places
+                    .iter()
+                    .find(|(_, place)| place.current)
+                    .and_then(|(_, place)| place.branch.clone());
+                let (Some(from), Some(into)) = (from, name) else {
+                    return;
+                };
+                match places.iter().find(|(_, place)| place.has) {
+                    Some((path, _)) => self.run_in_terminal(popups::merge(path, &from), window, cx),
+                    None => self.merge_into_branch(into, from, cx),
+                }
+            }
             // Worked out in the Rewrite tab first; nothing changes until Apply.
             Command::CherryPick(k) => {
                 if let Some(path) = self.pick_places.get(k).and_then(|pick| pick.path.clone()) {
@@ -465,6 +558,16 @@ impl RepoView {
                 if let Some(path) = path {
                     let last = self.open_with.first().cloned().unwrap_or_default();
                     self.show_prompt(PromptKind::OpenWith(path), last, window);
+                }
+            }
+            Command::PullBranch => {
+                if let Target::Branch {
+                    name,
+                    upstream: Some((upstream, _)),
+                    ..
+                } = &target
+                {
+                    self.pull_branch(name.clone(), upstream.clone(), cx);
                 }
             }
             Command::Rename => {
@@ -844,6 +947,14 @@ impl RepoView {
             return;
         }
         let total = steps.len();
+        let start = match prune {
+            false => format!("▸ Removing {}", folder(&key)),
+            true => format!(
+                "▸ Pruning {total} item{}",
+                if total == 1 { "" } else { "s" }
+            ),
+        };
+        self.announce_job(start, true, cx);
         let progress = std::sync::Arc::new(std::sync::Mutex::new(JobProgress::default()));
         let run = cx.background_executor().spawn({
             let progress = progress.clone();
@@ -945,8 +1056,16 @@ impl RepoView {
                                 if n == 1 { "" } else { "s" }
                             )),
                         };
+                        match &text {
+                            Some(text) => this.announce_job(format!("✓ {text}"), true, cx),
+                            None => this.announce_job(
+                                format!("✗ Removing {} failed{took}", folder(&key)),
+                                false,
+                                cx,
+                            ),
+                        }
                         if let Some(text) = text {
-                            this.show_notice(text, cx);
+                            this.show_notice(text, Anchor::Terminal, cx);
                         }
                     }
                     // Asked for, a failure shows in the review area, as Git
@@ -972,13 +1091,97 @@ impl RepoView {
         cx.notify();
     }
 
-    /// The worktrees being removed, each with a bar filling as its folder
-    /// goes, above the window's bottom edge.
-    pub(super) fn removals_view(&self, theme: &Theme) -> Option<AnyElement> {
-        if self.removals.is_empty() {
-            return None;
+    /// Says in the terminal, when it is open, that a job started or how it
+    /// ended, after the commands it ran so far.
+    pub(super) fn announce_job(&mut self, text: String, ok: bool, cx: &mut Context<Self>) {
+        if !self.console_open(cx) {
+            return;
         }
-        let rows = self.removals.iter().map(|removal| {
+        self.sync_log(cx);
+        let tone = match ok {
+            true => console_view::Tone::Plain,
+            false => console_view::Tone::Error,
+        };
+        let line = console_view::Line { text, tone };
+        self.terminal
+            .update(cx, |terminal, cx| terminal.announce(vec![line], cx));
+    }
+
+    /// Whether a pull, push or submodule update runs.
+    fn timed_jobs(&self) -> bool {
+        self.remotes.sync_task.is_some()
+            || self.remotes.submodule_task.is_some()
+            || self.branch_pull.is_some()
+    }
+
+    /// Redraws the activity panel often while a job of unknown length
+    /// runs, until none does.
+    pub(super) fn tick_activities(&mut self, cx: &mut Context<Self>) {
+        if self.activity_tick.is_some() {
+            return;
+        }
+        self.activity_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ACTIVITY_TICK).await;
+                let going = this.update(cx, |this, cx| {
+                    let going = this.timed_jobs();
+                    if !going {
+                        this.activity_tick = None;
+                    }
+                    cx.notify();
+                    going
+                });
+                if !going.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Whether the card beside the strip's button `anchor` shows: a job
+    /// from it runs, or how its last one ended is still said.
+    pub(super) fn card_shown(&self, anchor: Anchor) -> bool {
+        self.notice.as_ref().is_some_and(|(_, at)| *at == anchor)
+            || self.activity_rows().iter().any(|row| row.anchor == anchor)
+    }
+
+    /// The cards' rows: pull or push, a submodule update, then removals
+    /// and prunes.
+    fn activity_rows(&self) -> Vec<ActivityRow> {
+        let mut rows = Vec::new();
+        let worktree = self.command_path();
+        if let Some((push, args, started, _)) = &self.remotes.sync_task {
+            let (doing, subcommands) = sync_doing(*push, args);
+            rows.push(ActivityRow {
+                anchor: match push {
+                    true => Anchor::Push,
+                    false => Anchor::Pull,
+                },
+                what: doing.to_string(),
+                command: running_in(worktree.as_deref(), subcommands),
+                started: *started,
+                gone: None,
+            });
+        }
+        if let Some((name, started, _)) = &self.branch_pull {
+            rows.push(ActivityRow {
+                anchor: Anchor::Pull,
+                what: format!("Pulling {name}"),
+                command: running_in(self.repo_path.as_deref(), &["fetch"]),
+                started: *started,
+                gone: None,
+            });
+        }
+        if let Some((job, started, _)) = &self.remotes.submodule_task {
+            rows.push(ActivityRow {
+                anchor: Anchor::Submodules,
+                what: super::submodule_words(job).0,
+                command: running_in(worktree.as_deref(), &["submodule"]),
+                started: *started,
+                gone: None,
+            });
+        }
+        for removal in &self.removals {
             let (done, current) = {
                 let progress = removal
                     .progress
@@ -986,41 +1189,115 @@ impl RepoView {
                     .unwrap_or_else(|error| error.into_inner());
                 (progress.done, progress.current.clone())
             };
-            let what = match removal.prune {
-                false => format!("Removing {current}"),
-                true => format!(
-                    "Pruning {} of {} · {current}",
-                    (done + 1).min(removal.total),
-                    removal.total
-                ),
-            };
-            let took = elapsed(removal.started.elapsed().as_secs());
-            let status = match removal.gone {
+            rows.push(ActivityRow {
+                anchor: Anchor::Terminal,
+                what: match removal.prune {
+                    false => format!("Removing {current}"),
+                    true => format!(
+                        "Pruning {} of {} · {current}",
+                        (done + 1).min(removal.total),
+                        removal.total
+                    ),
+                },
+                command: None,
+                started: removal.started,
+                gone: Some(removal.gone.unwrap_or(0.)),
+            });
+        }
+        rows
+    }
+
+    /// The jobs started from the strip's button `anchor`, each with what
+    /// it runs, its time and a bar: filling as a removal goes, or moving
+    /// while a job that cannot tell how far it has got runs. It stands to
+    /// the left of the button, over the terminal when that is open.
+    pub(super) fn activity_card(
+        &self,
+        anchor: Anchor,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let rows: Vec<ActivityRow> = self
+            .activity_rows()
+            .into_iter()
+            .filter(|row| row.anchor == anchor)
+            .collect();
+        // How the last job from this button ended, until it fades.
+        let notice = self
+            .notice
+            .as_ref()
+            .filter(|(_, at)| *at == anchor)
+            .map(|(text, _)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w_0().child(text.clone()))
+                    .child(
+                        div()
+                            .id("notice-close")
+                            .flex_none()
+                            .px(px(4.))
+                            .text_color(theme.secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+            });
+        if rows.is_empty() && notice.is_none() {
+            return None;
+        }
+        let rows = rows.into_iter().enumerate().map(|(k, row)| {
+            let took = elapsed(row.started.elapsed().as_secs());
+            let status = match row.gone {
                 Some(gone) => format!("{:.0}% · {took}", gone * 100.),
                 None => took,
             };
+            let fill = match row.gone {
+                Some(gone) => div()
+                    .h_full()
+                    .rounded_full()
+                    .bg(theme.accent)
+                    .w(px(REMOVAL_BAR * gone.clamp(0., 1.)))
+                    .into_any_element(),
+                None => {
+                    let width = REMOVAL_BAR * 0.3;
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .w(px(width))
+                        .with_animation(
+                            SharedString::from(format!("sweep-{anchor:?}-{k}")),
+                            Animation::new(SWEEP).repeat(),
+                            move |bar, phase| bar.left(px(phase * (REMOVAL_BAR + width) - width)),
+                        )
+                        .into_any_element()
+                }
+            };
             let bar = div()
+                .relative()
+                .overflow_hidden()
                 .w(px(REMOVAL_BAR))
                 .h(px(4.))
                 .rounded_full()
                 .bg(theme.foreground.opacity(0.12))
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(theme.accent)
-                        .w(px(REMOVAL_BAR * removal.gone.unwrap_or(0.).clamp(0., 1.))),
-                );
+                .child(fill);
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(div().flex_1().truncate().child(what))
+                        .child(div().flex_1().truncate().child(row.what))
                         .child(
                             div()
                                 .flex_none()
@@ -1029,29 +1306,53 @@ impl RepoView {
                                 .child(status),
                         ),
                 )
-                .child(bar)
+                .children(row.command.map(|command| {
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_family(preferences::code_font())
+                        .text_color(theme.secondary)
+                        .child(command)
+                }))
+                .child(div().pt(px(2.)).child(bar))
         });
-        let panel = div()
+        let card = div()
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .w(px(REMOVAL_BAR + 28.))
+            // As wide as its bars, wider for a long notice, wrapping past
+            // that.
+            .min_w(px(REMOVAL_BAR + 28.))
+            .max_w(px(NOTICE_WIDTH))
             .px(px(14.))
             .py(px(10.))
             .rounded(px(8.))
-            .map(|panel| floating(panel, theme))
+            .map(|card| floating(card, theme))
             .text_sm()
-            .children(rows);
+            .children(rows)
+            .children(notice);
+        // Its top beside the button's, or its foot beside Terminal's, so
+        // it never runs off the window's bottom.
+        let (corner, at) = match anchor {
+            Anchor::Terminal => (
+                gpui::Corner::BottomRight,
+                div().absolute().left_0().bottom_0(),
+            ),
+            _ => (gpui::Corner::TopRight, div().absolute().left_0().top_0()),
+        };
         Some(
-            div()
-                .absolute()
-                .bottom(px(if self.notice.is_some() { 72. } else { 24. }))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(panel)
-                .into_any_element(),
+            at.child(
+                deferred(
+                    anchored()
+                        .anchor(corner)
+                        .offset(point(px(-8.), px(0.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(card),
+                )
+                .with_priority(1),
+            )
+            .into_any_element(),
         )
     }
 
@@ -1195,6 +1496,33 @@ impl RepoView {
     }
 
     /// Types a command into the terminal, opening the dock to show it.
+    /// Merges `from` into `into`, a branch no worktree has checked out,
+    /// without checking it out; a conflict changes nothing and says where.
+    fn merge_into_branch(&mut self, into: String, from: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path.clone() else {
+            return;
+        };
+        let run = cx.background_executor().spawn({
+            let (into, from) = (into.clone(), from.clone());
+            async move { wtf_core::merge_into_branch(&repo, &into, &from) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                let text = match result {
+                    Ok(true) => format!("Merged {from} into {into}"),
+                    Ok(false) => format!("{into} has {from} already"),
+                    Err(error) => message(error),
+                };
+                this.show_toast(text, None, cx);
+                this.start_refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn run_in_terminal(
         &mut self,
         line: String,
@@ -1273,9 +1601,10 @@ impl RepoView {
         self.prune.sizes.get(path).copied()
     }
 
-    /// A notice at the foot of the window, for a while.
-    pub(super) fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
-        self.notice = Some(text);
+    /// Shows how a job ended in the card beside the strip's button
+    /// `anchor` that started it, for a while.
+    pub(super) fn show_notice(&mut self, text: String, anchor: Anchor, cx: &mut Context<Self>) {
+        self.notice = Some((text, anchor));
         self.notice_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
             this.update(cx, |this, cx| {
@@ -1285,45 +1614,6 @@ impl RepoView {
             .ok();
         }));
         cx.notify();
-    }
-
-    pub(super) fn notice_view(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let text = self.notice.clone()?;
-        let panel = div()
-            .id("notice")
-            .occlude()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(14.))
-            .py(px(8.))
-            .rounded(px(8.))
-            .map(|panel| floating(panel, theme))
-            .text_sm()
-            .child(text)
-            .child(
-                div()
-                    .id("notice-close")
-                    .px(px(4.))
-                    .text_color(theme.secondary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    }))
-                    .child("×"),
-            );
-        Some(
-            div()
-                .absolute()
-                .bottom(px(24.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(panel)
-                .into_any_element(),
-        )
     }
 
     /// What the prune dialog offers, in its sections' order: worktrees with
@@ -2672,6 +2962,7 @@ impl RepoView {
                     let mut place =
                         popups::Place::new(&crate::workspace::folder_name(path), is_current, has);
                     place.branch = node.branch.clone();
+                    place.main = self.graph.main_worktree.as_deref() == Some(path.as_str());
                     Some((path.clone(), place))
                 }
                 Revision::Commit(_) => None,
@@ -3309,8 +3600,29 @@ fn menu_label(
             highlights.push((at..from, style));
         }
     }
+    // In a submenu of worktrees an item is its worktree's name alone.
+    if label.text.is_empty()
+        && let Some(place) = &label.place
+    {
+        return div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .text_color(color)
+                    .when(place.current, |name| {
+                        name.font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .child(place.name.clone()),
+            )
+            .when(place.main, |row| {
+                row.child(div().text_color(theme.secondary).child("main"))
+            })
+            .into_any_element();
+    }
     let text = gpui::StyledText::new(label.text.clone()).with_highlights(highlights);
-    // In a submenu of worktrees an item is its worktree alone, on the left.
     let row = div()
         .flex()
         .items_center()
@@ -3336,7 +3648,10 @@ fn menu_label(
             .px(px(6.))
             .rounded(px(4.))
             .text_xs()
-            .child(format!("⌂ {}", place.name));
+            .child(match place.main {
+                true => format!("⌂ {} · main", place.name),
+                false => format!("⌂ {}", place.name),
+            });
         right = right.child(match place.current {
             true => chip
                 .bg(theme.accent)

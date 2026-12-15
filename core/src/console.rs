@@ -131,6 +131,52 @@ pub(crate) fn record(dir: &str, command: String, ok: bool, started: Instant, out
     }
 }
 
+/// A command under way, for the activity panel to show.
+#[derive(Debug, Clone)]
+pub struct Running {
+    pub dir: String,
+    pub command: String,
+}
+
+/// Commands under way, by an id each, the refresh's left out.
+static RUNNING: Mutex<(u64, Vec<(u64, Running)>)> = Mutex::new((0, Vec::new()));
+
+/// Notes a command starting; `finished` with the id it gives notes its end.
+pub(crate) fn started(dir: &str, command: &str) -> Option<u64> {
+    if REFRESH.get() {
+        return None;
+    }
+    let mut running = RUNNING.lock().unwrap_or_else(|error| error.into_inner());
+    running.0 += 1;
+    let id = running.0;
+    let command = command.to_string();
+    running.1.push((
+        id,
+        Running {
+            dir: dir.to_string(),
+            command,
+        },
+    ));
+    Some(id)
+}
+
+pub(crate) fn finished(id: Option<u64>) {
+    if let Some(id) = id {
+        let mut running = RUNNING.lock().unwrap_or_else(|error| error.into_inner());
+        running.1.retain(|(known, _)| *known != id);
+    }
+}
+
+/// The commands under way now, oldest first.
+pub fn running() -> Vec<Running> {
+    let running = RUNNING.lock().unwrap_or_else(|error| error.into_inner());
+    running
+        .1
+        .iter()
+        .map(|(_, command)| command.clone())
+        .collect()
+}
+
 /// The `seq` of the latest entry recorded, 0 before any: the entries
 /// after it are those still to come.
 pub fn log_seq() -> u64 {

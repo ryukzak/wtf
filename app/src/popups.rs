@@ -9,6 +9,9 @@ pub enum Target {
         /// When nothing but the main branch grows from it: whether that has
         /// merged it.
         leaf: Option<bool>,
+        /// Checked out nowhere, the remote branch it tracks, such as
+        /// `origin/main`, and how many commits that has it lacks.
+        upstream: Option<(String, u32)>,
     },
     Worktree {
         path: String,
@@ -131,6 +134,8 @@ pub enum Command {
     RemoveWorktreeAndBranch,
     DeleteRemote,
     DeleteTag,
+    /// Fast-forwards a branch checked out nowhere to the one it tracks.
+    PullBranch,
     /// Hides the branch from attention.
     Hide,
     /// Pins a branch attention leaves out.
@@ -168,6 +173,10 @@ pub enum Command {
     /// Merges the branch into the current worktree's, always with a merge
     /// commit.
     MergeHere,
+    /// Merges the current worktree's branch into this one, always with a
+    /// merge commit: where a worktree has it checked out, else without
+    /// checking it out.
+    MergeInto,
     /// Takes back the commit at the k-th worktree's HEAD, its changes
     /// staged there.
     Uncommit(usize),
@@ -216,6 +225,8 @@ pub struct Place {
     pub has: bool,
     /// The branch it has checked out, if any.
     pub branch: Option<String>,
+    /// The repository's main worktree, the one the others were added to.
+    pub main: bool,
 }
 
 impl Place {
@@ -225,6 +236,7 @@ impl Place {
             current,
             has,
             branch: None,
+            main: false,
         }
     }
 }
@@ -304,7 +316,8 @@ fn worktree_run(command: &Command) -> Option<u8> {
 
 /// The menu with each run of more than `limit` items into worktrees folded
 /// into one item, named for what they do, that opens them beside it; and
-/// the runs folded, their items naming only the worktree.
+/// the runs folded, their items naming only the worktree. The current
+/// worktree's item stays out of the fold, first, as the likeliest one.
 pub fn fold_worktrees(items: Vec<Item>, limit: usize) -> (Vec<Item>, Vec<Vec<(Command, Label)>>) {
     let mut folded: Vec<Item> = Vec::new();
     let mut runs: Vec<Vec<(Command, Label)>> = Vec::new();
@@ -320,6 +333,12 @@ pub fn fold_worktrees(items: Vec<Item>, limit: usize) -> (Vec<Item>, Vec<Vec<(Co
             Some(0) => "Checkout in".to_string(),
             _ => run[0].1.text.clone(),
         };
+        let current = run
+            .iter()
+            .position(|(_, label)| label.place.as_ref().is_some_and(|place| place.current));
+        if let Some(at) = current {
+            folded.push(Some(run.remove(at)));
+        }
         folded.push(Some(text(Command::Submenu(runs.len()), name)));
         runs.push(
             run.drain(..)
@@ -434,6 +453,21 @@ pub fn commands(
                 )
             })
     };
+    // The current worktree's branch merged into this one; not from where it
+    // is checked out, nor from a detached HEAD.
+    let merge_into = |name: &str| {
+        places
+            .iter()
+            .find(|place| place.current && !place.has)
+            .and_then(|place| place.branch.as_deref())
+            .map(|from| {
+                naming(
+                    Command::MergeInto,
+                    format!("Merge {from} into {name}"),
+                    &[from, name],
+                )
+            })
+    };
     // Into each worktree, then onto a branch none has.
     let cherry_picks = |count: usize| {
         let verb = match count {
@@ -515,10 +549,27 @@ pub fn commands(
             }));
             items
         }
-        Target::Branch { name, commit, leaf } => {
-            let mut actions = switches(true);
+        Target::Branch {
+            name,
+            commit,
+            leaf,
+            upstream,
+        } => {
+            let mut actions = Vec::new();
+            // Brought up to where it tracks, without checking it out.
+            if let Some((upstream, behind)) = upstream {
+                actions.push(text(
+                    Command::PullBranch,
+                    match behind {
+                        0 => format!("Pull from {upstream}"),
+                        n => format!("Pull {n} from {upstream}"),
+                    },
+                ));
+            }
+            actions.extend(switches(true));
             actions.extend(rebase_here(name));
             actions.extend(merge_here(name));
+            actions.extend(merge_into(name));
             let mut removal = Vec::new();
             if name != main {
                 actions.push(text(Command::NewWorktree, "New Worktree…"));
@@ -636,6 +687,7 @@ pub fn commands(
             let mut actions = vec![text(Command::StashChanges, "Stash…")];
             if let Some(branch) = branch {
                 actions.extend(merge_here(branch));
+                actions.extend(merge_into(branch));
             }
             if rename.is_some() {
                 actions.push(text(Command::Rename, "Rename Branch…"));
@@ -954,14 +1006,17 @@ mod tests {
                     .map_or("—".to_string(), |(_, l)| l.to_string())
             })
             .collect();
-        // Seven checkouts fold; two cherry-picks stay as they are.
-        assert_eq!(names[0], "Checkout in");
-        assert!(matches!(menu[0], Some((Command::Submenu(0), _))));
+        // Seven checkouts fold, but the current worktree's, first; two
+        // cherry-picks stay as they are.
+        assert_eq!(names[0], "Checkout in · wt0");
+        assert!(matches!(menu[0], Some((Command::CheckoutIn(0), _))));
+        assert_eq!(names[1], "Checkout in");
+        assert!(matches!(menu[1], Some((Command::Submenu(0), _))));
         assert!(names.contains(&"Cherry-pick · wt1".to_string()));
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].len(), 7);
-        assert_eq!(runs[0][3].1.to_string(), " · wt3");
-        assert!(matches!(runs[0][3].0, Command::CheckoutIn(3)));
+        assert_eq!(runs[0].len(), 6);
+        assert_eq!(runs[0][2].1.to_string(), " · wt3");
+        assert!(matches!(runs[0][2].0, Command::CheckoutIn(3)));
     }
 
     #[test]
@@ -970,18 +1025,21 @@ mod tests {
             name: "master".to_string(),
             commit: "abc".to_string(),
             leaf: None,
+            upstream: None,
         };
         assert_eq!(labels(&main), ["Copy Name", "Copy SHA", "Copy Short SHA"]);
         let feature = Target::Branch {
             name: "feature".to_string(),
             commit: "abc".to_string(),
             leaf: None,
+            upstream: None,
         };
         assert!(has(&labels(&feature), "Hide"));
         let unmerged = Target::Branch {
             name: "try".to_string(),
             commit: "abc".to_string(),
             leaf: Some(false),
+            upstream: None,
         };
         assert!(has(&labels(&unmerged), "Delete with Commits…"));
         let left_out: Vec<String> = commands(&feature, "master", None, &[], false, false, &[], &[])
@@ -1068,6 +1126,7 @@ mod tests {
             name: "fix".to_string(),
             commit: "abc".to_string(),
             leaf: None,
+            upstream: None,
         };
         // The current worktree first; one with the branch already selects it.
         let mut wtf = Place::new("wtf", true, false);
@@ -1080,7 +1139,7 @@ mod tests {
                 .map(|(command, label)| (command, label.to_string()))
                 .collect();
         assert_eq!(
-            items[..4],
+            items[..5],
             [
                 (Command::CheckoutIn(0), "Checkout in · wtf".to_string()),
                 (Command::SelectWorktree(1), "Go To · wtf-x".to_string()),
@@ -1088,6 +1147,8 @@ mod tests {
                 (Command::RebaseHere, "Rebase master onto fix".to_string()),
                 // Or it merged into the current worktree's branch.
                 (Command::MergeHere, "Merge fix into master".to_string()),
+                // Or the current worktree's branch merged into it.
+                (Command::MergeInto, "Merge master into fix".to_string()),
             ]
         );
         // A branch checked out has its worktree's menu: merged from there too.
@@ -1111,7 +1172,7 @@ mod tests {
             !commands(&branch, "master", None, &[], true, false, &here, &[])
                 .into_iter()
                 .flatten()
-                .any(|(command, _)| command == Command::MergeHere)
+                .any(|(command, _)| matches!(command, Command::MergeHere | Command::MergeInto))
         );
 
         // A commit goes into any worktree, off its branch.
