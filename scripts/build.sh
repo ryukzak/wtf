@@ -8,8 +8,9 @@ cargo build --release --locked -p wtf
 
 # The Homebrew cask builds with its own target folder.
 target=${CARGO_TARGET_DIR:-target}
-# app/Cargo.toml holds the version; the bundle gets it from there.
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
+# Cargo.toml holds the version, for the app and its core; the bundle
+# gets it from there.
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 
 app=build/wtf.app
 rm -rf "$app"

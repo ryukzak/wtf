@@ -7,7 +7,7 @@ description: Release wtf - bump the version (major, minor or patch), tag and pus
 
 ## 1. Pick the level
 
-The argument is `major`, `minor` or `patch`. Without one, read the current version from `app/Cargo.toml` and ask with AskUserQuestion. Each option shows the version it gives, for example:
+The argument is `major`, `minor` or `patch`. Without one, read the current version from `Cargo.toml` (`[workspace.package]`) and ask with AskUserQuestion. Each option shows the version it gives, for example:
 
 - `patch`: 0.0.10 → 0.0.11 (Recommended)
 - `minor`: 0.0.10 → 0.1.0

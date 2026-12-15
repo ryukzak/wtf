@@ -7160,7 +7160,7 @@ dependencies = [
 
 [[package]]
 name = "wtf_core"
-version = "0.0.1"
+version = "0.0.10"
 dependencies = [
  "gix",
  "libc",

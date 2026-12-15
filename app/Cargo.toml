@@ -1,6 +1,6 @@
 [package]
 name = "wtf"
-version = "0.0.10"
+version.workspace = true
 edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/ryukzak/wtf"

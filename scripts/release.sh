@@ -15,8 +15,9 @@ die() {
 
 [ $# -eq 1 ] || die "Usage: scripts/release.sh <major|minor|patch|X.Y.Z>"
 
-# app/Cargo.toml holds the version; the bundle and the workflow read it there.
-current=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
+# Cargo.toml holds the version, for the app and its core; the bundle and
+# the workflow read it there.
+current=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 IFS=. read -r major minor patch <<EOF
 $current
 EOF
@@ -61,11 +62,11 @@ y | Y) ;;
 esac
 
 if [ "$version" != "$current" ]; then
-    sed "s/^version = \"$current\"/version = \"$version\"/" app/Cargo.toml >app/Cargo.toml.new
-    mv app/Cargo.toml.new app/Cargo.toml
+    sed "s/^version = \"$current\"/version = \"$version\"/" Cargo.toml >Cargo.toml.new
+    mv Cargo.toml.new Cargo.toml
     # The build runs with --locked, so the lock file must name the new version.
     cargo update -q --workspace
-    git commit -q -m "Release $version" app/Cargo.toml Cargo.lock
+    git commit -q -m "Release $version" Cargo.toml Cargo.lock
 fi
 git tag "$tag"
 git push -q origin master "$tag"

@@ -18,12 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # The tag names the version that app/Cargo.toml holds.
+      # The tag names the version that Cargo.toml holds.
       - name: Check version
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match app/Cargo.toml version $version"
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
             exit 1
           fi
 
