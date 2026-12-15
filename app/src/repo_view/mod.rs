@@ -284,6 +284,33 @@ struct CommitDraft {
     suggest_task: Option<Task<()>>,
 }
 
+/// Work with the remotes, and the submodules they fill: under way, and
+/// what it last did.
+#[derive(Default)]
+struct Remotes {
+    /// A fetch of the remotes under way.
+    fetch_task: Option<Task<()>>,
+    /// A pull or push under way: whether it is a push, and its task.
+    sync_task: Option<(bool, Task<()>)>,
+    /// The remote picked in the Push menu; `None` for where the branch
+    /// tracks.
+    push_remote: Option<String>,
+    /// When the remotes were last fetched.
+    fetched_at: Option<i64>,
+    /// The submodules of the worktree commands run in, each with whether
+    /// it is checked out as recorded; read with every refresh.
+    submodule_states: Vec<(String, wtf_core::SubmoduleSync)>,
+    /// `git submodule update --init --recursive` under way: for one
+    /// submodule, by its path, or every one with `None`.
+    submodule_task: Option<(Option<String>, Task<()>)>,
+    /// A fetch or prune of one remote under way, by its name, or of every
+    /// remote with `None`; and its task.
+    remote_task: Option<(Option<String>, Task<()>)>,
+    /// Why the last fetch or prune of a remote failed, by its name, or of
+    /// every remote with `None`, for Settings to say.
+    remote_failure: Option<(Option<String>, String)>,
+}
+
 /// A row of the all-files view.
 enum StackItem {
     /// Staged or unstaged files, with how many.
@@ -821,27 +848,7 @@ pub struct RepoView {
     activity_task: Option<Task<()>>,
     /// When files, commits or checkouts last changed in the repository.
     changed_at: Option<std::time::Instant>,
-    /// A fetch of the remotes under way.
-    fetch_task: Option<Task<()>>,
-    /// A pull or push under way: whether it is a push, and its task.
-    sync_task: Option<(bool, Task<()>)>,
-    /// The remote picked in the Push menu; `None` for where the branch
-    /// tracks.
-    push_remote: Option<String>,
-    /// When the remotes were last fetched.
-    fetched_at: Option<i64>,
-    /// The submodules of the worktree commands run in, each with whether
-    /// it is checked out as recorded; read with every refresh.
-    submodule_states: Vec<(String, wtf_core::SubmoduleSync)>,
-    /// `git submodule update --init --recursive` under way: for one
-    /// submodule, by its path, or every one with `None`.
-    submodule_task: Option<(Option<String>, Task<()>)>,
-    /// A fetch or prune of one remote under way, by its name, or of every
-    /// remote with `None`; and its task.
-    remote_task: Option<(Option<String>, Task<()>)>,
-    /// Why the last fetch or prune of a remote failed, by its name, or of
-    /// every remote with `None`, for Settings to say.
-    remote_failure: Option<(Option<String>, String)>,
+    remotes: Remotes,
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
     diff_task: Option<Task<()>>,
@@ -1069,14 +1076,7 @@ impl RepoView {
             refresh_task: None,
             activity_task: None,
             changed_at: None,
-            fetch_task: None,
-            sync_task: None,
-            push_remote: None,
-            fetched_at: None,
-            remote_task: None,
-            remote_failure: None,
-            submodule_states: Vec::new(),
-            submodule_task: None,
+            remotes: Remotes::default(),
             commits_task: None,
             files_task: None,
             diff_task: None,
@@ -1306,7 +1306,7 @@ impl RepoView {
                     .await;
                 let took = started.elapsed();
                 let interval = this.update(cx, |this, cx| {
-                    this.submodule_states = submodules;
+                    this.remotes.submodule_states = submodules;
                     this.apply_graph(result, cx);
                     if !this.graph.nodes.is_empty() {
                         this.apply_reveal_file(cx);
@@ -1334,10 +1334,11 @@ impl RepoView {
             return;
         };
         let minutes = preferences::fetch_minutes(repo);
-        if minutes == 0 || self.fetch_task.is_some() {
+        if minutes == 0 || self.remotes.fetch_task.is_some() {
             return;
         }
         let due = self
+            .remotes
             .fetched_at
             .is_none_or(|at| now_seconds() - at >= i64::from(minutes) * 60);
         if due {
@@ -1349,18 +1350,22 @@ impl RepoView {
     /// it drops branches deleted there unless the project says not to.
     fn fetch(&mut self, background: bool, cx: &mut Context<Self>) {
         // A fetch under way already brings what another would.
-        let Some(path) = self.repo_path.clone().filter(|_| self.fetch_task.is_none()) else {
+        let Some(path) = self
+            .repo_path
+            .clone()
+            .filter(|_| self.remotes.fetch_task.is_none())
+        else {
             return;
         };
         let prune = preferences::fetch_prune(&path);
         let load = cx
             .background_executor()
             .spawn(async move { wtf_core::fetch(&path, prune, background) });
-        self.fetch_task = Some(cx.spawn(async move |this, cx| {
+        self.remotes.fetch_task = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
-                this.fetch_task = None;
-                this.fetched_at = Some(now_seconds());
+                this.remotes.fetch_task = None;
+                this.remotes.fetched_at = Some(now_seconds());
                 // A background fetch that failed is only logged, in red in
                 // the terminal: it is tried again soon. One the user asked
                 // for says why.
@@ -1382,12 +1387,12 @@ impl RepoView {
     }
 
     pub fn fetching(&self) -> bool {
-        self.fetch_task.is_some()
+        self.remotes.fetch_task.is_some()
     }
 
     /// When the remotes were last fetched, for the Fetch button's tooltip.
     pub fn fetched_at(&self) -> Option<i64> {
-        self.fetched_at
+        self.remotes.fetched_at
     }
 
     /// Runs a Pull or Push option in the worktree commands run in, then
@@ -1411,10 +1416,10 @@ impl RepoView {
         let Some(path) = self.command_path() else {
             return;
         };
-        if self.sync_task.is_some() {
+        if self.remotes.sync_task.is_some() {
             return;
         }
-        let to = self.push_remote.clone();
+        let to = self.remotes.push_remote.clone();
         let run = cx.background_executor().spawn(async move {
             match push {
                 true => wtf_core::push(&path, to.as_deref(), args),
@@ -1424,11 +1429,11 @@ impl RepoView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
             this.update_in(cx, |this, window, cx| {
-                this.sync_task = None;
+                this.remotes.sync_task = None;
                 // A pull fetches its remote on the way: the next background
                 // fetch waits from now.
                 if !push {
-                    this.fetched_at = Some(now_seconds());
+                    this.remotes.fetched_at = Some(now_seconds());
                 }
                 match result.map_err(message) {
                     Err(error) if !push && diverged(&error) => this.ask_how_to_pull(window, cx),
@@ -1442,7 +1447,7 @@ impl RepoView {
             })
             .ok();
         });
-        self.sync_task = Some((push, task));
+        self.remotes.sync_task = Some((push, task));
         cx.notify();
     }
 
@@ -1479,18 +1484,18 @@ impl RepoView {
     /// The submodules of the worktree commands run in, each with whether
     /// it is checked out as recorded.
     pub fn submodule_states(&self) -> &[(String, wtf_core::SubmoduleSync)] {
-        &self.submodule_states
+        &self.remotes.submodule_states
     }
 
     pub fn updating_submodules(&self) -> bool {
-        self.submodule_task.is_some()
+        self.remotes.submodule_task.is_some()
     }
 
     /// Whether the submodule at `path` is being updated, alone or with
     /// every other.
     pub(super) fn updating_submodule(&self, path: &str) -> bool {
         matches!(
-            &self.submodule_task,
+            &self.remotes.submodule_task,
             Some((only, _)) if only.as_deref().is_none_or(|only| only == path)
         )
     }
@@ -1498,7 +1503,8 @@ impl RepoView {
     /// The submodule at `path` is not checked out at the commit the
     /// worktree records, so Update has something to do.
     pub(super) fn submodule_behind(&self, path: &str) -> bool {
-        self.submodule_states
+        self.remotes
+            .submodule_states
             .iter()
             .any(|(at, state)| at == path && *state != wtf_core::SubmoduleSync::Current)
     }
@@ -1514,7 +1520,7 @@ impl RepoView {
     pub(super) fn update_submodule(&mut self, only: Option<String>, cx: &mut Context<Self>) {
         let Some(path) = self
             .command_path()
-            .filter(|_| self.submodule_task.is_none())
+            .filter(|_| self.remotes.submodule_task.is_none())
         else {
             return;
         };
@@ -1525,7 +1531,7 @@ impl RepoView {
         let task = cx.spawn(async move |this, cx| {
             let result = run.await;
             this.update(cx, |this, cx| {
-                this.submodule_task = None;
+                this.remotes.submodule_task = None;
                 // Asked for, a failure shows in the review area, as Git
                 // said it.
                 if let Err(error) = result {
@@ -1536,7 +1542,7 @@ impl RepoView {
             })
             .ok();
         });
-        self.submodule_task = Some((only, task));
+        self.remotes.submodule_task = Some((only, task));
         cx.notify();
     }
 
@@ -1548,7 +1554,7 @@ impl RepoView {
     /// Where a push goes: the remote picked in the menu, else the one the
     /// branch tracks, else git's push default, else `origin`.
     pub fn push_remote(&self) -> String {
-        if let Some(remote) = &self.push_remote {
+        if let Some(remote) = &self.remotes.push_remote {
             return remote.clone();
         }
         self.sync_branch()
@@ -1591,8 +1597,8 @@ impl RepoView {
     /// Removes a remote, with its remote branches.
     pub fn remove_remote(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
         self.change_remotes(|repo| wtf_core::remove_remote(repo, name), cx)?;
-        if self.push_remote.as_deref() == Some(name) {
-            self.push_remote = None;
+        if self.remotes.push_remote.as_deref() == Some(name) {
+            self.remotes.push_remote = None;
         }
         Ok(())
     }
@@ -1620,8 +1626,8 @@ impl RepoView {
             },
             cx,
         )?;
-        if self.push_remote.as_deref() == Some(name) {
-            self.push_remote = Some(to);
+        if self.remotes.push_remote.as_deref() == Some(name) {
+            self.remotes.push_remote = Some(to);
         }
         Ok(())
     }
@@ -1630,7 +1636,7 @@ impl RepoView {
     /// `None` leaves it to git.
     pub fn set_push_default(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
         if let Err(error) = self.change_remotes(|repo| wtf_core::set_push_default(repo, name), cx) {
-            self.remote_failure = Some((name.map(str::to_string), error));
+            self.remotes.remote_failure = Some((name.map(str::to_string), error));
         }
     }
 
@@ -1643,7 +1649,7 @@ impl RepoView {
         let Some(repo) = self.repo_path.clone() else {
             return Err("No repository is open.".to_string());
         };
-        self.remote_failure = None;
+        self.remotes.remote_failure = None;
         let result = change(&repo).map_err(message);
         self.start_refresh(cx);
         cx.notify();
@@ -1664,13 +1670,17 @@ impl RepoView {
     /// The remote a fetch or prune is under way for: `Some(None)` for
     /// every remote.
     pub fn remote_busy(&self) -> Option<Option<&str>> {
-        self.remote_task.as_ref().map(|(name, _)| name.as_deref())
+        self.remotes
+            .remote_task
+            .as_ref()
+            .map(|(name, _)| name.as_deref())
     }
 
     /// Why the last change, fetch or prune of a remote failed: its name, or
     /// `None` for every remote, and the error.
     pub fn remote_failure(&self) -> Option<(Option<&str>, &str)> {
-        self.remote_failure
+        self.remotes
+            .remote_failure
             .as_ref()
             .map(|(name, error)| (name.as_deref(), error.as_str()))
     }
@@ -1681,11 +1691,11 @@ impl RepoView {
         let Some(repo) = self
             .repo_path
             .clone()
-            .filter(|_| self.remote_task.is_none())
+            .filter(|_| self.remotes.remote_task.is_none())
         else {
             return;
         };
-        self.remote_failure = None;
+        self.remotes.remote_failure = None;
         let names: Vec<String> = match &name {
             Some(name) => vec![name.clone()],
             None => self.graph.remotes.iter().map(|r| r.name.clone()).collect(),
@@ -1700,30 +1710,30 @@ impl RepoView {
         let task = cx.spawn(async move |this, cx| {
             let result = run.await;
             this.update(cx, |this, cx| {
-                let (name, _) = this.remote_task.take().unzip();
+                let (name, _) = this.remotes.remote_task.take().unzip();
                 if !prune {
-                    this.fetched_at = Some(now_seconds());
+                    this.remotes.fetched_at = Some(now_seconds());
                 }
                 if let Err(error) = result {
-                    this.remote_failure = Some((name.flatten(), message(error)));
+                    this.remotes.remote_failure = Some((name.flatten(), message(error)));
                 }
                 this.start_refresh(cx);
                 cx.notify();
             })
             .ok();
         });
-        self.remote_task = Some((name, task));
+        self.remotes.remote_task = Some((name, task));
         cx.notify();
     }
 
     pub fn set_push_remote(&mut self, remote: String, cx: &mut Context<Self>) {
-        self.push_remote = Some(remote);
+        self.remotes.push_remote = Some(remote);
         cx.notify();
     }
 
     /// A pull (`false`) or push (`true`) under way.
     pub fn syncing(&self) -> Option<bool> {
-        self.sync_task.as_ref().map(|(push, _)| *push)
+        self.remotes.sync_task.as_ref().map(|(push, _)| *push)
     }
 
     /// The branch checked out where commands run.
