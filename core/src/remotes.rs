@@ -141,40 +141,12 @@ pub fn set_push_default(repo: &str, name: Option<&str>) -> Result<(), CoreError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::TestRepo;
     use std::fs;
-    use std::path::PathBuf;
-
-    struct Repo(PathBuf);
-
-    impl Repo {
-        fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("wtf-remotes-{name}-{}", std::process::id()));
-            fs::remove_dir_all(&dir).ok();
-            fs::create_dir_all(&dir).unwrap();
-            let repo = Repo(dir);
-            repo.git(&["init", "--quiet", "-b", "main"]);
-            repo.git(&["config", "user.name", "T"]);
-            repo.git(&["config", "user.email", "t@example.com"]);
-            repo
-        }
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
-        }
-        fn git(&self, args: &[&str]) -> String {
-            git::run(self.path(), args).unwrap().trim().to_string()
-        }
-    }
-
-    impl Drop for Repo {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).ok();
-        }
-    }
 
     #[test]
     fn adds_renames_repoints_and_removes() {
-        let repo = Repo::new("edit");
+        let repo = TestRepo::new("main");
         assert_eq!(remotes(repo.path()).unwrap(), Vec::new());
         add_remote(repo.path(), "origin", " https://example.com/a.git ").unwrap();
         add_remote(repo.path(), "my.fork", "git@example.com:me/a.git").unwrap();
@@ -226,12 +198,12 @@ mod tests {
 
     #[test]
     fn fetches_one_remote_and_prunes_what_went() {
-        let upstream = Repo::new("upstream");
-        fs::write(upstream.0.join("a.txt"), "a\n").unwrap();
+        let upstream = TestRepo::new("main");
+        fs::write(upstream.join("a.txt"), "a\n").unwrap();
         upstream.git(&["add", "a.txt"]);
         upstream.git(&["commit", "--quiet", "-m", "a"]);
         upstream.git(&["branch", "gone"]);
-        let repo = Repo::new("fetching");
+        let repo = TestRepo::new("main");
         add_remote(repo.path(), "up", upstream.path()).unwrap();
         fetch_remote(repo.path(), "up", false).unwrap();
         let branches = repo.git(&[

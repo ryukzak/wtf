@@ -139,44 +139,34 @@ pub fn picking(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::TestRepo;
     use std::fs;
 
-    struct Repo(std::path::PathBuf);
+    /// A test repository whose commits are named by their file and text.
+    struct Repo(TestRepo);
+
+    impl std::ops::Deref for Repo {
+        type Target = TestRepo;
+        fn deref(&self) -> &TestRepo {
+            &self.0
+        }
+    }
 
     impl Repo {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("wtf-pick-{name}-{}", std::process::id()));
-            fs::remove_dir_all(&dir).ok();
-            fs::create_dir_all(&dir).unwrap();
-            let repo = Repo(dir);
-            repo.git(&["init", "--quiet", "-b", "main"]);
-            repo.git(&["config", "user.name", "T"]);
-            repo.git(&["config", "user.email", "t@example.com"]);
-            repo
-        }
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
-        }
-        fn git(&self, args: &[&str]) -> String {
-            git::run(self.path(), args).unwrap().trim().to_string()
+        fn new() -> Self {
+            Repo(TestRepo::new("main"))
         }
         fn commit(&self, file: &str, text: &str) -> String {
-            fs::write(self.0.join(file), text).unwrap();
+            fs::write(self.join(file), text).unwrap();
             self.git(&["add", file]);
             self.git(&["commit", "--quiet", "-m", &format!("{file}: {text}")]);
             self.git(&["rev-parse", "HEAD"])
         }
     }
 
-    impl Drop for Repo {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).ok();
-        }
-    }
-
     #[test]
     fn picks_onto_a_branch_without_checking_it_out() {
-        let repo = Repo::new("onto");
+        let repo = Repo::new();
         repo.commit("a.txt", "one\n");
         repo.git(&["branch", "release"]);
         let b = repo.commit("b.txt", "two\n");
@@ -204,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_conflict_changes_nothing_and_names_the_files() {
-        let repo = Repo::new("conflict");
+        let repo = Repo::new();
         repo.commit("a.txt", "one\n");
         repo.git(&["checkout", "--quiet", "-b", "release"]);
         let release = repo.commit("a.txt", "release\n");
@@ -225,7 +215,7 @@ mod tests {
 
     #[test]
     fn knows_a_stopped_pick_and_where_commits_are() {
-        let repo = Repo::new("stopped");
+        let repo = Repo::new();
         let base = repo.commit("a.txt", "one\n");
         repo.git(&["checkout", "--quiet", "-b", "side"]);
         let side = repo.commit("a.txt", "side\n");

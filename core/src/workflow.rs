@@ -1221,51 +1221,32 @@ fn numstat(raw: &str) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
     use crate::DiffMode;
+    use crate::test_repo::{TestRepo, git_in};
 
     struct Fixture {
-        dir: tempfile::TempDir,
+        repo: TestRepo,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let fixture = Self {
-                dir: tempfile::tempdir().unwrap(),
-            };
-            fixture.git(".", &["init", "-q", "-b", "master"]);
-            fixture
+            Self {
+                repo: TestRepo::new("master"),
+            }
         }
 
         fn path(&self) -> String {
-            self.dir.path().to_string_lossy().into_owned()
+            self.repo.path().to_string()
         }
 
-        /// Runs git in `dir`, relative to the fixture, without user config.
+        /// Runs git in `dir`, relative to the fixture.
         fn git(&self, dir: &str, args: &[&str]) -> String {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(self.dir.path().join(dir))
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
+            git_in(&self.repo.join(dir), args, &[])
         }
 
         fn write(&self, dir: &str, file: &str, content: &str) {
-            fs::write(self.dir.path().join(dir).join(file), content).unwrap();
+            fs::write(self.repo.join(dir).join(file), content).unwrap();
         }
 
         fn commit(&self, dir: &str, file: &str, content: &str, message: &str) -> String {
@@ -1278,24 +1259,9 @@ mod tests {
         /// Commits everything with a fixed date, e.g. long before the window.
         fn commit_at(&self, date: &str, message: &str) {
             self.git(".", &["add", "-A"]);
-            let date = format!("--date={date}");
-            let output = Command::new("git")
-                .args(["commit", "-q", "--allow-empty", &date, "-m", message])
-                .current_dir(self.dir.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-                .env("GIT_COMMITTER_DATE", date.trim_start_matches("--date="))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let author = format!("--date={date}");
+            let args = ["commit", "-q", "--allow-empty", &author, "-m", message];
+            git_in(&self.repo.join("."), &args, &[("GIT_COMMITTER_DATE", date)]);
         }
 
         fn graph(&self) -> WorkflowGraph {
@@ -1973,7 +1939,7 @@ mod tests {
         fixture.git(".", &["worktree", "add", "-q", "-b", "agent", "wt"]);
         // As if the repository had moved: the link names a directory gone.
         fs::write(
-            fixture.dir.path().join("wt/.git"),
+            fixture.repo.join("wt/.git"),
             "gitdir: /nowhere/.git/worktrees/wt\n",
         )
         .unwrap();
@@ -1989,7 +1955,7 @@ mod tests {
     #[test]
     fn a_repository_without_commits_shows_its_worktree() {
         let fixture = Fixture::new();
-        fs::write(fixture.dir.path().join("a.txt"), "1\n2\n").unwrap();
+        fs::write(fixture.repo.join("a.txt"), "1\n2\n").unwrap();
         let graph = fixture.graph();
         assert_eq!(graph.main, "master");
         let [node] = &graph.nodes[..] else {
@@ -2164,9 +2130,6 @@ mod tests {
         assert!(crate::worktree_status(&path).unwrap().staged.is_empty());
 
         crate::stage(&path, &[]).unwrap();
-        // Commits run with the user's identity; the test repository has its own.
-        fixture.git(".", &["config", "user.name", "Test"]);
-        fixture.git(".", &["config", "user.email", "test@example.invalid"]);
         crate::commit(
             &path,
             "Add the second line\n\nAnd a new file.",

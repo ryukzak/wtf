@@ -1074,6 +1074,7 @@ mod shortstat_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::TestRepo;
 
     /// `sh -c script` in a group of its own, its output piped.
     fn grouped_sh(script: &str) -> std::process::Child {
@@ -1101,40 +1102,28 @@ mod tests {
 
     #[test]
     fn activity_changes_with_edits_and_commits() {
-        let dir = std::env::temp_dir().join(format!("wtf-activity-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.to_str().unwrap();
-        run(path, &["init", "--quiet"]).unwrap();
+        let repo = TestRepo::new("main");
+        let path = repo.path();
         let idle = activity(path);
         assert_eq!(activity(path), idle);
-        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        std::fs::write(repo.join("a.txt"), "one").unwrap();
         let edited = activity(path);
         assert_ne!(edited, idle);
         assert_eq!(activity(path), edited);
         // Edited again, its status is the same: its time of writing is not.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        std::fs::write(repo.join("a.txt"), "two").unwrap();
         let again = activity(path);
         assert_ne!(again, edited);
-        run(path, &["add", "a.txt"]).unwrap();
-        let env = [
-            ("GIT_AUTHOR_NAME", "t"),
-            ("GIT_AUTHOR_EMAIL", "t@t"),
-            ("GIT_COMMITTER_NAME", "t"),
-            ("GIT_COMMITTER_EMAIL", "t@t"),
-        ];
-        run_with_env(path, &["commit", "--quiet", "-m", "a"], None, &env).unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "--quiet", "-m", "a"]);
         assert_ne!(activity(path), again);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn an_unset_config_key_is_no_failure_in_the_log() {
-        let dir = std::env::temp_dir().join(format!("wtf-unset-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.to_str().unwrap();
-        run(path, &["init", "--quiet"]).unwrap();
+        let repo = TestRepo::new("main");
+        let path = repo.path();
         let key = "wtf.nothing-here";
         assert!(run(path, &["config", "--local", "--get-all", key]).is_err());
         // Something that does fail stays a failure.
@@ -1149,19 +1138,13 @@ mod tests {
         assert!(entry(key).ok);
         assert!(entry(key).output.is_empty());
         assert!(!entry("--bogus-option").ok);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_failing_hook_says_what_it_printed_and_can_be_skipped() {
-        let dir = std::env::temp_dir().join(format!("wtf-commit-hook-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.to_str().unwrap();
-        run(path, &["init", "--quiet"]).unwrap();
-        run(path, &["config", "user.name", "T"]).unwrap();
-        run(path, &["config", "user.email", "t@example.com"]).unwrap();
-        let hook = dir.join(".git/hooks/pre-commit");
+        let repo = TestRepo::new("main");
+        let path = repo.path();
+        let hook = repo.join(".git/hooks/pre-commit");
         std::fs::write(
             &hook,
             "#!/bin/sh\necho lint on stdout\necho failed on stderr >&2\nexit 1\n",
@@ -1169,13 +1152,12 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        run(path, &["add", "a.txt"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        repo.git(&["add", "a.txt"]);
         let CoreError::Failed { message } = commit(path, "A", false, false).unwrap_err();
         assert!(message.contains("lint on stdout"), "{message}");
         assert!(message.contains("failed on stderr"), "{message}");
         commit(path, "A", false, true).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -1190,29 +1190,26 @@ pub fn mark_wip(repo: &str, name: &str, commit: Option<&str>) -> Result<(), Core
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::TestRepo;
     use std::fs;
 
-    struct Repo(std::path::PathBuf);
+    /// A test repository whose commits are named by their file and its
+    /// number of lines.
+    struct Repo(TestRepo);
+
+    impl std::ops::Deref for Repo {
+        type Target = TestRepo;
+        fn deref(&self) -> &TestRepo {
+            &self.0
+        }
+    }
 
     impl Repo {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("wtf-plan-{name}-{}", std::process::id()));
-            fs::remove_dir_all(&dir).ok();
-            fs::create_dir_all(&dir).unwrap();
-            let repo = Repo(dir);
-            repo.git(&["init", "--quiet", "-b", "main"]);
-            repo.git(&["config", "user.name", "T"]);
-            repo.git(&["config", "user.email", "t@example.com"]);
-            repo
-        }
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
-        }
-        fn git(&self, args: &[&str]) -> String {
-            git::run(self.path(), args).unwrap().trim().to_string()
+        fn new() -> Self {
+            Repo(TestRepo::new("main"))
         }
         fn commit(&self, file: &str, text: &str) -> String {
-            fs::write(self.0.join(file), text).unwrap();
+            fs::write(self.join(file), text).unwrap();
             self.git(&["add", file]);
             self.git(&[
                 "commit",
@@ -1223,7 +1220,7 @@ mod tests {
             self.git(&["rev-parse", "HEAD"])
         }
         fn read(&self, file: &str) -> String {
-            fs::read_to_string(self.0.join(file)).unwrap_or_default()
+            fs::read_to_string(self.join(file)).unwrap_or_default()
         }
         fn subjects(&self) -> Vec<String> {
             self.git(&["log", "--format=%s"])
@@ -1233,16 +1230,10 @@ mod tests {
         }
     }
 
-    impl Drop for Repo {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).ok();
-        }
-    }
-
     /// main has a.txt changed in its first and last lines; a side branch
     /// makes three commits: the first and third clash with main.
-    fn clashing(name: &str) -> (Repo, Vec<String>) {
-        let repo = Repo::new(name);
+    fn clashing() -> (Repo, Vec<String>) {
+        let repo = Repo::new();
         repo.commit("a.txt", "one\ntwo\nthree\nfour\nfive\n");
         repo.git(&["checkout", "--quiet", "-b", "side"]);
         let first = repo.commit("a.txt", "ONE\ntwo\nthree\nfour\nfive\n");
@@ -1273,7 +1264,7 @@ mod tests {
 
     #[test]
     fn steps_after_a_conflict_are_guessed_until_it_is_resolved() {
-        let (repo, picks) = clashing("guess");
+        let (repo, picks) = clashing();
         let onto = Onto::Worktree(repo.path().to_string());
         let mut plan = Plan::pick(onto.clone(), &picks);
         let worked = work_out(repo.path(), &plan).unwrap();
@@ -1328,7 +1319,7 @@ mod tests {
 
     #[test]
     fn a_file_the_branch_lacks_takes_a_side_whole() {
-        let repo = Repo::new("lacks");
+        let repo = Repo::new();
         repo.commit("a.txt", "a\n");
         repo.git(&["checkout", "--quiet", "-b", "side"]);
         repo.commit("cart.js", "one\n");
@@ -1403,7 +1394,7 @@ mod tests {
 
     #[test]
     fn a_plan_onto_a_branch_leaves_the_worktree_alone() {
-        let (repo, picks) = clashing("branch");
+        let (repo, picks) = clashing();
         repo.git(&["branch", "release", "main"]);
         let onto = Onto::Branch("release".into());
         let plan = Plan::pick(onto.clone(), &picks[1..2]);
@@ -1419,8 +1410,8 @@ mod tests {
     }
 
     /// Five commits on main, each its own file.
-    fn line_of_five(name: &str) -> (Repo, Vec<String>) {
-        let repo = Repo::new(name);
+    fn line_of_five() -> (Repo, Vec<String>) {
+        let repo = Repo::new();
         let commits = (1..=5)
             .map(|k| repo.commit(&format!("f{k}.txt"), &format!("{k}\n")))
             .collect();
@@ -1429,7 +1420,7 @@ mod tests {
 
     #[test]
     fn drops_squashes_rewords_and_reorders_in_one_go() {
-        let (repo, commits) = line_of_five("rewrite");
+        let (repo, commits) = line_of_five();
         let onto = Onto::Worktree(repo.path().to_string());
         let mut plan = rewrite(repo.path(), onto.clone(), &commits[0]).unwrap();
         assert_eq!(plan.steps.len(), 4);
@@ -1445,13 +1436,13 @@ mod tests {
         apply(repo.path(), &onto, &worked).unwrap();
         assert_eq!(repo.subjects(), ["f3.txt 1", "Five first", "f1.txt 1"]);
         assert_eq!(repo.git(&["log", "-1", "--format=%b"]), "f4.txt 1");
-        assert!(!repo.0.join("f2.txt").exists());
+        assert!(!repo.join("f2.txt").exists());
         assert_eq!(repo.read("f4.txt"), "4\n");
     }
 
     #[test]
     fn an_edit_changes_the_files_of_its_step() {
-        let (repo, commits) = line_of_five("edit");
+        let (repo, commits) = line_of_five();
         repo.git(&["checkout", "--quiet", "--detach"]);
         let onto = Onto::Branch("main".into());
         let mut plan = Plan::pick(onto.clone(), &[]);
@@ -1471,7 +1462,7 @@ mod tests {
 
     #[test]
     fn a_rebase_moves_the_branch_onto_another() {
-        let (repo, picks) = clashing("rebase");
+        let (repo, picks) = clashing();
         let onto = Onto::Branch("side".into());
         let mut plan = rebase(repo.path(), onto.clone(), "main").unwrap();
         assert_eq!(plan.steps.len(), 3);
@@ -1491,7 +1482,7 @@ mod tests {
 
     #[test]
     fn working_out_again_makes_the_same_commits() {
-        let (repo, commits) = line_of_five("same");
+        let (repo, commits) = line_of_five();
         let onto = Onto::Worktree(repo.path().to_string());
         let mut plan = rewrite(repo.path(), onto, &commits[0]).unwrap();
         plan.steps[0].action = Action::Drop;
@@ -1504,7 +1495,7 @@ mod tests {
 
     #[test]
     fn a_rebase_leaves_out_commits_already_there() {
-        let (repo, picks) = clashing("upstream");
+        let (repo, picks) = clashing();
         // main has the side's second commit already, picked.
         repo.git(&["cherry-pick", &picks[1]]);
         let plan = rebase(repo.path(), Onto::Branch("side".into()), "main").unwrap();
@@ -1514,7 +1505,7 @@ mod tests {
 
     #[test]
     fn knows_when_it_rewrites_pushed_commits() {
-        let (repo, commits) = line_of_five("pushed");
+        let (repo, commits) = line_of_five();
         let onto = Onto::Worktree(repo.path().to_string());
         let plan = rewrite(repo.path(), onto.clone(), &commits[2]).unwrap();
         assert!(!plan.rewrites_pushed(repo.path()).unwrap());
@@ -1528,7 +1519,7 @@ mod tests {
 
     #[test]
     fn a_binary_file_takes_a_side_whole() {
-        let repo = Repo::new("binary");
+        let repo = Repo::new();
         repo.commit("logo.bin", "a\0\n");
         repo.git(&["checkout", "--quiet", "-b", "side"]);
         let change = repo.commit("logo.bin", "b\0\n");
@@ -1548,7 +1539,7 @@ mod tests {
 
     #[test]
     fn a_squash_with_nothing_before_is_picked_and_says_so() {
-        let (repo, commits) = line_of_five("alone");
+        let (repo, commits) = line_of_five();
         let onto = Onto::Worktree(repo.path().to_string());
         let mut plan = rewrite(repo.path(), onto, &commits[0]).unwrap();
         plan.steps[0].action = Action::Squash;
@@ -1560,7 +1551,7 @@ mod tests {
 
     #[test]
     fn keeps_a_commit_empty_to_begin_with() {
-        let (repo, commits) = line_of_five("empty");
+        let (repo, commits) = line_of_five();
         repo.git(&["commit", "--quiet", "--allow-empty", "-m", "Mark"]);
         let onto = Onto::Worktree(repo.path().to_string());
         let mut plan = rewrite(repo.path(), onto.clone(), &commits[2]).unwrap();
@@ -1572,7 +1563,7 @@ mod tests {
 
     #[test]
     fn an_edit_deletes_a_file_and_changes_another() {
-        let (repo, commits) = line_of_five("delete");
+        let (repo, commits) = line_of_five();
         let onto = Onto::Worktree(repo.path().to_string());
         let mut plan = rewrite(repo.path(), onto.clone(), &commits[3]).unwrap();
         plan.steps[0].action = Action::Edit;
@@ -1581,7 +1572,7 @@ mod tests {
         edits.insert("f5.txt".into(), Some("five\n".into()));
         let worked = work_out(repo.path(), &plan).unwrap();
         apply(repo.path(), &onto, &worked).unwrap();
-        assert!(!repo.0.join("f1.txt").exists());
+        assert!(!repo.join("f1.txt").exists());
         assert_eq!(repo.read("f5.txt"), "five\n");
     }
 }

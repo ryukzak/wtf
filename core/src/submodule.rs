@@ -301,6 +301,7 @@ mod loss_tests {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+    use crate::test_repo::{TestRepo, git_in};
 
     #[test]
     fn reads_each_submodules_state() {
@@ -326,17 +327,14 @@ mod status_tests {
 
     #[test]
     fn updates_and_reports_a_submodule() {
-        let base = std::env::temp_dir().join(format!("wtf-submodules-{}", std::process::id()));
-        std::fs::remove_dir_all(&base).ok();
-        let (inner, outer) = (base.join("inner"), base.join("outer"));
+        let (inner_repo, outer_repo) = (TestRepo::new("main"), TestRepo::new("main"));
+        let inner = Path::new(inner_repo.path()).to_path_buf();
+        let outer = Path::new(outer_repo.path()).to_path_buf();
+        let elsewhere = tempfile::tempdir().unwrap();
         let git = |dir: &Path, args: &[&str]| {
-            git::run(&dir.to_string_lossy(), args).unwrap();
+            git_in(dir, args, &[]);
         };
         for dir in [&inner, &outer] {
-            std::fs::create_dir_all(dir).unwrap();
-            git(dir, &["init", "-q", "-b", "main"]);
-            git(dir, &["config", "user.name", "T"]);
-            git(dir, &["config", "user.email", "t@example.com"]);
             git(dir, &["config", "protocol.file.allow", "always"]);
         }
         std::fs::write(inner.join("a.txt"), "a\n").unwrap();
@@ -387,7 +385,7 @@ mod status_tests {
 
         // A worktree of it with the submodule checked out goes with --force
         // only while nothing in it would be lost.
-        let wt = base.join("wt");
+        let wt = elsewhere.path().join("wt");
         let wt_path = wt.to_string_lossy().to_string();
         git(&outer, &["worktree", "add", "-q", &wt_path, "-b", "feat"]);
         git(
@@ -451,6 +449,5 @@ mod status_tests {
         git(&inside, &["reset", "-q", "--hard", "HEAD~1"]);
         crate::discard(&path, &[vendor[0].clone()]).unwrap();
         assert!(!inside.exists());
-        std::fs::remove_dir_all(&base).ok();
     }
 }

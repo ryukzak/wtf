@@ -11,6 +11,8 @@ mod remotes;
 mod removal;
 mod submodule;
 mod summary;
+#[cfg(test)]
+mod test_repo;
 mod text;
 mod tools;
 

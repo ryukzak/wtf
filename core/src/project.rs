@@ -73,13 +73,13 @@ pub fn idle_days(repo: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::TestRepo;
 
     #[test]
     fn keeps_values_of_several_lines_and_drops_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().to_string_lossy().into_owned();
-        git::run(&repo, &["init", "-q"]).unwrap();
-        let scope = ConfigScope::Repo(&repo);
+        let test_repo = TestRepo::new("main");
+        let repo = test_repo.path();
+        let scope = ConfigScope::Repo(repo);
         assert_eq!(project_value(scope, "wtf.messageTemplate"), None);
         let template = "Write it.\n\n{{diff}}\n";
         set_project_values(scope, "wtf.messageTemplate", &[template]).unwrap();
@@ -90,7 +90,7 @@ mod tests {
         set_project_values(scope, "wtf.textDiff", &["*.lock", "*.snap"]).unwrap();
         assert_eq!(project_values(scope, "wtf.textDiff"), ["*.lock", "*.snap"]);
         set_project_values(scope, "wtf.idleDays", &["30"]).unwrap();
-        assert_eq!(idle_days(&repo), Some(30));
+        assert_eq!(idle_days(repo), Some(30));
         set_project_values(scope, "wtf.messageTemplate", &[]).unwrap();
         set_project_values(scope, "wtf.messageTemplate", &[]).unwrap();
         assert_eq!(project_value(scope, "wtf.messageTemplate"), None);
