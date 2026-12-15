@@ -173,6 +173,10 @@ pub enum Command {
     /// Merges the branch into the current worktree's, always with a merge
     /// commit.
     MergeHere,
+    /// Merges the current worktree's branch into this one, always with a
+    /// merge commit: where a worktree has it checked out, else without
+    /// checking it out.
+    MergeInto,
     /// Takes back the commit at the k-th worktree's HEAD, its changes
     /// staged there.
     Uncommit(usize),
@@ -449,6 +453,21 @@ pub fn commands(
                 )
             })
     };
+    // The current worktree's branch merged into this one; not from where it
+    // is checked out, nor from a detached HEAD.
+    let merge_into = |name: &str| {
+        places
+            .iter()
+            .find(|place| place.current && !place.has)
+            .and_then(|place| place.branch.as_deref())
+            .map(|from| {
+                naming(
+                    Command::MergeInto,
+                    format!("Merge {from} into {name}"),
+                    &[from, name],
+                )
+            })
+    };
     // Into each worktree, then onto a branch none has.
     let cherry_picks = |count: usize| {
         let verb = match count {
@@ -550,6 +569,7 @@ pub fn commands(
             actions.extend(switches(true));
             actions.extend(rebase_here(name));
             actions.extend(merge_here(name));
+            actions.extend(merge_into(name));
             let mut removal = Vec::new();
             if name != main {
                 actions.push(text(Command::NewWorktree, "New Worktree…"));
@@ -667,6 +687,7 @@ pub fn commands(
             let mut actions = vec![text(Command::StashChanges, "Stash…")];
             if let Some(branch) = branch {
                 actions.extend(merge_here(branch));
+                actions.extend(merge_into(branch));
             }
             if rename.is_some() {
                 actions.push(text(Command::Rename, "Rename Branch…"));
@@ -1118,7 +1139,7 @@ mod tests {
                 .map(|(command, label)| (command, label.to_string()))
                 .collect();
         assert_eq!(
-            items[..4],
+            items[..5],
             [
                 (Command::CheckoutIn(0), "Checkout in · wtf".to_string()),
                 (Command::SelectWorktree(1), "Go To · wtf-x".to_string()),
@@ -1126,6 +1147,8 @@ mod tests {
                 (Command::RebaseHere, "Rebase master onto fix".to_string()),
                 // Or it merged into the current worktree's branch.
                 (Command::MergeHere, "Merge fix into master".to_string()),
+                // Or the current worktree's branch merged into it.
+                (Command::MergeInto, "Merge master into fix".to_string()),
             ]
         );
         // A branch checked out has its worktree's menu: merged from there too.
@@ -1149,7 +1172,7 @@ mod tests {
             !commands(&branch, "master", None, &[], true, false, &here, &[])
                 .into_iter()
                 .flatten()
-                .any(|(command, _)| command == Command::MergeHere)
+                .any(|(command, _)| matches!(command, Command::MergeHere | Command::MergeInto))
         );
 
         // A commit goes into any worktree, off its branch.

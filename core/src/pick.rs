@@ -1,6 +1,6 @@
-//! Cherry-picks worked out in git's object store, without touching any
-//! files: whether commits apply somewhere, and applying them onto a branch
-//! no worktree has checked out.
+//! Cherry-picks and merges worked out in git's object store, without
+//! touching any files: whether commits apply somewhere, and applying them
+//! onto, or merging into, a branch no worktree has checked out.
 
 use crate::{CoreError, git};
 use std::path::Path;
@@ -109,6 +109,62 @@ pub fn pick_onto_branch(
         )?;
     }
     Ok(forecast)
+}
+
+/// Merges `from` into `branch` without checking it out, always with a
+/// merge commit, as `git merge --no-ff` makes: only when it merges cleanly,
+/// else nothing changes and the error names the files in conflict.
+/// `Ok(false)` when `branch` has `from` already.
+pub fn merge_into_branch(repo: &str, branch: &str, from: &str) -> Result<bool, CoreError> {
+    let reference = format!("refs/heads/{branch}");
+    let old = git::run(repo, &["rev-parse", "--verify", &reference])?
+        .trim()
+        .to_string();
+    let theirs = git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{from}^{{commit}}")],
+    )?
+    .trim()
+    .to_string();
+    if has_commit(repo, &old, &theirs) {
+        return Ok(false);
+    }
+    let (clean, out) = git::run_answer(
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            &old,
+            &theirs,
+        ],
+        None,
+        &[],
+    )?;
+    let mut lines = out.lines();
+    let tree = lines.next().unwrap_or_default().trim().to_string();
+    if !clean {
+        let mut files: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
+        files.dedup();
+        return Err(CoreError::new(format!(
+            "Merging {from} into {branch} conflicts in {}: check {branch} out to merge it there.",
+            files.join(", ")
+        )));
+    }
+    let message = format!("Merge branch '{from}' into {branch}");
+    let merged = git::run_with_input(
+        repo,
+        &["commit-tree", &tree, "-p", &old, "-p", &theirs, "-F", "-"],
+        &message,
+    )?
+    .trim()
+    .to_string();
+    git::run(
+        repo,
+        &["update-ref", "-m", "wtf: merge", &reference, &merged, &old],
+    )?;
+    Ok(true)
 }
 
 /// Whether `rev`'s history holds `commit`.
@@ -227,5 +283,39 @@ mod tests {
         assert!(git::run(repo.path(), &["cherry-pick", &side]).is_err());
         assert!(picking(repo.path()));
         assert!(!has_merges(repo.path(), &[side]));
+    }
+
+    #[test]
+    fn merges_into_a_branch_without_checking_it_out() {
+        let repo = Repo::new();
+        repo.commit("a.txt", "one\n");
+        repo.git(&["branch", "release"]);
+        let b = repo.commit("b.txt", "two\n");
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        assert!(merge_into_branch(repo.path(), "release", "main").unwrap());
+        // The worktree and its branch stay as they were.
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        let parents = repo.git(&["log", "-1", "--format=%P", "release"]);
+        assert_eq!(parents.split(' ').nth(1), Some(b.as_str()));
+        assert_eq!(
+            repo.git(&["log", "-1", "--format=%s", "release"]),
+            "Merge branch 'main' into release"
+        );
+        // Merged again, there is nothing to do.
+        assert!(!merge_into_branch(repo.path(), "release", "main").unwrap());
+    }
+
+    #[test]
+    fn a_merge_with_conflicts_changes_nothing_and_names_the_files() {
+        let repo = Repo::new();
+        repo.commit("a.txt", "one\n");
+        repo.git(&["checkout", "--quiet", "-b", "release"]);
+        let release = repo.commit("a.txt", "release\n");
+        repo.git(&["checkout", "--quiet", "main"]);
+        repo.commit("a.txt", "fix\n");
+        let error = merge_into_branch(repo.path(), "release", "main").unwrap_err();
+        assert!(error.to_string().contains("a.txt"), "{error}");
+        assert_eq!(repo.git(&["rev-parse", "release"]), release);
     }
 }

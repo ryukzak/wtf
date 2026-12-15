@@ -493,6 +493,23 @@ impl RepoView {
                     self.run_in_terminal(popups::merge(&path, name), window, cx);
                 }
             }
+            // The current worktree's branch into the one right-clicked: in
+            // the worktree that has it checked out, else without checking
+            // it out.
+            Command::MergeInto => {
+                let places = self.checkout_worktrees(&target);
+                let from = places
+                    .iter()
+                    .find(|(_, place)| place.current)
+                    .and_then(|(_, place)| place.branch.clone());
+                let (Some(from), Some(into)) = (from, name) else {
+                    return;
+                };
+                match places.iter().find(|(_, place)| place.has) {
+                    Some((path, _)) => self.run_in_terminal(popups::merge(path, &from), window, cx),
+                    None => self.merge_into_branch(into, from, cx),
+                }
+            }
             // Worked out in the Rewrite tab first; nothing changes until Apply.
             Command::CherryPick(k) => {
                 if let Some(path) = self.pick_places.get(k).and_then(|pick| pick.path.clone()) {
@@ -1479,6 +1496,33 @@ impl RepoView {
     }
 
     /// Types a command into the terminal, opening the dock to show it.
+    /// Merges `from` into `into`, a branch no worktree has checked out,
+    /// without checking it out; a conflict changes nothing and says where.
+    fn merge_into_branch(&mut self, into: String, from: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_path.clone() else {
+            return;
+        };
+        let run = cx.background_executor().spawn({
+            let (into, from) = (into.clone(), from.clone());
+            async move { wtf_core::merge_into_branch(&repo, &into, &from) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                let text = match result {
+                    Ok(true) => format!("Merged {from} into {into}"),
+                    Ok(false) => format!("{into} has {from} already"),
+                    Err(error) => message(error),
+                };
+                this.show_toast(text, None, cx);
+                this.start_refresh(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn run_in_terminal(
         &mut self,
         line: String,
