@@ -1656,12 +1656,9 @@ impl RepoView {
             .cursor_pointer()
             .hover(|row| row.bg(theme.selection.opacity(0.5)))
             .when(!on, |row| row.text_color(theme.secondary))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(item) = this.prune.as_mut().and_then(|list| list.get_mut(k)) {
-                    item.on = !item.on;
-                    cx.notify();
-                }
-            }))
+            // The row shows it in the graph, as the attention panel's do;
+            // its checkbox ticks it.
+            .on_click(cx.listener(move |this, _, _, cx| this.reveal_prune_item(k, cx)))
             .child(div().min_w_0().truncate().child(title))
             .children(beside.map(|beside| {
                 div()
@@ -1682,13 +1679,64 @@ impl RepoView {
                     .child(note),
             )
             // At the row's end, as in the attention panel.
-            .child(attention_checkbox(
-                ("prune-check", k),
-                Some(on),
-                true,
-                theme,
-            ))
+            .child(
+                attention_checkbox(("prune-check", k), Some(on), true, theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(item) = this.prune.as_mut().and_then(|list| list.get_mut(k)) {
+                            item.on = !item.on;
+                            cx.notify();
+                        }
+                    }),
+                ),
+            )
             .into_any_element()
+    }
+
+    /// Shows a prune item in the graph: its worktree's or branch's node;
+    /// for a branch attention leaves out, its last commit, where the graph
+    /// has it or else on its own; for a stash, the commit it was made on.
+    fn reveal_prune_item(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.prune.as_ref().and_then(|list| list.get(k)) else {
+            return;
+        };
+        let (name, kind) = (item.name.clone(), item.kind);
+        let branch = self
+            .graph
+            .branches
+            .iter()
+            .find(|branch| branch.name == name && !branch.remote);
+        let commit = match (kind, branch) {
+            (PruneKind::Stash, _) => self
+                .graph
+                .stashes
+                .iter()
+                .find(|stash| stash.name == name)
+                .map(|stash| stash.base.clone()),
+            (_, Some(branch)) if branch.shown || branch.worktree => {
+                return self.reveal_branch(&name, cx);
+            }
+            (_, branch) => branch.map(|branch| branch.commit.clone()),
+        };
+        if let Some(commit) = commit {
+            self.reveal_commit(commit, cx);
+        }
+    }
+
+    /// Moves the prune dialog after the mouse while its title is held.
+    fn drag_prune(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, moved)) = self.prune_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.prune_drag = None;
+            return;
+        }
+        self.prune_moved = point(
+            moved.x + event.position.x - start.x,
+            moved.y + event.position.y - start.y,
+        );
+        cx.notify();
     }
 
     pub(super) fn prune_view(
@@ -1810,9 +1858,24 @@ impl RepoView {
             .p(px(12.))
             .map(|panel| dialog_chrome(panel, GOTO_WIDTH, theme, window))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_prune(window, cx)))
+            // A drag follows the mouse over the dialog and its backdrop alike.
+            .on_mouse_move(cx.listener(Self::drag_prune))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.prune_drag = None),
+            )
+            // The title drags the dialog aside, to see the graph under it.
             .child(
                 div()
+                    .cursor(CursorStyle::OpenHand)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.prune_drag = Some((event.position, this.prune_moved));
+                        }),
+                    )
                     .child("Prune stale worktrees, branches and stashes"),
             )
             .child(div().text_xs().text_color(theme.secondary).child(
@@ -1862,7 +1925,22 @@ impl RepoView {
                         )
                     }),
             );
-        Some(dialog_overlay(panel, GOTO_WIDTH, 60., window))
+        let backdrop = |backdrop: Stateful<gpui::Div>| {
+            backdrop
+                .on_mouse_move(cx.listener(Self::drag_prune))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.prune_drag = None),
+                )
+        };
+        Some(moved_dialog_overlay(
+            panel,
+            GOTO_WIDTH,
+            60.,
+            self.prune_moved,
+            backdrop,
+            window,
+        ))
     }
 
     /// Asks for a command to open a worktree with, the last one offered:
@@ -3061,8 +3139,33 @@ fn dialog_chrome<E: Styled>(panel: E, width: f32, theme: &Theme, window: &Window
 /// it: nothing behind answers, no menu opens there, and the dialog's own
 /// click-outside handler closes it.
 fn dialog_overlay(panel: impl IntoElement, width: f32, top: f32, window: &Window) -> AnyElement {
+    moved_dialog_overlay(
+        panel,
+        width,
+        top,
+        Point::default(),
+        |backdrop| backdrop,
+        window,
+    )
+}
+
+/// A dialog as `dialog_overlay` shows it, `moved` from there but kept in
+/// the window; `backdrop` adds to the backdrop, as what follows a drag.
+fn moved_dialog_overlay(
+    panel: impl IntoElement,
+    width: f32,
+    top: f32,
+    moved: Point<Pixels>,
+    backdrop: impl FnOnce(Stateful<gpui::Div>) -> Stateful<gpui::Div>,
+    window: &Window,
+) -> AnyElement {
     let viewport = window.viewport_size();
-    let left = ((f32::from(viewport.width) - dialog_width(width, window)) / 2.).max(0.);
+    let (room, height) = (f32::from(viewport.width), f32::from(viewport.height));
+    let width = dialog_width(width, window);
+    let centred = ((room - width) / 2.).max(0.);
+    let left = (centred + f32::from(moved.x)).clamp(0., (room - width).max(0.));
+    // Its top stays in the window, to drag it back by.
+    let top = (top + f32::from(moved.y)).clamp(0., (height - 40.).max(0.));
     deferred(
         anchored().position(Point::new(px(0.), px(0.))).child(
             div()
@@ -3070,6 +3173,7 @@ fn dialog_overlay(panel: impl IntoElement, width: f32, top: f32, window: &Window
                 .occlude()
                 .w(viewport.width)
                 .h(viewport.height)
+                .map(backdrop)
                 .child(div().absolute().left(px(left)).top(px(top)).child(panel)),
         ),
     )

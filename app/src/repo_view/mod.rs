@@ -446,6 +446,12 @@ pub struct RepoView {
     /// The prune dialog's sections folded.
     prune_folds: HashSet<overlays::PruneFold>,
     prune_focus: FocusHandle,
+    /// How far the prune dialog was dragged from its place, to see the
+    /// graph under it.
+    prune_moved: Point<Pixels>,
+    /// A drag of the prune dialog under way: where the mouse and the dialog
+    /// were as it started.
+    prune_drag: Option<(Point<Pixels>, Point<Pixels>)>,
     /// The Go To picker or the command palette, when open: the query, the
     /// highlighted result, and whether it lists commands.
     goto: Option<(crate::text_field::Field, usize, bool)>,
@@ -882,6 +888,8 @@ impl RepoView {
             prune: None,
             prune_folds: HashSet::new(),
             prune_focus: cx.focus_handle(),
+            prune_moved: Point::default(),
+            prune_drag: None,
             open_with: popups::load_recent("open-with"),
             shell_commands: popups::load_recent("commands"),
             palette_recent: popups::load_recent("palette-recent"),

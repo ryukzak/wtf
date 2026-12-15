@@ -596,7 +596,7 @@ impl RepoView {
 
     /// Selects a branch's node in the graph, its worktree's when it has one;
     /// one the graph cannot draw shows in the commit area instead.
-    fn reveal_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub(super) fn reveal_branch(&mut self, name: &str, cx: &mut Context<Self>) {
         let worktree = self.graph.nodes.iter().position(|node| {
             node.kind == wtf_core::NodeKind::Uncommitted
                 && node.refs.first().map(String::as_str) == Some(name)
