@@ -572,7 +572,6 @@ pub struct RepoView {
     /// The open side panel, and the one ⌘R opens.
     side_panel: Option<SidePanel>,
     last_panel: SidePanel,
-    sidebar_width: f32,
     attention_search: crate::text_field::Field,
     attention_search_focus: FocusHandle,
     collapsed_sections: HashSet<Section>,
@@ -818,20 +817,13 @@ pub struct RepoView {
     /// Every command the app runs in the terminal, whatever Settings say.
     show_all_commands: bool,
     log_seq: u64,
-    dock_height: f32,
     /// The window's one terminal, shared by its tabs.
     terminal: Entity<TerminalView>,
-    /// Set by dragging the graph's border; otherwise the graph fits its rows.
-    graph_height: Option<f32>,
-    /// The commit header's height over a snapshot's file, as dragged; and
-    /// where a drag of its edge began, with the height then.
-    snapshot_header_height: Option<f32>,
-    /// How tall the commit header over a diff may stand, as dragged; `None`
-    /// fits its content.
-    commit_header_height: Option<f32>,
+    /// The panels' sizes, as dragged.
+    panel_sizes: crate::panels::Sizes,
+    /// Where a drag of a commit header's edge began, with its height then.
     header_drag: Option<(f32, f32)>,
     dragging: Option<Border>,
-    commits_width: f32,
 
     // Replacing a task drops, and so cancels, the previous one.
     refresh_task: Option<Task<()>>,
@@ -868,7 +860,7 @@ impl RepoView {
         let focus = cx.focus_handle();
         focus.focus(window);
         // Panels open at the sizes they were last dragged to.
-        let sizes = crate::panels::load(crate::panels::Sizes {
+        let panel_sizes = crate::panels::load(crate::panels::Sizes {
             sidebar: ATTENTION_PANEL_WIDTH,
             dock: DOCK_HEIGHT,
             graph: None,
@@ -926,7 +918,6 @@ impl RepoView {
             completions: Vec::new(),
             side_panel: None,
             last_panel: SidePanel::Attention,
-            sidebar_width: sizes.sidebar,
             attention_search: Default::default(),
             attention_search_focus: cx.focus_handle(),
             collapsed_sections: HashSet::new(),
@@ -1050,14 +1041,10 @@ impl RepoView {
             current_worktree: None,
             awaiting_stash: None,
             log_seq: 0,
-            dock_height: sizes.dock,
             terminal,
-            graph_height: sizes.graph,
-            snapshot_header_height: sizes.snapshot_header,
-            commit_header_height: sizes.commit_header,
+            panel_sizes,
             header_drag: None,
             dragging: None,
-            commits_width: sizes.commits,
             refresh_task: None,
             activity_task: None,
             changed_at: None,
@@ -3053,7 +3040,7 @@ impl RepoView {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.dragging = None;
-            crate::panels::save(self.panel_sizes());
+            crate::panels::save(self.panel_sizes);
             return;
         }
         let height = f32::from(window.viewport_size().height);
@@ -3063,35 +3050,36 @@ impl RepoView {
             Border::SnapshotHeader => {
                 if let Some((from, start)) = self.header_drag {
                     let lines = HEADER_LINE * preferences::ui_size();
-                    self.snapshot_header_height = Some((start + y - from).clamp(2. * lines, max));
+                    self.panel_sizes.snapshot_header =
+                        Some((start + y - from).clamp(2. * lines, max));
                 }
             }
             Border::CommitHeader => {
                 if let Some((from, start)) = self.header_drag {
                     let lines = HEADER_LINE * preferences::ui_size();
                     let least = 2. * HEADER_PADDING + 2. * lines;
-                    self.commit_header_height = Some((start + y - from).clamp(least, max));
+                    self.panel_sizes.commit_header = Some((start + y - from).clamp(least, max));
                 }
             }
-            Border::Dock => self.dock_height = (height - y).clamp(MIN_PANEL_HEIGHT, max),
+            Border::Dock => self.panel_sizes.dock = (height - y).clamp(MIN_PANEL_HEIGHT, max),
             Border::Graph => {
                 let top = workspace::TAB_BAR_HEIGHT;
-                self.graph_height = Some((y - top).clamp(MIN_PANEL_HEIGHT, max))
+                self.panel_sizes.graph = Some((y - top).clamp(MIN_PANEL_HEIGHT, max))
             }
             Border::Sidebar => {
                 let x = f32::from(window.viewport_size().width - event.position.x);
                 let width = x - SIDEBAR_STRIP_WIDTH;
-                self.sidebar_width = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                self.panel_sizes.sidebar = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
             }
             Border::Commits => {
                 let right = match (self.repo_path.is_some(), self.side_panel) {
                     (false, _) => 0.,
-                    (true, Some(_)) => SIDEBAR_STRIP_WIDTH + self.sidebar_width + 8.,
+                    (true, Some(_)) => SIDEBAR_STRIP_WIDTH + self.panel_sizes.sidebar + 8.,
                     (true, None) => SIDEBAR_STRIP_WIDTH,
                 };
                 let width = f32::from(window.viewport_size().width) - right;
                 let max = (width - MIN_DIFF_WIDTH).max(MIN_COLUMN_WIDTH);
-                self.commits_width = f32::from(event.position.x).clamp(MIN_COLUMN_WIDTH, max);
+                self.panel_sizes.commits = f32::from(event.position.x).clamp(MIN_COLUMN_WIDTH, max);
             }
         }
         cx.notify();
@@ -3112,24 +3100,12 @@ impl RepoView {
         cx.defer(move |cx| workspace::open_paths(vec![full], cx));
     }
 
-    /// The panels' sizes as they are now, to keep.
-    fn panel_sizes(&self) -> crate::panels::Sizes {
-        crate::panels::Sizes {
-            sidebar: self.sidebar_width,
-            dock: self.dock_height,
-            graph: self.graph_height,
-            commits: self.commits_width,
-            snapshot_header: self.snapshot_header_height,
-            commit_header: self.commit_header_height,
-        }
-    }
-
     fn dock(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(self.dock_height))
+            .h(px(self.panel_sizes.dock))
             .child(border_handle("dock-border", theme).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -3257,7 +3233,8 @@ impl RepoView {
             // The message keeps one height, four lines unless dragged, so
             // the file under it stays put from version to version.
             let height = self
-                .snapshot_header_height
+                .panel_sizes
+                .snapshot_header
                 .unwrap_or(2. * HEADER_PADDING + 4. * HEADER_LINE * preferences::ui_size());
             return div()
                 .flex()
@@ -3575,7 +3552,7 @@ impl RepoView {
         // panel, rather than a frame later, once its new width is drawn.
         let opened = self.side_panel.is_some() as i8 - was_open as i8;
         if opened != 0 && self.graph_view_width.get() > 0. {
-            let narrower = opened as f32 * (self.sidebar_width + 8.);
+            let narrower = opened as f32 * (self.panel_sizes.sidebar + 8.);
             let offset = self.graph_scroll.offset();
             let x = (offset.x - px(narrower)).min(px(0.));
             self.graph_scroll.set_offset(point(x, offset.y));
@@ -3606,7 +3583,7 @@ impl RepoView {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .w(px(self.sidebar_width))
+                    .w(px(self.panel_sizes.sidebar))
                     .h_full()
                     .bg(theme.background)
                     .text_sm()
@@ -3989,7 +3966,7 @@ impl Render for RepoView {
                 cx.listener(|this, _, _, cx| {
                     // A border let go: its panel keeps that size from now on.
                     if this.dragging.take().is_some() {
-                        crate::panels::save(this.panel_sizes());
+                        crate::panels::save(this.panel_sizes);
                     }
                     // The view stays where the drag left it.
                     if this.graph_drag.take().is_some() {
@@ -4037,7 +4014,8 @@ impl Render for RepoView {
                                         .flex_1()
                                         .min_h_0()
                                         .child(
-                                            column(self.commits_width).child(self.commit_list(cx)),
+                                            column(self.panel_sizes.commits)
+                                                .child(self.commit_list(cx)),
                                         )
                                         .child(self.column_handle(
                                             "commits-border",
@@ -4065,7 +4043,7 @@ impl Render for RepoView {
                                         ),
                                 )
                                 .when(console, |view| {
-                                    view.child(div().flex_none().h(px(self.dock_height)))
+                                    view.child(div().flex_none().h(px(self.panel_sizes.dock)))
                                 }),
                         )
                         .child(
@@ -4073,7 +4051,7 @@ impl Render for RepoView {
                                 .flex()
                                 .flex_none()
                                 .h_full()
-                                .when(console, |side| side.pb(px(self.dock_height)))
+                                .when(console, |side| side.pb(px(self.panel_sizes.dock)))
                                 // The open sidebar's left edge resizes it.
                                 .when(self.side_panel.is_some(), |side| {
                                     // The same grip as the graph's border, standing up.

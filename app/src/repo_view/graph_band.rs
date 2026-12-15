@@ -582,7 +582,7 @@ impl RepoView {
             let next = "Stage your changes and commit them below to make the first one.";
             return div()
                 .flex_none()
-                .h(px(self.graph_height.unwrap_or(MIN_PANEL_HEIGHT)))
+                .h(px(self.panel_sizes.graph.unwrap_or(MIN_PANEL_HEIGHT)))
                 .border_b_1()
                 .border_color(theme.separator)
                 .child(placeholder("No commits yet", Some(next.to_string()), theme))
@@ -656,7 +656,7 @@ impl RepoView {
         }
         // As tall as the graph, up to a share of the window; then it scrolls.
         let most = f32::from(window.viewport_size().height) * MAX_GRAPH_SHARE;
-        let height = self.graph_height.unwrap_or(
+        let height = self.panel_sizes.graph.unwrap_or(
             (layout.height + 2. * GRAPH_EDGE)
                 .clamp(MIN_PANEL_HEIGHT.min(most), most.max(MIN_PANEL_HEIGHT)),
         );

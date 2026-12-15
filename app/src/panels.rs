@@ -9,9 +9,12 @@ use std::fs;
 pub struct Sizes {
     pub sidebar: f32,
     pub dock: f32,
+    /// Set by dragging the graph's border; otherwise the graph fits its rows.
     pub graph: Option<f32>,
     pub commits: f32,
+    /// The commit header's height over a snapshot's file.
     pub snapshot_header: Option<f32>,
+    /// How tall the commit header over a diff may stand.
     pub commit_header: Option<f32>,
 }
 

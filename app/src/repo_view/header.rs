@@ -265,7 +265,7 @@ impl RepoView {
     /// How tall the commit header stands over the diff: its content's
     /// height, or less when dragged shorter.
     pub(super) fn shown_header_height(&self) -> f32 {
-        match self.commit_header_height {
+        match self.panel_sizes.commit_header {
             Some(limit) => limit.min(self.header_height),
             None => self.header_height,
         }
@@ -280,7 +280,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let limit = self.commit_header_height;
+        let limit = self.panel_sizes.commit_header;
         let shown = self.shown_header_height();
         div()
             .relative()
@@ -324,8 +324,8 @@ impl RepoView {
                     )
                     .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                         if event.click_count() == 2 {
-                            this.commit_header_height = None;
-                            crate::panels::save(this.panel_sizes());
+                            this.panel_sizes.commit_header = None;
+                            crate::panels::save(this.panel_sizes);
                             cx.notify();
                         }
                     })),

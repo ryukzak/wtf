@@ -359,7 +359,7 @@ impl RepoView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(self.sidebar_width))
+            .w(px(self.panel_sizes.sidebar))
             .h_full()
             .pt(px(4.))
             .bg(theme.background)
