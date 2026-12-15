@@ -727,6 +727,9 @@ pub struct RepoView {
     /// its timer.
     notice: Option<(String, overlays::Anchor)>,
     notice_task: Option<Task<()>>,
+    /// A pull git refused, the branch and its remote having diverged: the
+    /// card beside Pull asks whether to rebase or merge.
+    pull_question: bool,
     /// The commit box: what is typed in it and the model's part in it.
     draft: CommitDraft,
     /// The drafts of worktrees not selected, kept for their return.
@@ -1013,6 +1016,7 @@ impl RepoView {
             fallback: false,
             notice: None,
             notice_task: None,
+            pull_question: false,
             draft: CommitDraft::default(),
             drafts: HashMap::new(),
             commit_focus: cx.focus_handle(),
@@ -1395,6 +1399,7 @@ impl RepoView {
         if self.remotes.sync_task.is_some() {
             return;
         }
+        self.pull_question = false;
         let to = self.remotes.push_remote.clone();
         let started = std::time::Instant::now();
         let run = cx.background_executor().spawn(async move {
@@ -1416,7 +1421,7 @@ impl RepoView {
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
-            this.update_in(cx, |this, window, cx| {
+            this.update_in(cx, |this, _, cx| {
                 this.remotes.sync_task = None;
                 let took = overlays::took(started);
                 let (done, failed) = overlays::sync_words(push, args);
@@ -1446,7 +1451,7 @@ impl RepoView {
                     this.remotes.fetched_at = Some(now_seconds());
                 }
                 match result.map_err(message) {
-                    Err(error) if !push && diverged(&error) => this.ask_how_to_pull(window, cx),
+                    Err(error) if !push && diverged(&error) => this.pull_question = true,
                     // The user asked for it, so a failure shows in the review
                     // area, as Git said it.
                     Err(error) => this.error_message = Some(error),
@@ -1462,36 +1467,6 @@ impl RepoView {
         self.announce_job(format!("▸ {doing}"), true, cx);
         self.tick_activities(cx);
         cx.notify();
-    }
-
-    /// Asks how to pull a branch that has diverged from its remote, then
-    /// pulls so; Cancel leaves it as it is.
-    fn ask_how_to_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (ahead, behind) = self.sync_counts();
-        let detail = format!(
-            "The branch has {ahead} commit(s) the remote does not, and the remote {behind} \
-             it does not. Rebase puts yours on top of the remote's; Merge joins both with a \
-             merge commit."
-        );
-        let answer = window.prompt(
-            PromptLevel::Info,
-            "The branch and its remote have diverged",
-            Some(&detail),
-            &["Rebase", "Merge", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let args: &'static [&'static str] = match answer.await {
-                Ok(0) => &["pull", "--rebase"],
-                Ok(1) => &["pull", "--no-rebase"],
-                _ => return,
-            };
-            this.update_in(cx, |this, window, cx| {
-                this.run_sync(false, args, window, cx)
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Whether the submodule at `path` is being updated, alone or with

@@ -1142,6 +1142,7 @@ impl RepoView {
     /// from it runs, or how its last one ended is still said.
     pub(super) fn card_shown(&self, anchor: Anchor) -> bool {
         self.notice.as_ref().is_some_and(|(_, at)| *at == anchor)
+            || (anchor == Anchor::Pull && self.pull_question)
             || self.activity_rows().iter().any(|row| row.anchor == anchor)
     }
 
@@ -1247,7 +1248,62 @@ impl RepoView {
                             .child("×"),
                     )
             });
-        if rows.is_empty() && notice.is_none() {
+        // A pull git refused as the branch and its remote diverged: how to
+        // pull it instead, asked here until answered.
+        let question = (anchor == Anchor::Pull && self.pull_question).then(|| {
+            let (ahead, behind) = self.sync_counts();
+            let pull = |id: &'static str, label: &'static str, args: &'static [&'static str]| {
+                crate::button::button(id, crate::button::Kind::Normal, theme)
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_sync(false, args, window, cx);
+                    }))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("The branch and its remote have diverged"),
+                        )
+                        .child(
+                            div()
+                                .id("pull-question-close")
+                                .flex_none()
+                                .px(px(4.))
+                                .text_color(theme.secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pull_question = false;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+                .child(div().text_color(theme.secondary).child(format!(
+                    "The branch has {ahead} commit(s) the remote does not, and the remote \
+                     {behind} it does not. Rebase puts yours on top of the remote's; Merge \
+                     joins both with a merge commit."
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(pull("pull-rebase", "Rebase", &["pull", "--rebase"]))
+                        .child(pull("pull-merge", "Merge", &["pull", "--no-rebase"])),
+                )
+        });
+        if rows.is_empty() && notice.is_none() && question.is_none() {
             return None;
         }
         let rows = rows.into_iter().enumerate().map(|(k, row)| {
@@ -1331,7 +1387,8 @@ impl RepoView {
             .map(|card| floating(card, theme))
             .text_sm()
             .children(rows)
-            .children(notice);
+            .children(notice)
+            .children(question);
         // Its top beside the button's, or its foot beside Terminal's, so
         // it never runs off the window's bottom.
         let (corner, at) = match anchor {
