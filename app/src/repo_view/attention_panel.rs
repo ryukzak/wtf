@@ -46,6 +46,8 @@ impl RepoView {
         let window_chip = dropdown("attention-window", time_window, Dropdown::Window);
         let authors_chip = dropdown("attention-authors", authors, Dropdown::Authors);
 
+        // Its rows keep their height, flex_none each: a list taller than the
+        // panel, as with the terminal open, would squeeze them to their text.
         let mut body = div()
             .id("attention-body")
             .flex()
@@ -121,6 +123,7 @@ impl RepoView {
             body = body.child(
                 div()
                     .id(("attention-section", section as usize))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -229,6 +232,7 @@ impl RepoView {
                         body = body.child(
                             div()
                                 .id(SharedString::from(format!("attention-dir-{key}")))
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
@@ -296,6 +300,7 @@ impl RepoView {
                     body = body.child(
                         div()
                             .id(SharedString::from(format!("attention-{name}")))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -337,6 +342,7 @@ impl RepoView {
                 rows += 1;
                 body = body.child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -439,6 +445,7 @@ impl RepoView {
         let name = branch.name.clone();
         div()
             .id(SharedString::from(format!("attention-{}", branch.name)))
+            .flex_none()
             .group(group.clone())
             .flex()
             .items_center()
