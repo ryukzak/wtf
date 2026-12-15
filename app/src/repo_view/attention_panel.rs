@@ -479,8 +479,19 @@ impl RepoView {
             .child(div().flex_1().min_w_0().truncate().child(label))
             // How far it is from its upstream, as its label in the graph says.
             .children(
-                graph_view::sync_badge(&self.graph, &branch.name)
-                    .map(|badge| div().flex_none().text_color(theme.secondary).child(badge)),
+                graph_view::sync_badge(&self.graph, &branch.name).map(|badge| {
+                    let tip = graph_view::sync_tip(&self.graph, &branch.name);
+                    div()
+                        .id(SharedString::from(format!("branch-sync-{}", branch.name)))
+                        .flex_none()
+                        .text_color(theme.secondary)
+                        .child(badge)
+                        .when_some(tip, |badge, tip| {
+                            badge.tooltip(move |_, cx| {
+                                cx.new(|_| crate::workspace::TabPreview(tip.clone())).into()
+                            })
+                        })
+                }),
             )
             // Why it looks left behind, as its label in the graph says, or
             // why the graph cannot draw it.

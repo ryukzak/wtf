@@ -45,7 +45,7 @@ pub use submodule::{
     update_submodules, update_submodules_to_tips,
 };
 pub use tools::{ToolCheck, check_tools};
-pub use workflow::{Branch, GraphNode, NodeKind, WorkflowGraph};
+pub use workflow::{Branch, Divergence, GraphNode, NodeKind, WorkflowGraph};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

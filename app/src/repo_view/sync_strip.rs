@@ -615,7 +615,18 @@ impl RepoView {
         let options = crate::sync::options(push);
         let repo = self.repo_path.as_deref().unwrap_or_default();
         let chosen = preferences::sync_option(push, repo);
+        // A force-push says what it would lose, when the branch has diverged.
+        let loss = self
+            .sync_branch()
+            .filter(|_| push)
+            .and_then(crate::graph_view::force_push_loss);
         let rows = options.iter().enumerate().map(|(k, option)| {
+            let about: SharedString = match (option.args, &loss) {
+                (["--force-with-lease"], Some(loss)) => {
+                    format!("Replaces the remote branch: {loss}").into()
+                }
+                _ => option.about.into(),
+            };
             div()
                 .id(("sync-option", k))
                 .flex()
@@ -638,7 +649,7 @@ impl RepoView {
                         .flex_none()
                         .italic()
                         .text_color(theme.secondary)
-                        .child(option.about),
+                        .child(about),
                 )
         });
         let remotes: Vec<String> = match push {
