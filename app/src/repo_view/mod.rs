@@ -5399,6 +5399,34 @@ fn this_path_menu(
     })
 }
 
+/// What a submodule job is called while it runs, and once done.
+pub(super) fn submodule_words(job: &SubmoduleJob) -> (String, String) {
+    let folder = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    match job {
+        SubmoduleJob::Update(None) => ("Updating submodules".into(), "Updated submodules".into()),
+        SubmoduleJob::Update(Some(path)) => (
+            format!("Updating {}", folder(path)),
+            format!("Updated {}", folder(path)),
+        ),
+        SubmoduleJob::Tips => (
+            "Moving submodules to their tips".into(),
+            "Moved submodules to their tips, staged".into(),
+        ),
+        SubmoduleJob::Sync => (
+            "Syncing submodule URLs".into(),
+            "Synced submodule URLs".into(),
+        ),
+        SubmoduleJob::Fetch(path) => (
+            format!("Fetching {}", folder(path)),
+            format!("Fetched and updated {}", folder(path)),
+        ),
+        SubmoduleJob::Record(path) => (
+            format!("Recording {}", folder(path)),
+            format!("Staged {}", folder(path)),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use wtf_core::{DiffRow, DiffSide, TextRange};
@@ -5793,33 +5821,5 @@ mod tests {
                 "binary"
             ]
         );
-    }
-}
-
-/// What a submodule job is called while it runs, and once done.
-pub(super) fn submodule_words(job: &SubmoduleJob) -> (String, String) {
-    let folder = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-    match job {
-        SubmoduleJob::Update(None) => ("Updating submodules".into(), "Updated submodules".into()),
-        SubmoduleJob::Update(Some(path)) => (
-            format!("Updating {}", folder(path)),
-            format!("Updated {}", folder(path)),
-        ),
-        SubmoduleJob::Tips => (
-            "Moving submodules to their tips".into(),
-            "Moved submodules to their tips, staged".into(),
-        ),
-        SubmoduleJob::Sync => (
-            "Syncing submodule URLs".into(),
-            "Synced submodule URLs".into(),
-        ),
-        SubmoduleJob::Fetch(path) => (
-            format!("Fetching {}", folder(path)),
-            format!("Fetched and updated {}", folder(path)),
-        ),
-        SubmoduleJob::Record(path) => (
-            format!("Recording {}", folder(path)),
-            format!("Staged {}", folder(path)),
-        ),
     }
 }
