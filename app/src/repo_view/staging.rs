@@ -34,7 +34,8 @@ impl RepoView {
     /// The rows of the hunk a row is in, as its header spans them; the
     /// whole file where the diff has no hunk headers.
     pub(super) fn hunk_of(&self, file: usize, row: usize) -> std::ops::Range<usize> {
-        self.stacked
+        self.stack
+            .items
             .iter()
             .find_map(|item| match *item {
                 StackItem::Hunk {
@@ -187,7 +188,7 @@ impl RepoView {
         let Some((file, rows)) = &self.line_selection else {
             return false;
         };
-        let Some(Ok(diff)) = self.stacked_diffs.get(*file) else {
+        let Some(Ok(diff)) = self.stack.diffs.get(*file) else {
             return false;
         };
         let Some(text) = picked_text(self.shown_rows(diff), rows) else {
@@ -240,12 +241,12 @@ impl RepoView {
         index: usize,
         rows: &[usize],
     ) -> Option<(ChangedFile, HashSet<u32>, HashSet<u32>)> {
-        let (Some(file), Some(Ok(diff))) = (self.files.get(index), self.stacked_diffs.get(index))
+        let (Some(file), Some(Ok(diff))) = (self.files.get(index), self.stack.diffs.get(index))
         else {
             return None;
         };
         // While a refresh is under way the diff may be another file's.
-        if self.stacked_files.get(index) != Some(file) {
+        if self.stack.files.get(index) != Some(file) {
             return None;
         }
         let (mut removed, mut added) = (HashSet::new(), HashSet::new());

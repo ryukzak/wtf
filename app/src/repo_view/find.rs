@@ -186,8 +186,8 @@ impl RepoView {
             FindView::Stacked => Sought {
                 query: query.to_string(),
                 view: 1,
-                text: self.stacked_diffs.as_ptr() as usize,
-                rows: self.stacked.len(),
+                text: self.stack.diffs.as_ptr() as usize,
+                rows: self.stack.items.len(),
                 one,
             },
             FindView::Diff(diff) => Sought {
@@ -221,13 +221,14 @@ impl RepoView {
             // The rows shown: folded files and the lines between hunks
             // are left out.
             FindView::Stacked => self
-                .stacked
+                .stack
+                .items
                 .iter()
                 .filter_map(|item| match *item {
                     StackItem::Row { file, row, part: 0 } => Some((file, row)),
                     _ => None,
                 })
-                .flat_map(|(file, row)| match self.stacked_diffs.get(file) {
+                .flat_map(|(file, row)| match self.stack.diffs.get(file) {
                     Some(Ok(diff)) => match diff_view::shown(diff, one).get(row) {
                         Some(shown) => row_hits(shown, one, query, file, row),
                         None => Vec::new(),

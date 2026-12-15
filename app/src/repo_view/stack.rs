@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// The all-files view: its rows, and the diffs they are made from.
+#[derive(Default)]
+pub(super) struct Stack {
+    pub items: Vec<StackItem>,
+    /// The longest line among the rows it shows, in characters: as far as
+    /// its code scrolls sideways.
+    pub widest: usize,
+    pub diffs: Vec<Result<FileDiff, String>>,
+    /// The files `diffs` were made from: until a refresh brings new diffs,
+    /// the view's `files` may hold others at the same places.
+    pub files: Vec<ChangedFile>,
+    pub loading: bool,
+    pub scroll: UniformListScrollHandle,
+    pub task: Option<Task<()>>,
+}
+
 impl RepoView {
     /// Loads every file's diff for the all-files view.
     pub(super) fn load_stacked(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -9,11 +25,11 @@ impl RepoView {
             return;
         };
         if !refresh {
-            self.stacked.clear();
-            self.stacked_diffs.clear();
-            self.stacked_files.clear();
-            self.stacked_scroll.scroll_to_item(0, ScrollStrategy::Top);
-            self.is_loading_stacked = true;
+            self.stack.items.clear();
+            self.stack.diffs.clear();
+            self.stack.files.clear();
+            self.stack.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.stack.loading = true;
         }
         let (files, mode) = (self.files.clone(), self.diff_mode);
         // With too many files to open at once, folded ones wait to be opened
@@ -36,25 +52,25 @@ impl RepoView {
                 .collect::<Vec<_>>();
             (files, diffs)
         });
-        self.stacked_task = Some(cx.spawn(async move |this, cx| {
+        self.stack.task = Some(cx.spawn(async move |this, cx| {
             let (files, diffs) = load.await;
             this.update(cx, |this, cx| {
-                this.is_loading_stacked = false;
+                this.stack.loading = false;
                 // Picked lines only stay picked while their file's diff holds.
                 if let Some((file, _)) = &this.line_selection
-                    && (this.stacked_diffs.get(*file) != diffs.get(*file)
-                        || this.stacked_files.get(*file) != files.get(*file))
+                    && (this.stack.diffs.get(*file) != diffs.get(*file)
+                        || this.stack.files.get(*file) != files.get(*file))
                 {
                     this.line_selection = None;
                 }
                 if let Some(selection) = &this.text_selection
-                    && (this.stacked_diffs.get(selection.file) != diffs.get(selection.file)
-                        || this.stacked_files.get(selection.file) != files.get(selection.file))
+                    && (this.stack.diffs.get(selection.file) != diffs.get(selection.file)
+                        || this.stack.files.get(selection.file) != files.get(selection.file))
                 {
                     this.text_selection = None;
                 }
-                this.stacked_diffs = diffs;
-                this.stacked_files = files;
+                this.stack.diffs = diffs;
+                this.stack.files = files;
                 this.syntax.borrow_mut().clear();
                 this.syntax_generation.set(this.syntax_generation.get() + 1);
                 this.restack();
@@ -87,8 +103,8 @@ impl RepoView {
             .iter()
             .map(|file| self.is_folded(file.path()))
             .collect();
-        self.stacked = stack_items(
-            &self.stacked_diffs,
+        self.stack.items = stack_items(
+            &self.stack.diffs,
             &folded,
             self.worktree_split,
             self.folded_sections,
@@ -106,13 +122,14 @@ impl RepoView {
         self.preview_stack();
         // Only changed rows shown count: folded files, the lines between
         // hunks and the unchanged ones around changes do not.
-        self.stacked_widest = self
-            .stacked
+        self.stack.widest = self
+            .stack
+            .items
             .iter()
             .filter_map(|item| match *item {
                 // Wrapped, a file's lines never scroll sideways.
                 StackItem::Row { file, .. } if self.wraps_file(file) => None,
-                StackItem::Row { file, row, part: 0 } => match self.stacked_diffs.get(file) {
+                StackItem::Row { file, row, part: 0 } => match self.stack.diffs.get(file) {
                     Some(Ok(diff)) => self.shown_rows(diff).get(row),
                     _ => None,
                 },
@@ -128,7 +145,7 @@ impl RepoView {
     /// is tall.
     fn preview_stack(&mut self) {
         self.previews.clear();
-        for (file, diff) in self.stacked_diffs.iter().enumerate() {
+        for (file, diff) in self.stack.diffs.iter().enumerate() {
             let Some(path) = self
                 .files
                 .get(file)
@@ -147,9 +164,9 @@ impl RepoView {
         if self.previews.is_empty() {
             return;
         }
-        let mut items = Vec::with_capacity(self.stacked.len());
+        let mut items = Vec::with_capacity(self.stack.items.len());
         let mut after_header = None;
-        for item in std::mem::take(&mut self.stacked) {
+        for item in std::mem::take(&mut self.stack.items) {
             let previewed = |file: usize| self.previews.contains_key(&file);
             match item {
                 // A hunk's header goes with the pad row above it.
@@ -180,7 +197,7 @@ impl RepoView {
             }
             after_header = None;
         }
-        self.stacked = items;
+        self.stack.items = items;
     }
 
     /// How many rows file `file`'s preview takes: as it drew last, or as
@@ -388,20 +405,20 @@ impl RepoView {
         let width = |scroll: &UniformListScrollHandle| {
             f32::from(scroll.0.borrow().base_handle.bounds().size.width)
         };
-        let widths = (width(&self.stacked_scroll), width(&self.diff_scroll));
+        let widths = (width(&self.stack.scroll), width(&self.diff_scroll));
         if widths != self.diff_width.get() {
             self.diff_width.set(widths);
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         // One column or two, by choice or by the room there is; picked
         // lines are rows of the other layout, so they go.
-        let width = match self.stacked.is_empty() {
+        let width = match self.stack.items.is_empty() {
             true => widths.1,
             false => widths.0,
         };
         // The room decides when it changes enough to; a choice made by hand
         // stands until then.
-        let fits = self.one_column_for(width, !self.stacked.is_empty(), window);
+        let fits = self.one_column_for(width, !self.stack.items.is_empty(), window);
         if self
             .one_column_by_room
             .replace(Some(fits))
@@ -423,7 +440,7 @@ impl RepoView {
         // pass, as this runs every frame.
         let mut shown: HashMap<usize, usize> = HashMap::new();
         if !self.previews.is_empty() {
-            for item in &self.stacked {
+            for item in &self.stack.items {
                 if let StackItem::Preview(file, _) = item {
                     *shown.entry(*file).or_default() += 1;
                 }
@@ -563,7 +580,8 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = self
-            .stacked_diffs
+            .stack
+            .diffs
             .get(file)
             .and_then(|diff| diff.as_ref().ok())
             .map_or(0, |diff| {
@@ -684,7 +702,7 @@ impl RepoView {
         let missing = self
             .files
             .iter()
-            .zip(&self.stacked_diffs)
+            .zip(&self.stack.diffs)
             .any(|(file, diff)| {
                 !self.is_folded(file.path())
                     && diff.as_ref().is_err_and(|error| error == NOT_LOADED)
@@ -710,7 +728,7 @@ impl RepoView {
         let (path, diff) = match file {
             Some(file) => (
                 self.files.get(file)?,
-                self.stacked_diffs.get(file)?.as_ref().ok()?,
+                self.stack.diffs.get(file)?.as_ref().ok()?,
             ),
             None => (self.files.get(self.selected_file?)?, self.diff.as_ref()?),
         };
@@ -787,11 +805,11 @@ impl RepoView {
     /// Whether a row's file and lines are in the files and diffs now held.
     pub(super) fn stack_item_fits(&self, item: &StackItem) -> bool {
         // Rows are drawn only under the file their diff was made from.
-        let rows = |file: usize| match self.stacked_diffs.get(file) {
+        let rows = |file: usize| match self.stack.diffs.get(file) {
             _ if self
                 .files
                 .get(file)
-                .is_none_or(|f| self.stacked_files.get(file) != Some(f)) =>
+                .is_none_or(|f| self.stack.files.get(file) != Some(f)) =>
             {
                 None
             }
@@ -1131,7 +1149,7 @@ impl RepoView {
             } => {
                 let fit = self.fit(self.file_cols(file), part);
                 let colors = self.diff_colors(Some(file), theme, cx);
-                match &self.stacked_diffs[file] {
+                match &self.stack.diffs[file] {
                     // Lines of any diff are picked: to copy, and in a worktree
                     // to stage or discard from their hunk's header.
                     Ok(diff) => {
@@ -1250,7 +1268,7 @@ impl RepoView {
                 };
                 let discarded = rows.clone();
                 // The hunk's first lines on each side, as `@@` headers show them.
-                let lines = match &self.stacked_diffs[file] {
+                let lines = match &self.stack.diffs[file] {
                     Ok(diff) => {
                         let rows = &self.shown_rows(diff)[start..end];
                         let first = |side: fn(&wtf_core::DiffRow) -> Option<u32>| {
@@ -1311,7 +1329,7 @@ impl RepoView {
                 .child(text.clone())
                 .into_any_element(),
             &StackItem::Binary(file, line) => {
-                let sizes = match self.stacked_diffs.get(file) {
+                let sizes = match self.stack.diffs.get(file) {
                     Some(Ok(FileDiff {
                         binary: Some(sizes),
                         ..

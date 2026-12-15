@@ -685,14 +685,7 @@ pub struct RepoView {
     /// Rows of files' diffs shown by hand beyond the context of changes, by
     /// path, until the selection changes.
     revealed_rows: HashMap<String, Vec<std::ops::Range<usize>>>,
-    stacked: Vec<StackItem>,
-    /// The longest line among the rows the stack shows, in characters: as
-    /// far as its code scrolls sideways.
-    stacked_widest: usize,
-    stacked_diffs: Vec<Result<FileDiff, String>>,
-    /// The files `stacked_diffs` were made from: until a refresh brings
-    /// new diffs, `files` may hold others at the same places.
-    stacked_files: Vec<ChangedFile>,
+    stack: stack::Stack,
     /// For a selected worktree, where staged files start in `files`.
     worktree_split: Option<usize>,
     /// Submodules of the worktree in review changed only inside.
@@ -792,8 +785,6 @@ pub struct RepoView {
     /// Folders folded in the sidebar's branch tree, by `local:` or `remote:`
     /// and path.
     collapsed_branch_dirs: HashSet<String>,
-    is_loading_stacked: bool,
-    stacked_scroll: UniformListScrollHandle,
     /// The commit header's height, as last laid out; the diff starts below it.
     header_height: f32,
     /// How tall the side strip was last drawn, to know what fits in it.
@@ -852,7 +843,6 @@ pub struct RepoView {
     commits_task: Option<Task<()>>,
     files_task: Option<Task<()>>,
     diff_task: Option<Task<()>>,
-    stacked_task: Option<Task<()>>,
     diff_scroll: UniformListScrollHandle,
 }
 
@@ -992,10 +982,7 @@ impl RepoView {
             preview_scroll: gpui::ScrollHandle::new(),
             wrapped_files: Vec::new(),
             revealed_rows: HashMap::new(),
-            stacked: Vec::new(),
-            stacked_widest: 0,
-            stacked_diffs: Vec::new(),
-            stacked_files: Vec::new(),
+            stack: stack::Stack::default(),
             worktree_split: None,
             submodules_inside: Vec::new(),
             picking: false,
@@ -1047,8 +1034,6 @@ impl RepoView {
             folded_sections: [false; 2],
             collapsed_dirs: HashSet::new(),
             collapsed_branch_dirs: HashSet::new(),
-            is_loading_stacked: false,
-            stacked_scroll: UniformListScrollHandle::new(),
             header_height: 0.,
             header_width: 0.,
             strip_height: Cell::new(0.),
@@ -1080,7 +1065,6 @@ impl RepoView {
             commits_task: None,
             files_task: None,
             diff_task: None,
-            stacked_task: None,
             diff_scroll: UniformListScrollHandle::new(),
         }
     }
@@ -2809,13 +2793,15 @@ impl RepoView {
             self.after_fold(cx);
         }
         let header = index.and_then(|file| {
-            self.stacked
+            self.stack
+                .items
                 .iter()
                 .position(|item| matches!(item, StackItem::Header(i) if *i == file))
                 .map(|header| header.saturating_sub(1))
         });
         if let Some(header) = header {
-            self.stacked_scroll
+            self.stack
+                .scroll
                 .scroll_to_item_strict(self.below_bar(header), ScrollStrategy::Top);
         }
         cx.notify();
@@ -3307,22 +3293,15 @@ impl RepoView {
                 .into_any_element();
         }
         if self.is_stacked() {
-            if self.is_loading_stacked {
+            if self.stack.loading {
                 return self.with_header(placeholder("Loading…", None, theme), theme, window, cx);
             }
             let spacers = self.header_rows();
-            let width = self
-                .stacked_scroll
-                .0
-                .borrow()
-                .base_handle
-                .bounds()
-                .size
-                .width;
-            let widest = self.stacked_widest;
+            let width = self.stack.scroll.0.borrow().base_handle.bounds().size.width;
+            let widest = self.stack.widest;
             self.track_widest(widest, f32::from(width), true, window);
             if let Some(hit) = self.find_reveal() {
-                let side = match self.stacked_diffs.get(hit.file) {
+                let side = match self.stack.diffs.get(hit.file) {
                     Some(Ok(diff)) => self
                         .shown_rows(diff)
                         .get(hit.row)
@@ -3332,11 +3311,12 @@ impl RepoView {
                 if let Some(side) = side {
                     let cols = self.file_cols(hit.file);
                     let part = Self::wrapped_part(&side.text, hit.range.start, cols);
-                    let at = self.stacked.iter().position(|item| {
+                    let at = self.stack.items.iter().position(|item| {
                         matches!(*item, StackItem::Row { file, row, part: p } if (file, row, p) == (hit.file, hit.row, part))
                     });
                     if let Some(at) = at {
-                        self.stacked_scroll
+                        self.stack
+                            .scroll
                             .scroll_to_item(spacers + at, ScrollStrategy::Center);
                     }
                     self.reveal_diff_sideways(&side.text, &hit.range, cols);
@@ -3344,7 +3324,7 @@ impl RepoView {
             }
             let list = vertical_only(uniform_list(
                 "stacked",
-                spacers + self.stacked.len(),
+                spacers + self.stack.items.len(),
                 cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                     let theme = Theme::for_appearance(window.appearance());
                     // A preview is drawn whole from its first row shown,
@@ -3353,7 +3333,7 @@ impl RepoView {
                     range
                         .filter_map(|index| match index.checked_sub(spacers) {
                             None => Some(spacer()),
-                            Some(index) => this.stacked.get(index).map(|item| match *item {
+                            Some(index) => this.stack.items.get(index).map(|item| match *item {
                                 StackItem::Preview(file, _) if !previewed.insert(file) => div()
                                     .w_full()
                                     .h(px(diff_view::row_height()))
@@ -3367,7 +3347,7 @@ impl RepoView {
                         .collect()
                 }),
             ))
-            .track_scroll(self.stacked_scroll.clone())
+            .track_scroll(self.stack.scroll.clone())
             .flex_1()
             .size_full()
             .font_family(preferences::code_font())
@@ -3380,8 +3360,7 @@ impl RepoView {
             // under the bar, so it never shows cut.
             // Rows have one height, so the offset tells the top row. Past the
             // top, the list holds still as it lays out, and so does the header.
-            let scroll_y =
-                f32::from(-self.stacked_scroll.0.borrow().base_handle.offset().y).max(0.);
+            let scroll_y = f32::from(-self.stack.scroll.0.borrow().base_handle.offset().y).max(0.);
             let bar = match self.range.is_some() && scroll_y > 0. {
                 true => summary_bar_height(),
                 false => 0.,
@@ -3392,13 +3371,13 @@ impl RepoView {
                 .and_then(|top| {
                     // A header reaches up into the pad row above it, so it
                     // is at the top once that row is.
-                    self.stacked[..(top + 2).min(self.stacked.len())]
+                    self.stack.items[..(top + 2).min(self.stack.items.len())]
                         .iter()
                         .rposition(|item| {
                             matches!(item, StackItem::Header(_) | StackItem::Section(..))
                         })
                 })
-                .and_then(|at| match self.stacked[at] {
+                .and_then(|at| match self.stack.items[at] {
                     StackItem::Header(file) => Some(file),
                     _ => None,
                 })
@@ -3409,7 +3388,8 @@ impl RepoView {
             let push = top
                 .checked_sub(spacers)
                 .and_then(|top| {
-                    self.stacked
+                    self.stack
+                        .items
                         .iter()
                         .skip(top + 2)
                         .position(|item| {
@@ -4332,10 +4312,7 @@ impl RepoView {
         let index = self.files.iter().position(|file| file.path() == path);
         let diff = match index {
             Some(i) if self.selected_file == Some(i) && self.diff.is_some() => self.diff.as_ref(),
-            Some(i) => self
-                .stacked_diffs
-                .get(i)
-                .and_then(|diff| diff.as_ref().ok()),
+            Some(i) => self.stack.diffs.get(i).and_then(|diff| diff.as_ref().ok()),
             None => None,
         };
         diff.into_iter()
@@ -5002,7 +4979,7 @@ impl RepoView {
         // when the state shown is the selection's own.
         let fresh = self.snapshot_text_is_current(&path)
             && self.files_task.is_none()
-            && !self.is_loading_stacked
+            && !self.stack.loading
             && !self.is_loading_diff;
         let kept = self.snapshot.tints.borrow().clone();
         let changed: Rc<HashSet<u32>> = match (fresh, kept) {

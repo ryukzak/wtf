@@ -41,7 +41,7 @@ impl RepoView {
         position: Point<Pixels>,
         pane: Option<Pane>,
     ) -> Option<(Pane, f32)> {
-        let bounds = self.stacked_scroll.0.borrow().base_handle.bounds();
+        let bounds = self.stack.scroll.0.borrow().base_handle.bounds();
         let x = f32::from(position.x - bounds.origin.x);
         let width = f32::from(bounds.size.width);
         let gutter = diff_view::gutter_width();
@@ -80,7 +80,7 @@ impl RepoView {
 
     /// The line of a file's diff row in `pane`.
     pub(super) fn row_text(&self, file: usize, row: usize, pane: Pane) -> Option<&str> {
-        let diff = self.stacked_diffs.get(file)?.as_ref().ok()?;
+        let diff = self.stack.diffs.get(file)?.as_ref().ok()?;
         let row = self.shown_rows(diff).get(row)?;
         diff_view::pane_side(row, pane).map(|side| side.text.as_str())
     }
