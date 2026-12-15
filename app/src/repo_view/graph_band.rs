@@ -18,12 +18,54 @@ const EDGE_ROOM: f32 = 24.;
 /// How much of the worktree list scrolling to it shows.
 const LIST_ROOM: f32 = 220.;
 
+/// The graph band: how the graph is scrolled, laid out and hovered, and
+/// how far back through history it reaches.
+#[derive(Default)]
+pub(super) struct GraphBand {
+    pub scroll: ScrollHandle,
+    /// The graph's width when last drawn, to keep the view still as it changes.
+    pub width: Cell<f32>,
+    /// How wide the graph's view was when last drawn.
+    pub view_width: Cell<f32>,
+    /// How far the graph moved ahead of a change in its view's width, as
+    /// with a panel opening: what is left to move once the width shows.
+    pub shifted: Cell<f32>,
+    /// The graph's layout as last made, and what it was made from besides
+    /// the graph, which drops it when it changes.
+    pub layout: RefCell<Option<(LayoutKey, Rc<graph_view::Layout>)>>,
+    /// A drag of the graph: where the mouse went down and the scroll then.
+    pub drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Set when a repository opens, until the graph is first laid out.
+    pub scroll_to_end: Cell<bool>,
+    /// The graph is scrolled away from its oldest and newest work, or has
+    /// older commits to load, as last drawn.
+    pub away: Cell<(bool, bool)>,
+    /// Where the button back to the worktree in review points, when shown.
+    pub worktree_arrow: Cell<Option<&'static str>>,
+    /// Once the whole history is in, the graph scrolls to its first commit.
+    pub scroll_to_start: Cell<bool>,
+    /// How many commits before the graph's oldest node to bring in, grown
+    /// by scrolling to its left edge; and whether more are on the way.
+    pub history: usize,
+    pub loading_older: bool,
+    /// How far the graph has been pulled past its left edge, while a pull
+    /// is on, and whether the last scroll left it at that edge.
+    pub pull: Cell<Option<f32>>,
+    pub at_left_edge: bool,
+    /// A node selected from outside the graph, to scroll into view.
+    pub reveal: Cell<Option<usize>>,
+    pub hovered_node: Option<usize>,
+    /// The worktree whose edge chevron the pointer is over, and whether on
+    /// the left.
+    pub edge_hovered: Option<(usize, bool)>,
+}
+
 impl RepoView {
     /// Whether the graph shows the First and Latest buttons.
     pub(super) fn graph_away_now(&self) -> (bool, bool) {
-        let full_width = self.graph_width.get() + 2. * graph_view::MARGIN;
-        let view = f32::from(self.graph_scroll.bounds().size.width);
-        let scrolled = -f32::from(self.graph_scroll.offset().x);
+        let full_width = self.band.width.get() + 2. * graph_view::MARGIN;
+        let view = f32::from(self.band.scroll.bounds().size.width);
+        let scrolled = -f32::from(self.band.scroll.offset().x);
         let shown = view > 0. && !self.graph.nodes.is_empty();
         // First at the left edge, while older commits are still to load;
         // Latest only when the newest work is more than two views away.
@@ -226,12 +268,12 @@ impl RepoView {
         let (start, end, y) = *layout.nodes.get(w)?;
         let pad = graph_view::MARGIN;
         let (start, end, y) = (start + pad, end + pad, y + pad);
-        let view = self.graph_scroll.bounds().size;
+        let view = self.band.scroll.bounds().size;
         let (width, height) = (f32::from(view.width), f32::from(view.height));
         if width <= 0. {
             return None;
         }
-        let offset = self.graph_scroll.offset();
+        let offset = self.band.scroll.offset();
         let (left, top) = (-f32::from(offset.x), -f32::from(offset.y));
         let arrow = if end < left {
             "←"
@@ -253,19 +295,21 @@ impl RepoView {
     /// on the right, where the worktree's name in the list lies past the
     /// right edge, with where the name is.
     fn rows_out_of_view(&self, layout: &graph_view::Layout) -> Vec<(usize, f32, Edge)> {
-        let view = self.graph_scroll.bounds().size;
+        let view = self.band.scroll.bounds().size;
         let (width, height) = (f32::from(view.width), f32::from(view.height));
         if width <= 0. {
             return Vec::new();
         }
-        let offset = self.graph_scroll.offset();
+        let offset = self.band.scroll.offset();
         let (left, top) = (-f32::from(offset.x), -f32::from(offset.y));
         let pad = graph_view::MARGIN;
         // Only for the worktree in hand: the current one, one selected, or
         // one the pointer is on.
         let current = self.current_worktree();
         let wanted = |w: usize| {
-            current == Some(w) || self.selected_nodes.contains(&w) || self.hovered_node == Some(w)
+            current == Some(w)
+                || self.selected_nodes.contains(&w)
+                || self.band.hovered_node == Some(w)
         };
         let mut rows = Vec::new();
         for (_, y, group) in &layout.leads {
@@ -324,7 +368,7 @@ impl RepoView {
                 let color = theme.lanes[node.lane % theme.lanes.len()];
                 let left = matches!(edge, Edge::Left(_));
                 let key = (w, left);
-                let open = self.edge_hovered == Some(key) || self.hovered_node == Some(w);
+                let open = self.band.edge_hovered == Some(key) || self.band.hovered_node == Some(w);
                 let name = match left {
                     true => node
                         .branch
@@ -376,18 +420,18 @@ impl RepoView {
                         false => chip.children(text).child(chevron),
                     })
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.edge_hovered = match hovered {
+                        this.band.edge_hovered = match hovered {
                             true => Some(key),
-                            false => this.edge_hovered.filter(|&at| at != key),
+                            false => this.band.edge_hovered.filter(|&at| at != key),
                         };
                         cx.notify();
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll_wheel(cx.listener(Self::scroll_graph))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.edge_hovered = None;
+                        this.band.edge_hovered = None;
                         match edge {
-                            Edge::Left(start) => this.reveal.set(Some(start)),
+                            Edge::Left(start) => this.band.reveal.set(Some(start)),
                             Edge::Right(x) => this.scroll_to_list(x),
                         }
                         cx.notify();
@@ -400,11 +444,11 @@ impl RepoView {
     /// Scrolls the graph so the worktree list, at `x`, comes into view at
     /// the right, its names readable.
     fn scroll_to_list(&self, x: f32) {
-        let view = f32::from(self.graph_scroll.bounds().size.width);
-        let max = f32::from(self.graph_scroll.max_offset().width);
+        let view = f32::from(self.band.scroll.bounds().size.width);
+        let max = f32::from(self.band.scroll.max_offset().width);
         let target = (x + graph_view::MARGIN + LIST_ROOM - view).clamp(0., max);
-        let offset = self.graph_scroll.offset();
-        self.graph_scroll.set_offset(point(px(-target), offset.y));
+        let offset = self.band.scroll.offset();
+        self.band.scroll.set_offset(point(px(-target), offset.y));
     }
 
     /// The arrow to the current worktree, out of view: at the edge it lies
@@ -422,12 +466,12 @@ impl RepoView {
         let color = theme.lanes[node.lane % theme.lanes.len()];
         let name = graph_view::worktree_label(node, self.worktree_names);
         let key = (w, false);
-        let open = self.edge_hovered == Some(key) || self.hovered_node == Some(w);
+        let open = self.band.edge_hovered == Some(key) || self.band.hovered_node == Some(w);
         let (_, end, y) = layout.nodes[w];
         let pad = graph_view::MARGIN;
-        let view = self.graph_scroll.bounds().size;
+        let view = self.band.scroll.bounds().size;
         let (width, height) = (f32::from(view.width), f32::from(view.height));
-        let offset = self.graph_scroll.offset();
+        let offset = self.band.scroll.offset();
         // Where it is, in the view, held inside the view's edges.
         let x = (end + pad + f32::from(offset.x)).clamp(12., (width - 12.).max(12.));
         let y = (y + pad + f32::from(offset.y)).clamp(12., (height - 12.).max(12.));
@@ -464,17 +508,17 @@ impl RepoView {
                     .child(glyph),
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                this.edge_hovered = match hovered {
+                this.band.edge_hovered = match hovered {
                     true => Some(key),
-                    false => this.edge_hovered.filter(|&at| at != key),
+                    false => this.band.edge_hovered.filter(|&at| at != key),
                 };
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(cx.listener(Self::scroll_graph))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.edge_hovered = None;
-                this.reveal.set(Some(w));
+                this.band.edge_hovered = None;
+                this.band.reveal.set(Some(w));
                 cx.notify();
             }));
         match arrow {
@@ -501,11 +545,11 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) {
         let delta = event.delta.pixel_delta(px(20.));
-        let offset = self.graph_scroll.offset();
-        let max = self.graph_scroll.max_offset();
+        let offset = self.band.scroll.offset();
+        let max = self.band.scroll.max_offset();
         let x = (offset.x + delta.x).clamp(-max.width, px(0.));
         let y = (offset.y + delta.y).clamp(-max.height, px(0.));
-        self.graph_scroll.set_offset(point(x, y));
+        self.band.scroll.set_offset(point(x, y));
         cx.stop_propagation();
         cx.notify();
     }
@@ -513,10 +557,10 @@ impl RepoView {
     /// Loads the whole history of the main branch and scrolls to its first
     /// commit.
     fn go_to_first_commit(&mut self, cx: &mut Context<Self>) {
-        self.scroll_to_start.set(true);
-        if self.graph.older > 0 && !self.loading_older {
-            self.loading_older = true;
-            self.history += self.graph.older;
+        self.band.scroll_to_start.set(true);
+        if self.graph.older > 0 && !self.band.loading_older {
+            self.band.loading_older = true;
+            self.band.history += self.graph.older;
             self.start_refresh(cx);
         }
         cx.notify();
@@ -524,11 +568,11 @@ impl RepoView {
 
     /// Brings older commits into the graph, a step further back each time.
     pub fn load_older(&mut self, cx: &mut Context<Self>) {
-        if self.loading_older || self.graph.older == 0 {
+        if self.band.loading_older || self.graph.older == 0 {
             return;
         }
-        self.loading_older = true;
-        self.history += HISTORY_STEP;
+        self.band.loading_older = true;
+        self.band.history += HISTORY_STEP;
         self.start_refresh(cx);
         cx.notify();
     }
@@ -552,7 +596,7 @@ impl RepoView {
             sync_badges: preferences::sync_badges(),
             hour: now_seconds() / 3_600,
         };
-        let mut cache = self.graph_layout.borrow_mut();
+        let mut cache = self.band.layout.borrow_mut();
         if let Some((cached, layout)) = cache.as_ref()
             && *cached == key
         {
@@ -591,57 +635,60 @@ impl RepoView {
         let layout = self.graph_layout();
         // When the graph grows or shrinks, as attention changes, the view keeps
         // its distance from the newest work on the right instead of jumping.
-        let previous = self.graph_width.replace(layout.width);
+        let previous = self.band.width.replace(layout.width);
         if previous > 0. && previous != layout.width {
-            let offset = self.graph_scroll.offset();
+            let offset = self.band.scroll.offset();
             let x = offset.x - px(layout.width - previous);
-            self.graph_scroll.set_offset(point(x.min(px(0.)), offset.y));
+            self.band.scroll.set_offset(point(x.min(px(0.)), offset.y));
         }
         // When the view narrows or widens, as a side panel opens or closes,
         // the graph keeps its right edge where it was: what was at the right
         // stays in view, and the rest moves over.
-        let view_width = f32::from(self.graph_scroll.bounds().size.width);
-        let was = self.graph_view_width.replace(view_width);
+        let view_width = f32::from(self.band.scroll.bounds().size.width);
+        let was = self.band.view_width.replace(view_width);
         if was > 0. && view_width > 0. && was != view_width {
-            let offset = self.graph_scroll.offset();
+            let offset = self.band.scroll.offset();
             // The scroll range is still the old view's: narrower, it grows.
-            let max = self.graph_scroll.max_offset().width + px((was - view_width).max(0.));
-            let moved = self.graph_shifted.replace(0.);
+            let max = self.band.scroll.max_offset().width + px((was - view_width).max(0.));
+            let moved = self.band.shifted.replace(0.);
             let x = (offset.x - px(was - view_width - moved)).clamp(-max, px(0.));
-            self.graph_scroll.set_offset(point(x, offset.y));
+            self.band.scroll.set_offset(point(x, offset.y));
             // The view's new width is known only once drawn: draw again.
             cx.notify();
         }
         // A node selected from the commit list or Go To scrolls into view
         // when it is out of it; one picked in the graph already is in view.
-        let view = self.graph_scroll.bounds().size;
+        let view = self.band.scroll.bounds().size;
         // A repository opens with the graph scrolled to its newest work, its
         // top and right a little in from the band's edges; the margin past
         // them is there to scroll into.
-        if view.width > px(0.) && !self.graph.nodes.is_empty() && self.scroll_to_end.replace(false)
+        if view.width > px(0.)
+            && !self.graph.nodes.is_empty()
+            && self.band.scroll_to_end.replace(false)
         {
             let hidden = graph_view::MARGIN - GRAPH_EDGE;
             let width = layout.width + 2. * graph_view::MARGIN;
             let x = (width - f32::from(view.width) - hidden).max(0.);
             let height = layout.height + 2. * graph_view::MARGIN;
             let y = hidden.min((height - f32::from(view.height)).max(0.));
-            self.graph_scroll.set_offset(point(px(-x), px(-y)));
+            self.band.scroll.set_offset(point(px(-x), px(-y)));
         }
-        if let Some((start, end, y)) =
-            self.reveal
-                .get()
-                .filter(|_| view.width > px(0.))
-                .and_then(|node| {
-                    self.reveal.set(None);
-                    layout.nodes.get(node).copied()
-                })
+        if let Some((start, end, y)) = self
+            .band
+            .reveal
+            .get()
+            .filter(|_| view.width > px(0.))
+            .and_then(|node| {
+                self.band.reveal.set(None);
+                layout.nodes.get(node).copied()
+            })
         {
             // In the scrolled content, the graph sits inside its margin.
             let pad = graph_view::MARGIN;
             let (start, end, y) = (start + pad, end + pad, y + pad);
             let (full_width, full_height) = (layout.width + 2. * pad, layout.height + 2. * pad);
             let (width, height) = (f32::from(view.width), f32::from(view.height));
-            let offset = self.graph_scroll.offset();
+            let offset = self.band.scroll.offset();
             let (left, top) = (-f32::from(offset.x), -f32::from(offset.y));
             let margin = 24.;
             let x = match start < left + margin || end > left + width - margin {
@@ -652,7 +699,7 @@ impl RepoView {
                 true => (y - height / 2.).clamp(0., (full_height - height).max(0.)),
                 false => top,
             };
-            self.graph_scroll.set_offset(point(px(-x), px(-y)));
+            self.band.scroll.set_offset(point(px(-x), px(-y)));
         }
         // As tall as the graph, up to a share of the window; then it scrolls.
         let most = f32::from(window.viewport_size().height) * MAX_GRAPH_SHARE;
@@ -661,19 +708,24 @@ impl RepoView {
                 .clamp(MIN_PANEL_HEIGHT.min(most), most.max(MIN_PANEL_HEIGHT)),
         );
         // Scrolled away from either end, a button goes there.
-        if self.graph.older == 0 && !self.loading_older && self.scroll_to_start.replace(false) {
-            let offset = self.graph_scroll.offset();
-            self.graph_scroll.set_offset(point(px(0.), offset.y));
+        if self.graph.older == 0
+            && !self.band.loading_older
+            && self.band.scroll_to_start.replace(false)
+        {
+            let offset = self.band.scroll.offset();
+            self.band.scroll.set_offset(point(px(0.), offset.y));
         }
         let (first, away) = self.graph_away_now();
-        self.graph_away.set((first, away));
+        self.band.away.set((first, away));
         let edges = self.edge_arrows(&layout, theme, cx);
         // On a row in view, the worktree has its edge chevrons already; the
         // arrow to it is for when its row is above or below the view.
         let worktree = self
             .worktree_away(&layout)
             .filter(|&(_, arrow)| arrow == "↑" || arrow == "↓");
-        self.worktree_arrow.set(worktree.map(|(_, arrow)| arrow));
+        self.band
+            .worktree_arrow
+            .set(worktree.map(|(_, arrow)| arrow));
         // Scrolled away from the current worktree, an arrow at the edge on
         // its way points to it, as the leads' arrows do; a click goes there.
         let worktree_away =
@@ -681,7 +733,7 @@ impl RepoView {
         let away = away && worktree_away.is_none();
         // Cmd and the wheel zoom the graph about the pointer, taken before
         // the graph scrolls with it.
-        let scroll = self.graph_scroll.clone();
+        let scroll = self.band.scroll.clone();
         let view = cx.entity().downgrade();
         let zoom_wheel = gpui::canvas(
             |_, _, _| {},
@@ -747,14 +799,13 @@ impl RepoView {
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             // The arrow keys then move about the graph.
                             this.focus.focus(window);
-                            if this.hovered_node.is_none() {
-                                this.graph_drag =
-                                    Some((event.position, this.graph_scroll.offset()));
+                            if this.band.hovered_node.is_none() {
+                                this.band.drag = Some((event.position, this.band.scroll.offset()));
                                 cx.notify();
                             }
                         }),
                     )
-                    .when(self.graph_drag.is_some(), |graph| {
+                    .when(self.band.drag.is_some(), |graph| {
                         graph.cursor(CursorStyle::ClosedHand)
                     })
                     .relative()
@@ -765,15 +816,15 @@ impl RepoView {
                         graph_view::Marks {
                             selected: &self.selected_nodes,
                             picked: &picked,
-                            pull: match self.loading_older {
+                            pull: match self.band.loading_older {
                                 true => Some(1.),
-                                false => self.pull.get().map(|pull| pull / PULL_DISTANCE),
+                                false => self.band.pull.get().map(|pull| pull / PULL_DISTANCE),
                             },
-                            hovered: self.hovered_node,
+                            hovered: self.band.hovered_node,
                             stash: self.stash_view.as_ref().map(|stash| stash.name.as_str()),
                             current: self.current_worktree(),
                         },
-                        &self.graph_scroll,
+                        &self.band.scroll,
                         theme,
                         cx,
                     )))
@@ -785,13 +836,14 @@ impl RepoView {
                                 .right(px(10.))
                                 .on_scroll_wheel(cx.listener(Self::scroll_graph))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.scroll_to_end.set(true);
+                                    this.band.scroll_to_end.set(true);
                                     cx.notify();
                                 })),
                         )
                     })
                     .when(first, |graph| {
-                        let label = match self.loading_older && self.scroll_to_start.get() {
+                        let label = match self.band.loading_older && self.band.scroll_to_start.get()
+                        {
                             true => "Loading history…",
                             false => "← First commit",
                         };

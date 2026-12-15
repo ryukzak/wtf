@@ -551,7 +551,7 @@ pub struct RepoView {
     /// Linear runs of commits share a node.
     combine_commits: bool,
     attention: Attention,
-    graph_scroll: ScrollHandle,
+    band: graph_band::GraphBand,
     /// The attention panel's list, and whether it is yet to scroll to the
     /// stash shown, as one just made is.
     attention_scroll: ScrollHandle,
@@ -627,16 +627,6 @@ pub struct RepoView {
     attention_search_focus: FocusHandle,
     collapsed_sections: HashSet<Section>,
     dropdown: Option<(Dropdown, Point<Pixels>)>,
-    /// The graph's width when last drawn, to keep the view still as it changes.
-    graph_width: Cell<f32>,
-    /// How wide the graph's view was when last drawn.
-    graph_view_width: Cell<f32>,
-    /// How far the graph moved ahead of a change in its view's width, as
-    /// with a panel opening: what is left to move once the width shows.
-    graph_shifted: Cell<f32>,
-    /// The graph's layout as last made, and what it was made from besides
-    /// the graph, which drops it when it changes.
-    graph_layout: RefCell<Option<(LayoutKey, Rc<graph_view::Layout>)>>,
     /// What shows is a branch the graph cannot draw, so a new graph keeps it.
     outside_graph: bool,
     /// The stash shown, read-only, in the staging view's sections.
@@ -656,33 +646,8 @@ pub struct RepoView {
     /// colors made for diffs replaced since are not kept.
     syntax_making: RefCell<HashSet<ColorKey>>,
     syntax_generation: Cell<u64>,
-    /// A drag of the graph: where the mouse went down and the scroll then.
-    graph_drag: Option<(Point<Pixels>, Point<Pixels>)>,
-    /// Set when a repository opens, until the graph is first laid out.
-    scroll_to_end: Cell<bool>,
-    /// The graph is scrolled away from its oldest and newest work, or has
-    /// older commits to load, as last drawn.
-    graph_away: Cell<(bool, bool)>,
-    /// Where the button back to the worktree in review points, when shown.
-    worktree_arrow: Cell<Option<&'static str>>,
-    /// Once the whole history is in, the graph scrolls to its first commit.
-    scroll_to_start: Cell<bool>,
-    /// How many commits before the graph's oldest node to bring in, grown
-    /// by scrolling to its left edge; and whether more are on the way.
-    history: usize,
-    loading_older: bool,
-    /// How far the graph has been pulled past its left edge, while a pull
-    /// is on, and whether the last scroll left it at that edge.
-    pull: Cell<Option<f32>>,
-    at_left_edge: bool,
-    /// A node selected from outside the graph, to scroll into view.
-    reveal: Cell<Option<usize>>,
 
     selected_nodes: Vec<usize>,
-    hovered_node: Option<usize>,
-    /// The worktree whose edge chevron the pointer is over, and whether on
-    /// the left.
-    edge_hovered: Option<(usize, bool)>,
     /// The diff of the selected nodes, `None` when they are not on one line.
     range: Option<(Option<String>, Revision)>,
     commits: Vec<Commit>,
@@ -904,7 +869,10 @@ impl RepoView {
             graph_error: None,
             combine_commits: true,
             attention: Attention::default(),
-            graph_scroll: ScrollHandle::new(),
+            band: graph_band::GraphBand {
+                scroll_to_end: Cell::new(true),
+                ..Default::default()
+            },
             attention_scroll: ScrollHandle::new(),
             reveal_attention_stash: Cell::new(false),
             menus_for: None,
@@ -950,10 +918,6 @@ impl RepoView {
             attention_search_focus: cx.focus_handle(),
             collapsed_sections: HashSet::new(),
             dropdown: None,
-            graph_width: Cell::new(0.),
-            graph_view_width: Cell::new(0.),
-            graph_shifted: Cell::new(0.),
-            graph_layout: RefCell::new(None),
             outside_graph: false,
             stash_view: None,
             reveal_stash: false,
@@ -963,19 +927,7 @@ impl RepoView {
             syntax: RefCell::new(HashMap::new()),
             syntax_making: RefCell::new(HashSet::new()),
             syntax_generation: Cell::new(0),
-            graph_drag: None,
-            scroll_to_end: Cell::new(true),
-            graph_away: Cell::new((false, false)),
-            worktree_arrow: Cell::new(None),
-            scroll_to_start: Cell::new(false),
-            history: 0,
-            loading_older: false,
-            pull: Cell::new(None),
-            at_left_edge: false,
-            reveal: Cell::new(None),
             selected_nodes: Vec::new(),
-            hovered_node: None,
-            edge_hovered: None,
             range: None,
             commits: Vec::new(),
             narrowed: Vec::new(),
@@ -1224,9 +1176,9 @@ impl RepoView {
     pub fn open(&mut self, path: String, cx: &mut Context<Self>) {
         self.repo_path = Some(path.clone());
         self.graph = WorkflowGraph::default();
-        self.graph_layout.take();
-        self.scroll_to_end.set(true);
-        self.history = 0;
+        self.band.layout.take();
+        self.band.scroll_to_end.set(true);
+        self.band.history = 0;
         self.graph_error = None;
         // Older commands are skipped.
         self.log_seq = wtf_core::log_seq();
@@ -1271,7 +1223,7 @@ impl RepoView {
                     (
                         this.attention.clone(),
                         this.combine_commits,
-                        this.history,
+                        this.band.history,
                         this.command_path(),
                     )
                 });
@@ -1945,15 +1897,16 @@ impl RepoView {
         let arrow = self
             .worktree_away(&self.graph_layout())
             .map(|(_, arrow)| arrow);
-        if self.graph_away_now() != self.graph_away.get() || arrow != self.worktree_arrow.get() {
+        if self.graph_away_now() != self.band.away.get() || arrow != self.band.worktree_arrow.get()
+        {
             cx.notify();
         }
-        let was_at_edge = self.at_left_edge;
-        self.at_left_edge = self.graph_scroll.offset().x >= px(-2.);
+        let was_at_edge = self.band.at_left_edge;
+        self.band.at_left_edge = self.band.scroll.offset().x >= px(-2.);
         let dx = f32::from(event.delta.pixel_delta(px(20.)).x);
-        let pull = self.pull.get();
+        let pull = self.band.pull.get();
         let next = match (&event.delta, event.touch_phase) {
-            _ if !self.at_left_edge || self.graph.older == 0 => None,
+            _ if !self.band.at_left_edge || self.graph.older == 0 => None,
             // A trackpad: a swipe that starts at the edge may pull; it ends
             // with the fingers lifting.
             (gpui::ScrollDelta::Pixels(_), gpui::TouchPhase::Started) => Some(0.),
@@ -1967,16 +1920,16 @@ impl RepoView {
         };
         let next = next.map(|pull| pull.max(0.));
         if next.is_some_and(|pull| pull >= PULL_DISTANCE) {
-            self.pull.set(None);
+            self.band.pull.set(None);
             self.load_older(cx);
         } else if next != pull {
-            self.pull.set(next);
+            self.band.pull.set(next);
             cx.notify();
         }
     }
 
     fn apply_graph(&mut self, result: Result<WorkflowGraph, CoreError>, cx: &mut Context<Self>) {
-        self.loading_older = false;
+        self.band.loading_older = false;
         let graph = match result {
             Ok(graph) => graph,
             // A failed refresh keeps the last graph; the terminal shows why.
@@ -2012,7 +1965,7 @@ impl RepoView {
         if idle_changed {
             self.refresh_prune_items();
         }
-        self.graph_layout.take();
+        self.band.layout.take();
         // A plan left open in a run before comes back, while it holds;
         // else a progress branch with none open is left over, and goes.
         let wip = wtf_core::plan::REWRITE_BRANCH;
@@ -2042,7 +1995,7 @@ impl RepoView {
             .collect();
         self.drafts
             .retain(|path, _| worktrees.contains(path.as_str()));
-        self.hovered_node = None;
+        self.band.hovered_node = None;
         self.update_menus(cx);
         // A node goes by its first commit; one regrouped since is found by
         // the commit it holds.
@@ -2116,7 +2069,7 @@ impl RepoView {
             if let Some(node) = node {
                 self.outside_graph = false;
                 selected = vec![node];
-                self.reveal.set(Some(node));
+                self.band.reveal.set(Some(node));
             }
             if node.is_some() || built {
                 self.reveal_branch = None;
@@ -2128,7 +2081,7 @@ impl RepoView {
             if std::mem::take(&mut self.reveal_stash)
                 && let Some(stash) = &self.stash_view
             {
-                self.reveal.set(self.stash_node(&stash.name));
+                self.band.reveal.set(self.stash_node(&stash.name));
             }
             cx.notify();
             return;
@@ -2200,12 +2153,12 @@ impl RepoView {
     pub fn hover_node(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
         let next = match hovered {
             true => Some(index),
-            false if self.hovered_node == Some(index) => None,
-            false => self.hovered_node,
+            false if self.band.hovered_node == Some(index) => None,
+            false => self.band.hovered_node,
         };
 
-        if next != self.hovered_node {
-            self.hovered_node = next;
+        if next != self.band.hovered_node {
+            self.band.hovered_node = next;
             cx.notify();
         }
     }
@@ -2216,7 +2169,7 @@ impl RepoView {
     /// it is: what was clicked is in view, or meant to be left there.
     pub(super) fn select_and_reveal(&mut self, index: usize, cx: &mut Context<Self>) {
         self.click_node(index, false, cx);
-        self.reveal.set(Some(index));
+        self.band.reveal.set(Some(index));
         cx.notify();
     }
 
@@ -2281,7 +2234,7 @@ impl RepoView {
         self.load_files(None, cx);
         // The graph scrolls to its marker, turning stashes on to draw it.
         if self.attention.stashes {
-            self.reveal.set(self.stash_node(name));
+            self.band.reveal.set(self.stash_node(name));
         } else {
             self.reveal_stash = true;
             self.change_attention(|attention| attention.stashes = true, cx);
@@ -2354,7 +2307,7 @@ impl RepoView {
                         .then(|| rel.clone());
                     self.set_selection(vec![node], cx);
                 }
-                self.reveal.set(Some(node));
+                self.band.reveal.set(Some(node));
                 (rel, moved)
             }
             // A clean worktree has no node: the file is found in what is
@@ -2632,7 +2585,7 @@ impl RepoView {
             self.files_task = None;
         }
         // From outside the graph: the graph goes to it.
-        self.reveal.set(Some(node));
+        self.band.reveal.set(Some(node));
     }
 
     /// Narrows the diff to one listed commit.
@@ -3038,16 +2991,16 @@ impl RepoView {
     /// Follows the mouse while a panel border is dragged.
     fn drag_border(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The graph follows a drag that started on its empty part.
-        if let Some((start, offset)) = self.graph_drag {
+        if let Some((start, offset)) = self.band.drag {
             if event.pressed_button != Some(MouseButton::Left) {
-                self.graph_drag = None;
+                self.band.drag = None;
                 return;
             }
-            let max = self.graph_scroll.max_offset();
+            let max = self.band.scroll.max_offset();
             let moved = event.position - start;
             let x = (offset.x + moved.x).clamp(-max.width, px(0.));
             let y = (offset.y + moved.y).clamp(-max.height, px(0.));
-            self.graph_scroll.set_offset(point(x, y));
+            self.band.scroll.set_offset(point(x, y));
             cx.notify();
             return;
         }
@@ -3577,12 +3530,12 @@ impl RepoView {
         // The graph keeps its right edge where it was: moved now, with the
         // panel, rather than a frame later, once its new width is drawn.
         let opened = self.side_panel.is_some() as i8 - was_open as i8;
-        if opened != 0 && self.graph_view_width.get() > 0. {
+        if opened != 0 && self.band.view_width.get() > 0. {
             let narrower = opened as f32 * (self.panel_sizes.sidebar + 8.);
-            let offset = self.graph_scroll.offset();
+            let offset = self.band.scroll.offset();
             let x = (offset.x - px(narrower)).min(px(0.));
-            self.graph_scroll.set_offset(point(x, offset.y));
-            self.graph_shifted.set(self.graph_shifted.get() + narrower);
+            self.band.scroll.set_offset(point(x, offset.y));
+            self.band.shifted.set(self.band.shifted.get() + narrower);
         }
         self.last_panel = panel;
         self.update_menus(cx);
@@ -3995,7 +3948,7 @@ impl Render for RepoView {
                         crate::panels::save(this.panel_sizes);
                     }
                     // The view stays where the drag left it.
-                    if this.graph_drag.take().is_some() {
+                    if this.band.drag.take().is_some() {
                         cx.notify();
                     }
                 }),
