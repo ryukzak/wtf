@@ -1211,8 +1211,8 @@ impl RepoView {
     /// Lists what looks stale, worktrees, branches and stashes, merged
     /// branches ticked to go.
     pub(super) fn open_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune = Some(self.prune_items());
-        self.prune_focus.focus(window);
+        self.prune.list = Some(self.prune_items());
+        self.prune.focus.focus(window);
         self.measure_prune_worktrees(cx);
         cx.notify();
     }
@@ -1220,6 +1220,7 @@ impl RepoView {
     /// The folders of the worktrees the prune dialog offers.
     fn prune_paths(&self) -> Vec<(String, String)> {
         self.prune
+            .list
             .iter()
             .flatten()
             .filter(|item| item.kind == PruneKind::Worktree)
@@ -1237,7 +1238,7 @@ impl RepoView {
             .prune_paths()
             .into_iter()
             .map(|(_, path)| path)
-            .filter(|path| !self.prune_sizes.contains_key(path))
+            .filter(|path| !self.prune.sizes.contains_key(path))
             .collect();
         cx.spawn(async move |this, cx| {
             for path in paths {
@@ -1251,7 +1252,7 @@ impl RepoView {
                 };
                 if this
                     .update(cx, |this, cx| {
-                        this.prune_sizes.insert(path, size);
+                        this.prune.sizes.insert(path, size);
                         cx.notify();
                     })
                     .is_err()
@@ -1269,7 +1270,7 @@ impl RepoView {
             Revision::Worktree(path) => path,
             Revision::Commit(_) => return None,
         };
-        self.prune_sizes.get(path).copied()
+        self.prune.sizes.get(path).copied()
     }
 
     /// A notice at the foot of the window, for a while.
@@ -1394,7 +1395,7 @@ impl RepoView {
     /// The prune list again, as the graph now reads, keeping what was
     /// ticked or cleared by hand: after its idle time changes.
     pub(super) fn refresh_prune_items(&mut self) {
-        let Some(old) = self.prune.take() else {
+        let Some(old) = self.prune.list.take() else {
             return;
         };
         let mut items = self.prune_items();
@@ -1406,7 +1407,7 @@ impl RepoView {
                 item.on = was.on;
             }
         }
-        self.prune = Some(items);
+        self.prune.list = Some(items);
     }
 
     /// How long until a branch is idle, in the prune dialog, as Settings
@@ -1442,7 +1443,7 @@ impl RepoView {
     }
 
     fn close_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune = None;
+        self.prune.list = None;
         self.focus.focus(window);
         cx.notify();
     }
@@ -1452,7 +1453,7 @@ impl RepoView {
     /// then the stashes, the last first, so the others keep their names.
     /// One that fails leaves the rest to go on.
     fn run_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(list), Some(repo)) = (self.prune.take(), self.repo_path.clone()) else {
+        let (Some(list), Some(repo)) = (self.prune.list.take(), self.repo_path.clone()) else {
             return;
         };
         let ticked: Vec<PruneItem> = list.into_iter().filter(|item| item.on).collect();
@@ -1532,8 +1533,8 @@ impl RepoView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folded = self.prune_folds.contains(&fold);
-        let list = self.prune.as_deref().unwrap_or_default();
+        let folded = self.prune.folds.contains(&fold);
+        let list = self.prune.list.as_deref().unwrap_or_default();
         let picked = group
             .iter()
             .filter(|&&k| list.get(k).is_some_and(|item| item.on))
@@ -1553,7 +1554,7 @@ impl RepoView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let on = state != Some(true);
-                if let Some(list) = this.prune.as_mut() {
+                if let Some(list) = this.prune.list.as_mut() {
                     for &k in &group {
                         if let Some(item) = list.get_mut(k) {
                             item.on = on;
@@ -1586,8 +1587,8 @@ impl RepoView {
             })
             .when(!kind_level, |header| header.text_color(theme.secondary))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.prune_folds.remove(&fold) {
-                    this.prune_folds.insert(fold);
+                if !this.prune.folds.remove(&fold) {
+                    this.prune.folds.insert(fold);
                 }
                 cx.notify();
             }))
@@ -1603,7 +1604,7 @@ impl RepoView {
     /// by what it says with the branch it was made on; why it looks stale,
     /// or for a stash its place and age, after.
     fn prune_row(&self, k: usize, now: i64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.prune.as_ref().and_then(|list| list.get(k)) else {
+        let Some(item) = self.prune.list.as_ref().and_then(|list| list.get(k)) else {
             return div().into_any_element();
         };
         let (name, on) = (&item.name, item.on);
@@ -1683,7 +1684,9 @@ impl RepoView {
                 attention_checkbox(("prune-check", k), Some(on), true, theme).on_click(
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(item) = this.prune.as_mut().and_then(|list| list.get_mut(k)) {
+                        if let Some(item) =
+                            this.prune.list.as_mut().and_then(|list| list.get_mut(k))
+                        {
                             item.on = !item.on;
                             cx.notify();
                         }
@@ -1697,7 +1700,7 @@ impl RepoView {
     /// for a branch attention leaves out, its last commit, where the graph
     /// has it or else on its own; for a stash, the commit it was made on.
     fn reveal_prune_item(&mut self, k: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.prune.as_ref().and_then(|list| list.get(k)) else {
+        let Some(item) = self.prune.list.as_ref().and_then(|list| list.get(k)) else {
             return;
         };
         let (name, kind) = (item.name.clone(), item.kind);
@@ -1725,14 +1728,14 @@ impl RepoView {
 
     /// Moves the prune dialog after the mouse while its title is held.
     fn drag_prune(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((start, moved)) = self.prune_drag else {
+        let Some((start, moved)) = self.prune.drag else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.prune_drag = None;
+            self.prune.drag = None;
             return;
         }
-        self.prune_moved = point(
+        self.prune.moved = point(
             moved.x + event.position.x - start.x,
             moved.y + event.position.y - start.y,
         );
@@ -1745,7 +1748,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let list = self.prune.as_ref()?;
+        let list = self.prune.list.as_ref()?;
         let ticked = list.iter().filter(|item| item.on).count();
         // What deleting frees: the ticked worktrees' folders, as measured.
         let freed: u64 = list
@@ -1795,7 +1798,7 @@ impl RepoView {
                 theme,
                 cx,
             ));
-            if self.prune_folds.contains(&(status, None)) {
+            if self.prune.folds.contains(&(status, None)) {
                 continue;
             }
             for kind in [PruneKind::Worktree, PruneKind::Branch, PruneKind::Stash] {
@@ -1821,7 +1824,7 @@ impl RepoView {
                     theme,
                     cx,
                 ));
-                if self.prune_folds.contains(&(status, Some(kind))) {
+                if self.prune.folds.contains(&(status, Some(kind))) {
                     continue;
                 }
                 rows.extend(
@@ -1849,7 +1852,7 @@ impl RepoView {
         };
         let panel = div()
             .id("prune-panel")
-            .track_focus(&self.prune_focus)
+            .track_focus(&self.prune.focus)
             .on_key_down(cx.listener(Self::prune_key))
             .occlude()
             .flex()
@@ -1862,7 +1865,7 @@ impl RepoView {
             .on_mouse_move(cx.listener(Self::drag_prune))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.prune_drag = None),
+                cx.listener(|this, _, _, _| this.prune.drag = None),
             )
             // The title drags the dialog aside, to see the graph under it.
             .child(
@@ -1873,7 +1876,7 @@ impl RepoView {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.prune_drag = Some((event.position, this.prune_moved));
+                            this.prune.drag = Some((event.position, this.prune.moved));
                         }),
                     )
                     .child("Prune stale worktrees, branches and stashes"),
@@ -1930,14 +1933,14 @@ impl RepoView {
                 .on_mouse_move(cx.listener(Self::drag_prune))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.prune_drag = None),
+                    cx.listener(|this, _, _, _| this.prune.drag = None),
                 )
         };
         Some(moved_dialog_overlay(
             panel,
             GOTO_WIDTH,
             60.,
-            self.prune_moved,
+            self.prune.moved,
             backdrop,
             window,
         ))
@@ -3401,6 +3404,36 @@ pub(super) struct PruneItem {
     pub on: bool,
     /// When it was last worked on: its newest commit, or the stash made.
     pub time: i64,
+}
+
+/// The prune dialog.
+pub(super) struct Prune {
+    /// Its list, when open: stale branches by name, and whether each is
+    /// ticked to go.
+    pub list: Option<Vec<PruneItem>>,
+    /// Its sections folded.
+    pub folds: HashSet<PruneFold>,
+    pub focus: FocusHandle,
+    /// How far it was dragged from its place, to see the graph under it.
+    pub moved: Point<Pixels>,
+    /// A drag of it under way: where the mouse and the dialog were as it
+    /// started.
+    pub drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Worktree folders' sizes on disk, by path.
+    pub sizes: HashMap<String, u64>,
+}
+
+impl Prune {
+    pub fn new(cx: &mut gpui::App) -> Self {
+        Self {
+            list: None,
+            folds: HashSet::new(),
+            focus: cx.focus_handle(),
+            moved: Point::default(),
+            drag: None,
+            sizes: HashMap::new(),
+        }
+    }
 }
 
 /// How long a prune is watched for its folders to go.

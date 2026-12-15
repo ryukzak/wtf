@@ -495,18 +495,7 @@ pub struct RepoView {
     /// The prompt's caret shows; it blinks while the prompt is open.
     caret_on: bool,
     blink_task: Option<Task<()>>,
-    /// The prune list, when open: stale branches by name, and whether each is
-    /// ticked to go.
-    prune: Option<Vec<overlays::PruneItem>>,
-    /// The prune dialog's sections folded.
-    prune_folds: HashSet<overlays::PruneFold>,
-    prune_focus: FocusHandle,
-    /// How far the prune dialog was dragged from its place, to see the
-    /// graph under it.
-    prune_moved: Point<Pixels>,
-    /// A drag of the prune dialog under way: where the mouse and the dialog
-    /// were as it started.
-    prune_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    prune: overlays::Prune,
     goto: Option<Goto>,
     /// The Stash picker, open on a worktree: its path and the highlighted
     /// row, the first one running the stash.
@@ -717,8 +706,6 @@ pub struct RepoView {
     keep_place: bool,
     /// The selection being made stands in for a saved one still to come.
     fallback: bool,
-    /// Worktree folders' sizes on disk, by path, for the prune dialog.
-    prune_sizes: HashMap<String, u64>,
     /// A notice at the foot of the window, and its timer.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
@@ -934,11 +921,7 @@ impl RepoView {
             find_focus: cx.focus_handle(),
             commit_list_focus: cx.focus_handle(),
             list_had_keys: false,
-            prune: None,
-            prune_folds: HashSet::new(),
-            prune_focus: cx.focus_handle(),
-            prune_moved: Point::default(),
-            prune_drag: None,
+            prune: overlays::Prune::new(cx),
             open_with: popups::load_recent("open-with"),
             shell_commands: popups::load_recent("commands"),
             palette_recent: popups::load_recent("palette-recent"),
@@ -1027,7 +1010,6 @@ impl RepoView {
             selecting_snapshot: false,
             keep_place: false,
             fallback: false,
-            prune_sizes: HashMap::new(),
             notice: None,
             notice_task: None,
             draft: CommitDraft::default(),
@@ -3909,7 +3891,7 @@ impl Render for RepoView {
                     &this.prompt_focus,
                     &this.goto_focus,
                     &this.attention_search_focus,
-                    &this.prune_focus,
+                    &this.prune.focus,
                     &this.reword_focus,
                 ]
                 .iter()
