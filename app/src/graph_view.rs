@@ -1848,13 +1848,18 @@ pub fn render(
             }
         };
         // A tag's line is history's, solid, in its colour, up to its label.
+        // Off a frame it rises straight from the top edge, as a stash's
+        // does, rather than first running along it.
         edges.push(match place.tag {
             true => Edge {
                 from,
                 to: point(px(place.x), px(place.y)),
                 merge: false,
                 rank: 0,
-                room: f32::INFINITY,
+                room: match frames {
+                    0 => f32::INFINITY,
+                    _ => 0.,
+                },
                 top: 0.,
                 dashed: false,
                 strong: false,
