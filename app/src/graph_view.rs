@@ -1834,11 +1834,14 @@ pub fn render(
             .iter()
             .filter(|&&w| graph.nodes[w].parents.first() == Some(&place.node))
             .count();
+        // A tagged commit ends its node, so a tag's line leaves the last
+        // bead itself; a stash's, past the bar.
+        let gap = match place.tag {
+            true => 0.,
+            false => bar_gap(parent_start, parent_end),
+        };
         let from = match frames {
-            0 => point(
-                px(parent_end + bar_gap(parent_start, parent_end)),
-                px(parent_y),
-            ),
+            0 => point(px(parent_end + gap), px(parent_y)),
             n => {
                 let pad = z(FRAME_PAD) + (n - 1) as f32 * z(FRAME_STEP);
                 point(px(parent_end), px(parent_y - style().dot / 2. - pad))
