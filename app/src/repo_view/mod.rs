@@ -3739,6 +3739,7 @@ impl RepoView {
     fn side_strip(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // Each panel: a box like the mode groups below, of one button
         // holding its arrow and its name.
+        let room = self.strip_room(window);
         let tab = |panel: SidePanel, label: &'static str| {
             let open = self.side_panel == Some(panel);
             strip_group(theme).child(
@@ -3766,8 +3767,11 @@ impl RepoView {
                 // Its height decides how many modes it shows.
                 let view = cx.entity().downgrade();
                 canvas(
-                    move |bounds, _, cx| {
-                        let height = f32::from(bounds.size.height);
+                    move |bounds, window, cx| {
+                        // What shows of it: the window may cut it short when
+                        // the panels beside it want more height than it has.
+                        let visible = window.viewport_size().height - bounds.origin.y;
+                        let height = f32::from(bounds.size.height.min(visible));
                         view.update(cx, |this, cx| {
                             if (this.strip_height.get() - height).abs() > 0.5 {
                                 this.strip_height.set(height);
@@ -3786,9 +3790,20 @@ impl RepoView {
             .child(tab(SidePanel::Plan, "Rewrite"))
             .child(div().w(px(16.)).h(px(1.)).bg(theme.separator))
             .child(self.view_toggles(theme, window, cx))
-            .child(div().flex_1())
+            // The room left, with "…" in its middle once Push and Pull are
+            // in it.
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .when(self.strip_more_centered(room), |middle| {
+                        middle.children(self.strip_more(room, theme, window, cx))
+                    }),
+            )
             .when(self.repo_path.is_some(), |strip| {
-                let room = self.strip_room(window);
                 strip
                     .when(room.submodules, |strip| {
                         strip.child(self.submodule_group(theme, cx))

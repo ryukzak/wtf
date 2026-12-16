@@ -526,41 +526,11 @@ impl RepoView {
                 )
                 .into_any_element(),
         ];
-        let more = room.folds().then(|| {
-            // What Submodules, Push and Pull have under way shows beside
-            // "…" while they are folded into it.
-            let folded = [
-                (overlays::Anchor::Push, !room.sync),
-                (overlays::Anchor::Pull, !room.sync),
-                (overlays::Anchor::Submodules, !room.submodules),
-            ];
-            let cards: Vec<AnyElement> = folded
-                .into_iter()
-                .filter(|&(_, folded)| folded)
-                .filter_map(|(anchor, _)| self.activity_card(anchor, theme, cx))
-                .collect();
-            // Red while the last submodule job failed, as its button was.
-            let color = match !room.submodules && self.submodule_failure.is_some() {
-                true => theme.error,
-                false => theme.foreground,
-            };
-            group()
-                .relative()
-                .child(
-                    strip_option("strip-more", false, theme)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                let modes = Dropdown::Modes(room);
-                                this.dropdown = Some((modes, event.position));
-                                cx.notify();
-                            }),
-                        )
-                        .child(vertical_label("…", color, window)),
-                )
-                .children(cards)
-        });
+        // "…" stands under the pairs; with Push and Pull in it too, in the
+        // middle of the strip, where [`Self::strip_more_centered`] puts it.
+        let more = (!self.strip_more_centered(room))
+            .then(|| self.strip_more(room, theme, window, cx))
+            .flatten();
         div()
             .flex()
             .flex_col()
@@ -568,6 +538,58 @@ impl RepoView {
             .gap(px(STRIP_GAP))
             .children(pairs.into_iter().take(shown))
             .children(more)
+    }
+
+    /// "…" goes in the middle of the strip once Push and Pull are in it.
+    pub(super) fn strip_more_centered(&self, room: StripRoom) -> bool {
+        self.repo_path.is_some() && !room.sync
+    }
+
+    /// The strip's "…", when something is in it: a click opens its menu.
+    pub(super) fn strip_more(
+        &self,
+        room: StripRoom,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !room.folds() {
+            return None;
+        }
+        // What Submodules, Push and Pull have under way shows beside
+        // "…" while they are folded into it.
+        let folded = [
+            (overlays::Anchor::Push, !room.sync),
+            (overlays::Anchor::Pull, !room.sync),
+            (overlays::Anchor::Submodules, !room.submodules),
+        ];
+        let cards: Vec<AnyElement> = folded
+            .into_iter()
+            .filter(|&(_, folded)| folded)
+            .filter_map(|(anchor, _)| self.activity_card(anchor, theme, cx))
+            .collect();
+        // Red while the last submodule job failed, as its button was.
+        let color = match !room.submodules && self.submodule_failure.is_some() {
+            true => theme.error,
+            false => theme.foreground,
+        };
+        let more = strip_group(theme)
+            .relative()
+            .child(
+                strip_option("strip-more", false, theme)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let modes = Dropdown::Modes(room);
+                            this.dropdown = Some((modes, event.position));
+                            cx.notify();
+                        }),
+                    )
+                    .child(vertical_label("…", color, window)),
+            )
+            .children(cards);
+        Some(more.into_any_element())
     }
 
     /// What the strip has room for: when not everything, "…" holds the rest,
