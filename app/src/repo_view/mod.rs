@@ -3209,8 +3209,23 @@ impl RepoView {
         cx.defer(move |cx| workspace::open_paths(vec![full], cx));
     }
 
+    /// A border let go: its panel keeps that size from now on; the graph
+    /// stays where a drag left it.
+    fn end_drag(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging.take().is_some() {
+            crate::panels::save(self.panel_sizes);
+        }
+        if self.band.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The terminal under the review. It occludes what lies behind it, the
+    /// root's listeners too, so a border dragged over it is followed here.
     fn dock(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .on_mouse_move(cx.listener(Self::drag_border))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
             .flex()
             .flex_col()
             .flex_none()
@@ -4107,19 +4122,7 @@ impl Render for RepoView {
                 }
             }))
             .on_mouse_move(cx.listener(Self::drag_border))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    // A border let go: its panel keeps that size from now on.
-                    if this.dragging.take().is_some() {
-                        crate::panels::save(this.panel_sizes);
-                    }
-                    // The view stays where the drag left it.
-                    if this.band.drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .flex()
