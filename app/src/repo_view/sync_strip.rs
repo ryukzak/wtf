@@ -18,12 +18,11 @@ fn button_height(count: usize) -> f32 {
 const CHEVRON: f32 = 18.;
 
 /// How tall the submodule box and the Push and Pull box are at most, with
-/// counts on every button, with the gaps after them, as [`strip_group`]
+/// counts on every button, each with the gap after it, as [`strip_group`]
 /// lays them out: a border, two of padding, and two between its buttons.
-pub(super) const SYNC_STRIP_HEIGHT: f32 = (COUNTED + CHEVRON + 2. + 6.)
-    + STRIP_GAP
-    + (2. * COUNTED + 2. * CHEVRON + 1. + 4. * 2. + 6.)
-    + STRIP_GAP;
+pub(super) const SUBMODULES_HEIGHT: f32 = (COUNTED + CHEVRON + 2. + 6.) + STRIP_GAP;
+pub(super) const PUSH_PULL_HEIGHT: f32 =
+    (2. * COUNTED + 2. * CHEVRON + 1. + 4. * 2. + 6.) + STRIP_GAP;
 
 impl RepoView {
     /// The submodules' button: ⧉ with how many are not checked out as

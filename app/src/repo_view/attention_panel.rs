@@ -779,7 +779,8 @@ impl RepoView {
                     ));
                 }
             }
-            Dropdown::Modes(shown, folded) => {
+            Dropdown::Modes(room) => {
+                let shown = &room.pairs;
                 let checks = [
                     !self.snapshot_mode,
                     self.snapshot_mode,
@@ -822,9 +823,9 @@ impl RepoView {
                             ));
                     }
                 }
-                if *folded {
+                if self.repo_path.is_some() && !(room.submodules && room.sync) {
                     let after = *shown < header::STRIP_PAIRS.len();
-                    menu = self.folded_sync_items(menu, after, theme, cx);
+                    menu = self.folded_sync_items(menu, *room, after, theme, cx);
                 }
             }
         }
@@ -837,12 +838,13 @@ impl RepoView {
 }
 
 impl RepoView {
-    /// Push, Pull and Update Submodules, in the strip's "…" menu while their
-    /// buttons do not fit: each does what its button's click does, Push and
-    /// Pull with how many commits wait.
+    /// Update Submodules, Push and Pull, in the strip's "…" menu while their
+    /// buttons do not fit: each does what its button's click does, with what
+    /// waits under it.
     fn folded_sync_items(
         &self,
         mut menu: gpui::Stateful<gpui::Div>,
+        room: header::StripRoom,
         after: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -865,22 +867,6 @@ impl RepoView {
                 })
                 .when(!enabled, |item| item.text_color(theme.secondary))
         };
-        let (ahead, behind) = self.sync_counts();
-        let repo = self.repo_path.clone().unwrap_or_default();
-        for (push, count) in [(true, ahead), (false, behind)] {
-            let option = preferences::sync_option(push, &repo);
-            let (id, label) = match push {
-                true => ("more-push", "↑ Push"),
-                false => ("more-pull", "↓ Pull"),
-            };
-            let note = (count > 0).then(|| count.to_string());
-            menu = menu.child(item(id, label, note, true).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.dropdown = None;
-                    this.sync(push, option, window, cx);
-                },
-            )));
-        }
         let states = &self.remotes.submodule_states;
         let any = !states.is_empty();
         let stale = states
@@ -891,14 +877,35 @@ impl RepoView {
             true => Some("failed".to_string()),
             false => (stale > 0).then(|| stale.to_string()),
         };
-        menu.child(
-            item("more-submodules", "⧉ Update Submodules", note, any).when(any, |item| {
-                item.on_click(cx.listener(|this, _, _, cx| {
-                    this.dropdown = None;
-                    this.update_submodules(cx);
-                }))
-            }),
-        )
+        if !room.submodules {
+            menu = menu.child(
+                item("more-submodules", "⧉ Update Submodules", note, any).when(any, |item| {
+                    item.on_click(cx.listener(|this, _, _, cx| {
+                        this.dropdown = None;
+                        this.update_submodules(cx);
+                    }))
+                }),
+            );
+        }
+        if !room.sync {
+            let (ahead, behind) = self.sync_counts();
+            let repo = self.repo_path.clone().unwrap_or_default();
+            for (push, count) in [(true, ahead), (false, behind)] {
+                let option = preferences::sync_option(push, &repo);
+                let (id, label) = match push {
+                    true => ("more-push", "↑ Push"),
+                    false => ("more-pull", "↓ Pull"),
+                };
+                let note = (count > 0).then(|| count.to_string());
+                menu = menu.child(item(id, label, note, true).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.dropdown = None;
+                        this.sync(push, option, window, cx);
+                    },
+                )));
+            }
+        }
+        menu
     }
 }
 
