@@ -481,8 +481,9 @@ impl RepoView {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_diff_mode(mode, cx)))
         };
         // As many of the pairs as the strip has room for, in order; the
-        // rest in a menu under "…".
-        let shown = self.strip_pairs_shown(window);
+        // rest in a menu under "…", with Submodules, Push and Pull when
+        // they do not fit either.
+        let (shown, sync) = self.strip_room(window);
         let pairs: [AnyElement; 4] = [
             // Changes or a snapshot: what the review shows, first.
             group()
@@ -524,19 +525,41 @@ impl RepoView {
                 )
                 .into_any_element(),
         ];
-        let more = (shown < STRIP_PAIRS.len()).then(|| {
-            group().child(
-                strip_option("strip-more", false, theme)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.dropdown = Some((Dropdown::Modes(shown), event.position));
-                            cx.notify();
-                        }),
-                    )
-                    .child(vertical_label("…", theme.foreground, window)),
-            )
+        let folded = self.repo_path.is_some() && !sync;
+        let more = (shown < STRIP_PAIRS.len() || folded).then(|| {
+            // What Submodules, Push and Pull have under way shows beside
+            // "…" while they are folded into it.
+            let cards = folded.then(|| {
+                [
+                    overlays::Anchor::Push,
+                    overlays::Anchor::Pull,
+                    overlays::Anchor::Submodules,
+                ]
+                .into_iter()
+                .filter_map(|anchor| self.activity_card(anchor, theme, cx))
+                .collect::<Vec<_>>()
+            });
+            // Red while the last submodule job failed, as its button was.
+            let color = match folded && self.submodule_failure.is_some() {
+                true => theme.error,
+                false => theme.foreground,
+            };
+            group()
+                .relative()
+                .child(
+                    strip_option("strip-more", false, theme)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let modes = Dropdown::Modes(shown, folded);
+                                this.dropdown = Some((modes, event.position));
+                                cx.notify();
+                            }),
+                        )
+                        .child(vertical_label("…", color, window)),
+                )
+                .children(cards.into_iter().flatten())
         });
         div()
             .flex()
@@ -547,13 +570,19 @@ impl RepoView {
             .children(more)
     }
 
-    /// How many of the strip's pairs of modes fit in it, with room for the
-    /// "…" that holds the rest when not all do.
-    fn strip_pairs_shown(&self, window: &Window) -> usize {
+    /// How many of the strip's pairs of modes fit in it, and whether
+    /// Submodules, Push and Pull do, with room for the "…" that holds the
+    /// rest when not all do. Those go into it first, then the pairs from
+    /// the last.
+    pub(super) fn strip_room(&self, window: &Window) -> (usize, bool) {
         let height = self.strip_height.get();
         if height <= 0. {
-            return STRIP_PAIRS.len();
+            return (STRIP_PAIRS.len(), true);
         }
+        let sync = match self.repo_path.is_some() {
+            true => sync_strip::SYNC_STRIP_HEIGHT,
+            false => 0.,
+        };
         let tab = |label: &str| strip_group_height(&[label], 12., window);
         let fixed = STRIP_GAP
             + tab("Attention")
@@ -566,20 +595,29 @@ impl RepoView {
             + STRIP_GAP
             + STRIP_GAP
             + tab("Terminal")
-            + STRIP_GAP
-            + sync_strip::SYNC_STRIP_HEIGHT;
+            + STRIP_GAP;
         let more = STRIP_GAP + strip_group_height(&["…"], 0., window);
-        let mut used = fixed;
+        let pairs: f32 = STRIP_PAIRS
+            .iter()
+            .enumerate()
+            .map(|(k, pair)| {
+                strip_group_height(pair, 0., window) + if k > 0 { STRIP_GAP } else { 0. }
+            })
+            .sum();
+        if fixed + pairs + sync <= height {
+            return (STRIP_PAIRS.len(), true);
+        }
+        // Folded: "…" stays, with whatever pairs fit above it.
+        let mut used = fixed + more;
         for (k, pair) in STRIP_PAIRS.iter().enumerate() {
             let next =
                 used + strip_group_height(pair, 0., window) + if k > 0 { STRIP_GAP } else { 0. };
-            let rest = if k + 1 < STRIP_PAIRS.len() { more } else { 0. };
-            if next + rest > height {
-                return k;
+            if next > height {
+                return (k, sync == 0.);
             }
             used = next;
         }
-        STRIP_PAIRS.len()
+        (STRIP_PAIRS.len(), sync == 0.)
     }
 
     /// The commit header's first line, kept at the top once the rest of it

@@ -468,8 +468,9 @@ enum Section {
 enum Dropdown {
     Window,
     Authors,
-    /// The strip's pairs of modes past the first so many, which did not fit.
-    Modes(usize),
+    /// The strip's pairs of modes past the first so many, which did not fit,
+    /// and Submodules, Push and Pull when they did not either.
+    Modes(usize, bool),
 }
 
 /// The Go To picker or the command palette, when open.
@@ -3786,11 +3787,14 @@ impl RepoView {
             .child(div().w(px(16.)).h(px(1.)).bg(theme.separator))
             .child(self.view_toggles(theme, window, cx))
             .child(div().flex_1())
-            .when(self.repo_path.is_some(), |strip| {
-                strip
-                    .child(self.submodule_group(theme, cx))
-                    .child(self.sync_group(theme, cx))
-            })
+            .when(
+                self.repo_path.is_some() && self.strip_room(window).1,
+                |strip| {
+                    strip
+                        .child(self.submodule_group(theme, cx))
+                        .child(self.sync_group(theme, cx))
+                },
+            )
             .child(
                 strip_group(theme)
                     .mb(px(STRIP_GAP))
