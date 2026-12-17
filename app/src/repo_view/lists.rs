@@ -1590,12 +1590,12 @@ struct LineSync {
     count: usize,
 }
 
-/// A short id, the author's first name and an age.
+/// A short id, the author's name and an age.
 fn commit_detail(commit: &Commit, now: i64) -> String {
-    let author = commit.author.split_whitespace().next().unwrap_or_default();
     format!(
-        "{} · {author} · {}",
+        "{} · {} · {}",
         commit.short_id,
+        commit.author,
         short_age(commit.time, now)
     )
 }
