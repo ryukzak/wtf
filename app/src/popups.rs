@@ -906,6 +906,16 @@ pub fn stash_push(worktree: &str, message: &str, paths: &[String]) -> String {
     line
 }
 
+/// Forgets a worktree whose folder is gone, which git keeps holding its
+/// branch for; then `then`.
+pub fn forget_worktree_then(repo: &str, path: &str, then: String) -> String {
+    format!(
+        "git -C {} worktree remove --force {} && {then}",
+        quote(repo),
+        quote(path)
+    )
+}
+
 pub fn delete_branch_with_commits(repo: &str, name: &str) -> String {
     format!("git -C {} branch -D {}", quote(repo), quote(name))
 }

@@ -86,7 +86,7 @@ impl Attention {
             &branch.author,
             branch.time,
             now,
-            branch.worktree,
+            branch.worktree || branch.lost_worktree.is_some(),
         )
     }
 

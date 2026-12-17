@@ -101,6 +101,9 @@ pub struct Branch {
     pub shown: bool,
     /// Checked out in a worktree.
     pub worktree: bool,
+    /// The folder of a worktree git still has it checked out in, though the
+    /// folder is gone: git keeps the branch until that worktree is removed.
+    pub lost_worktree: Option<String>,
     /// A remote-tracking branch, such as `origin/fix`.
     pub remote: bool,
     /// Why it looks left behind, such as `merged`; empty for live work and
@@ -868,7 +871,7 @@ fn tips(
     }];
 
     let mut branches = Vec::new();
-    let (worktrees, main_worktree) = worktrees(repo_path)?;
+    let (worktrees, main_worktree, lost) = worktrees(repo_path)?;
     for (path, head, branch) in worktrees {
         if branch.as_deref() == Some(main.as_str()) {
             tips[0].worktree = Some(path);
@@ -936,12 +939,19 @@ fn tips(
             (branch.author, branch.time) = (author.to_string(), time);
             continue;
         }
+        // A branch git keeps for a worktree whose folder is gone shows as
+        // a worktree's does, for that worktree to be removed with it.
+        let lost_worktree = (!remote)
+            .then(|| lost.iter().find(|(_, branch)| branch == name))
+            .flatten()
+            .map(|(path, _)| path.clone());
         let mut branch = Branch {
             name: name.to_string(),
             commit: id.to_string(),
             author: author.to_string(),
             time,
             remote,
+            lost_worktree,
             ..Branch::default()
         };
         // A rewrite's progress always shows, whatever the filters.
@@ -1031,6 +1041,9 @@ fn mark_stale(
             if track == "gone" && !branch.channel {
                 branch.stale.push("remote gone".to_string());
             }
+        }
+        if branch.lost_worktree.is_some() && !branch.channel {
+            branch.stale.push("worktree gone".to_string());
         }
         if !branch.channel && merged.contains(branch.name.as_str()) {
             branch.stale.insert(0, "merged".to_string());
@@ -1146,13 +1159,19 @@ fn main_branch(repo_path: &str) -> String {
         .unwrap_or_else(|| "HEAD".to_string())
 }
 
-type Worktrees = (Vec<(String, String, Option<String>)>, Option<String>);
+/// The usable worktrees, as path, HEAD and branch; the main worktree's
+/// folder; and the worktrees whose folder is gone, as path and branch.
+type Worktrees = (
+    Vec<(String, String, Option<String>)>,
+    Option<String>,
+    Vec<(String, String)>,
+);
 
 /// A repository with no commits yet: its worktree alone, on the branch its
 /// first commit will start, so the first changes can be staged and
 /// committed. A bare one shows nothing.
 fn unborn(repo_path: &str, remotes: Vec<crate::Remote>) -> Result<WorkflowGraph, CoreError> {
-    let (_, main_worktree) = worktrees(repo_path)?;
+    let (_, main_worktree, _) = worktrees(repo_path)?;
     let main = git::run(repo_path, &["symbolic-ref", "--short", "HEAD"])
         .map(|name| name.trim().to_string())
         .unwrap_or_else(|_| "main".to_string());
@@ -1189,11 +1208,13 @@ fn unborn(repo_path: &str, remotes: Vec<crate::Remote>) -> Result<WorkflowGraph,
     })
 }
 
-/// Path, HEAD and branch of each usable worktree, the main one first; and
-/// the main worktree's path, unless the repository is bare.
+/// Path, HEAD and branch of each usable worktree, the main one first; the
+/// main worktree's path, unless the repository is bare; and the path and
+/// branch of each worktree whose folder is gone, which git still holds the
+/// branch for.
 fn worktrees(repo_path: &str) -> Result<Worktrees, CoreError> {
     let raw = git::run(repo_path, &["worktree", "list", "--porcelain"])?;
-    let mut list = Vec::new();
+    let (mut list, mut lost) = (Vec::new(), Vec::new());
     // Git lists the main worktree first.
     let main = raw
         .split("\n\n")
@@ -1223,11 +1244,17 @@ fn worktrees(repo_path: &str) -> Result<Worktrees, CoreError> {
         let linked = path
             .as_deref()
             .is_some_and(|path| links_back(Path::new(path)));
-        if let (true, true, true, Some(path), Some(head)) = (usable, here, linked, path, head) {
-            list.push((path, head, branch));
+        match (usable, here, linked, path, head) {
+            (true, true, true, Some(path), Some(head)) => list.push((path, head, branch)),
+            (_, false, _, Some(path), _) if Some(&path) != main.as_ref() => {
+                if let Some(branch) = branch {
+                    lost.push((path, branch));
+                }
+            }
+            _ => {}
         }
     }
-    Ok((list, main))
+    Ok((list, main, lost))
 }
 
 /// Whether a worktree's `.git` reaches a repository: a linked worktree's
@@ -1444,6 +1471,30 @@ mod tests {
         assert_eq!(history.lane, 0);
         assert_ne!(feature.lane, 0);
         assert!(feature_ix > 0);
+    }
+
+    #[test]
+    fn branch_of_a_worktree_whose_folder_is_gone_shows_with_it() {
+        let fixture = Fixture::new();
+        fixture.commit(".", "a.txt", "1\n", "c1");
+        fixture.git(".", &["worktree", "add", "-q", "-b", "agent", "wt"]);
+        fixture.commit("wt", "a.txt", "1\n2\n", "a1");
+        let folder = fixture.git("wt", &["rev-parse", "--show-toplevel"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+        let graph = fixture.graph();
+
+        let agent = graph.branches.iter().find(|b| b.name == "agent").unwrap();
+        assert_eq!(agent.lost_worktree.as_deref(), Some(folder.as_str()));
+        assert!(agent.stale.iter().any(|reason| reason == "worktree gone"));
+        assert!(agent.shown && !agent.worktree);
+        // Its commit, not a worktree, ends the branch in the graph.
+        let (_, tip) = node(&graph, "agent");
+        assert_ne!(tip.kind, NodeKind::Uncommitted);
+
+        // Removing the worktree lets the branch go.
+        crate::remove_worktree(&fixture.path(), &folder, true, Some(("agent", false))).unwrap();
+        let graph = fixture.graph();
+        assert!(graph.branches.iter().all(|b| b.name != "agent"));
     }
 
     #[test]

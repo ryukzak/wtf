@@ -577,16 +577,27 @@ impl RepoView {
             }
             Command::Delete => {
                 if let Some(name) = name {
-                    let question = format!("Delete branch {name}?");
-                    let detail = "git refuses to delete a branch that is not merged.";
-                    self.confirm(
-                        question,
-                        detail,
-                        "Delete",
-                        popups::delete_branch(&repo, &name),
-                        window,
-                        cx,
-                    );
+                    let (question, detail, command) = match self.lost_worktree(&name) {
+                        Some(path) => (
+                            format!("Delete branch {name} and its worktree?"),
+                            format!(
+                                "Its worktree's folder, {path}, is gone, but git keeps the \
+                                 branch for it until the worktree is removed too. git \
+                                 refuses to delete a branch that is not merged."
+                            ),
+                            popups::forget_worktree_then(
+                                &repo,
+                                path,
+                                popups::delete_branch(&repo, &name),
+                            ),
+                        ),
+                        None => (
+                            format!("Delete branch {name}?"),
+                            "git refuses to delete a branch that is not merged.".to_string(),
+                            popups::delete_branch(&repo, &name),
+                        ),
+                    };
+                    self.confirm(question, &detail, "Delete", command, window, cx);
                 }
             }
             Command::NewWorktree => match &target {
@@ -675,15 +686,28 @@ impl RepoView {
             }
             Command::DeleteWithCommits => {
                 if let Some(name) = name {
-                    self.confirm(
-                        format!("Delete branch {name} and its commits?"),
-                        "Nothing else grows from it and the main branch has not merged it; \
-                         its commits are lost unless they were pushed.",
-                        "Delete",
-                        popups::delete_branch_with_commits(&repo, &name),
-                        window,
-                        cx,
-                    );
+                    let detail = "Nothing else grows from it and the main branch has not \
+                                  merged it; its commits are lost unless they were pushed.";
+                    let (question, detail, command) = match self.lost_worktree(&name) {
+                        Some(path) => (
+                            format!("Delete branch {name}, its commits and its worktree?"),
+                            format!(
+                                "{detail} Its worktree's folder, {path}, is gone; the \
+                                 worktree is removed with it."
+                            ),
+                            popups::forget_worktree_then(
+                                &repo,
+                                path,
+                                popups::delete_branch_with_commits(&repo, &name),
+                            ),
+                        ),
+                        None => (
+                            format!("Delete branch {name} and its commits?"),
+                            detail.to_string(),
+                            popups::delete_branch_with_commits(&repo, &name),
+                        ),
+                    };
+                    self.confirm(question, &detail, "Delete", command, window, cx);
                 }
             }
             Command::DeleteTag => {
@@ -1682,7 +1706,8 @@ impl RepoView {
         let status_of = |name: &str| {
             let branch = self.graph.branches.iter().find(|b| b.name == name);
             let has = |reason: &str| branch.is_some_and(|b| b.stale.iter().any(|r| r == reason));
-            match (branch, has("merged"), has("remote gone")) {
+            let gone = has("remote gone") || has("worktree gone");
+            match (branch, has("merged"), gone) {
                 (_, true, _) => PruneStatus::Merged,
                 // A branch that is no more is as gone as its remote one.
                 (None, _, _) | (_, _, true) => PruneStatus::Gone,
@@ -1700,7 +1725,9 @@ impl RepoView {
             .map(|branch| {
                 let status = status_of(&branch.name);
                 PruneItem {
-                    kind: match self.prune_worktree(&branch.name).is_some() {
+                    kind: match self.prune_worktree(&branch.name).is_some()
+                        || branch.lost_worktree.is_some()
+                    {
                         true => PruneKind::Worktree,
                         false => PruneKind::Branch,
                     },
@@ -1780,6 +1807,17 @@ impl RepoView {
         })
     }
 
+    /// The folder, now gone, of a worktree git still holds a branch the
+    /// prune dialog offers for: removed with the branch, as git asks.
+    pub(super) fn lost_worktree(&self, name: &str) -> Option<&str> {
+        self.graph
+            .branches
+            .iter()
+            .find(|branch| branch.name == name && !branch.remote)?
+            .lost_worktree
+            .as_deref()
+    }
+
     /// Whether the branch is checked out in the repository's own folder,
     /// which git cannot remove.
     fn in_main_worktree(&self, name: &str) -> bool {
@@ -1832,10 +1870,20 @@ impl RepoView {
                         force: wtf_core::force_removal_safe(path),
                         branch: Some((name.clone(), merged)),
                     }),
-                    _ => Step::Branch {
-                        repo: repo.clone(),
-                        name: name.clone(),
-                        merged,
+                    // Its folder gone, git only forgets the worktree: nothing
+                    // is lost by forcing it.
+                    _ => match &branch.lost_worktree {
+                        Some(path) => Step::Worktree(RemovalJob {
+                            repo: repo.clone(),
+                            path: path.clone(),
+                            force: true,
+                            branch: Some((name.clone(), merged)),
+                        }),
+                        None => Step::Branch {
+                            repo: repo.clone(),
+                            name: name.clone(),
+                            merged,
+                        },
                     },
                 })
             })
@@ -1988,7 +2036,15 @@ impl RepoView {
                             note,
                         )
                     }
-                    None => (name.clone(), None, note),
+                    // A worktree whose folder is gone: its folder's name,
+                    // and its note says it is gone.
+                    None => match self
+                        .lost_worktree(name)
+                        .filter(|_| kind == PruneKind::Worktree)
+                    {
+                        Some(path) => (folder(path).to_string(), Some(name.clone()), note),
+                        None => (name.clone(), None, note),
+                    },
                 }
             }
         };
