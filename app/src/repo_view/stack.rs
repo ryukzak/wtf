@@ -294,9 +294,15 @@ impl RepoView {
             })
     }
 
-    /// Shows file `path` as it reads, or as written.
+    /// Shows file `path` as it reads, or as written; a folded file opens,
+    /// to show it so.
     pub(super) fn set_preview(&mut self, path: &str, on: bool, cx: &mut Context<Self>) {
         self.previewed.insert(path.to_string(), on);
+        let listed = self.files.iter().any(|file| file.path() == path);
+        if listed && self.is_folded(path) {
+            self.set_folded(path.to_string(), false);
+            return self.after_fold(cx);
+        }
         self.restack();
         cx.notify();
     }
