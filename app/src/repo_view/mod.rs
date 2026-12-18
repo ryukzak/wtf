@@ -71,6 +71,9 @@ const BACKGROUND_REFRESH: Duration = Duration::from_secs(10);
 /// A refresh waits at least this many times as long as the last one took,
 /// so a large repository never keeps git busy all the time.
 const REFRESH_SHARE: u32 = 3;
+/// How old a graph unchanged in git gets before it is built again anyway,
+/// for its ages and time windows.
+const REBUILD_AFTER: Duration = Duration::from_secs(60);
 /// How long a stash asked for in the terminal is waited for.
 const STASH_WAIT: Duration = Duration::from_secs(120);
 /// How often every tab, shown or not, looks for work under way in it.
@@ -145,6 +148,15 @@ actions!(
         SaveGraphImage,
     ]
 );
+
+/// What the graph is built from: the repository's git state, its
+/// worktrees' changes, and what attention and the view ask of it.
+#[derive(PartialEq)]
+struct RefreshKey {
+    state: u64,
+    activity: u64,
+    settings: (Attention, bool, usize, Option<String>),
+}
 
 /// What a file's history was read for.
 #[derive(Clone, PartialEq)]
@@ -1155,6 +1167,13 @@ impl RepoView {
         self.activity_task = Some(cx.spawn(async move |this, cx| {
             let mut last = None;
             loop {
+                // What changes in the tab shown is seen there: nothing to
+                // look for, and the next look away starts afresh.
+                if this.update(cx, |this, _| this.seen()).unwrap_or(false) {
+                    last = None;
+                    cx.background_executor().timer(ACTIVITY_POLL).await;
+                    continue;
+                }
                 let repo = path.clone();
                 let now = cx
                     .background_executor()
@@ -1277,6 +1296,9 @@ impl RepoView {
             return;
         };
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            // What the graph was last built from, and when: unchanged, the
+            // graph is not built again until it is a while old.
+            let mut built: Option<(RefreshKey, std::time::Instant)> = None;
             loop {
                 let settings = this.update(cx, |this, _| {
                     (
@@ -1289,8 +1311,40 @@ impl RepoView {
                 let Ok((attention, combine, history, command_path)) = settings else {
                     break;
                 };
-                let path = path.clone();
                 let started = std::time::Instant::now();
+                let key = {
+                    let path = path.clone();
+                    let settings = (attention.clone(), combine, history, command_path.clone());
+                    cx.background_executor()
+                        .spawn(async move {
+                            RefreshKey {
+                                state: wtf_core::state_stamp(&path),
+                                activity: wtf_core::activity(&path),
+                                settings,
+                            }
+                        })
+                        .await
+                };
+                let unchanged = built
+                    .as_ref()
+                    .is_some_and(|(last, at)| *last == key && at.elapsed() < REBUILD_AFTER);
+                if unchanged {
+                    let interval = this.update(cx, |this, cx| {
+                        this.fetch_when_due(cx);
+                        this.sync_log(cx);
+                        this.refresh_interval()
+                    });
+                    let Ok(Some(interval)) = interval else {
+                        break;
+                    };
+                    let took = started.elapsed();
+                    cx.background_executor()
+                        .timer(interval.max(took * REFRESH_SHARE))
+                        .await;
+                    continue;
+                }
+                built = Some((key, std::time::Instant::now()));
+                let path = path.clone();
                 let (result, submodules) = cx
                     .background_executor()
                     .spawn(async move {

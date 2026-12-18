@@ -30,6 +30,85 @@ pub fn run<S: AsRef<OsStr>>(dir: &str, args: &[S]) -> Result<String, CoreError> 
     run_with_env(dir, args, None, &[])
 }
 
+/// A fingerprint of a repository's git state, read from the files git
+/// writes: every worktree's HEAD and index, the refs, packed refs, the
+/// stash, fetches and operations under way. It changes with a commit, a
+/// checkout, staging, a fetch or a new worktree, but not with an edit to
+/// a file in a worktree; it starts no process and takes no time.
+pub fn state_stamp(repo_path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let Some(common) = common_dir(Path::new(repo_path)).and_then(|dir| dir.canonicalize().ok())
+    else {
+        return 0;
+    };
+    let mut dirs = vec![common.clone()];
+    if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+        let mut worktrees: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        worktrees.sort();
+        dirs.extend(worktrees);
+    }
+    let stamp = |path: &Path, hasher: &mut std::collections::hash_map::DefaultHasher| {
+        let meta = fs::symlink_metadata(path).ok();
+        path.hash(hasher);
+        meta.as_ref().map(|meta| meta.len()).hash(hasher);
+        meta.and_then(|meta| meta.modified().ok()).hash(hasher);
+    };
+    for dir in &dirs {
+        for name in [
+            "HEAD",
+            "index",
+            "ORIG_HEAD",
+            "FETCH_HEAD",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "logs/HEAD",
+            "gitdir",
+        ] {
+            stamp(&dir.join(name), &mut hasher);
+        }
+    }
+    for name in ["packed-refs", "config", "worktrees"] {
+        stamp(&common.join(name), &mut hasher);
+    }
+    // Loose refs: a folder's time changes as refs come and go in it, a
+    // file's as its ref moves.
+    let mut stack = vec![common.join("refs")];
+    while let Some(dir) = stack.pop() {
+        stamp(&dir, &mut hasher);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => stack.push(entry.path()),
+                _ => stamp(&entry.path(), &mut hasher),
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// The folder a repository's worktrees share, from the `.git` of `dir`: the
+/// folder itself, or a worktree's `gitdir:` file and its `commondir`.
+fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let git_dir = dir.join(text.strip_prefix("gitdir:")?.trim());
+    match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => Some(git_dir.join(common.trim())),
+        Err(_) => Some(git_dir),
+    }
+}
+
 /// A fingerprint of a repository's work under way: each worktree's HEAD,
 /// its changed files, and when they were last written. It changes with an
 /// edit, a commit or a checkout in any worktree. Run often for tabs not
@@ -1107,6 +1186,44 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap()
+    }
+
+    #[test]
+    fn the_state_stamp_follows_git_but_not_edits() {
+        use crate::test_repo::git_in;
+        let repo = TestRepo::new("main");
+        std::fs::write(repo.join("a"), "1").unwrap();
+        repo.git(&["add", "a"]);
+        repo.git(&["commit", "-qm", "a"]);
+        let path = repo.path();
+        let worktree = repo.join("wt");
+        let wt = worktree.to_str().unwrap();
+        let steps: [(&str, &dyn Fn()); 6] = [
+            ("staging", &|| repo.git(&["add", "a"]).clear()),
+            ("a commit", &|| repo.git(&["commit", "-qm", "b"]).clear()),
+            ("a new branch", &|| repo.git(&["branch", "side"]).clear()),
+            ("a new worktree", &|| {
+                repo.git(&["worktree", "add", "-q", wt, "side"]).clear()
+            }),
+            ("staging in a worktree", &|| {
+                std::fs::write(worktree.join("b"), "1").unwrap();
+                git_in(&worktree, &["add", "b"], &[]).clear()
+            }),
+            ("a commit in a worktree", &|| {
+                git_in(&worktree, &["commit", "-qm", "c"], &[]).clear()
+            }),
+        ];
+        let mut last = state_stamp(path);
+        std::fs::write(repo.join("a"), "2").unwrap();
+        assert_eq!(state_stamp(path), last, "an edit changes the stamp");
+        for (what, step) in steps {
+            step();
+            let now = state_stamp(path);
+            assert_ne!(now, last, "{what} leaves the stamp as it was");
+            last = now;
+        }
+        // From the worktree, the stamp is the repository's.
+        assert_eq!(state_stamp(wt), last);
     }
 
     #[test]
