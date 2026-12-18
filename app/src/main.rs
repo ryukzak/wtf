@@ -22,6 +22,7 @@ mod terminal_view;
 mod text_field;
 mod theme;
 mod tools;
+mod window_image;
 mod workspace;
 
 use gpui::{App, Application, KeyBinding};

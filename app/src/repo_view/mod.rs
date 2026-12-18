@@ -142,6 +142,7 @@ actions!(
         ToggleSnapshot,
         Minimize,
         Zoom,
+        SaveGraphImage,
     ]
 );
 
@@ -3920,6 +3921,11 @@ impl Render for RepoView {
                 }
             }))
             .on_action(cx.listener(|this, _: &UndoRewrite, _, cx| this.undo_last(cx)))
+            .on_action(
+                cx.listener(|this, _: &SaveGraphImage, window, cx| {
+                    this.save_graph_image(window, cx)
+                }),
+            )
             // Stashes the changes of the worktree commands run in.
             .on_action(cx.listener(|this, _: &StashChanges, window, cx| {
                 if let Some(path) = this.command_path() {

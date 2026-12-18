@@ -63,6 +63,34 @@ pub(super) struct GraphBand {
 }
 
 impl RepoView {
+    /// Saves the graph, as the band shows it now, to a PNG the user names.
+    pub(super) fn save_graph_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.band.scroll.bounds();
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return;
+        }
+        // The picture is taken now, before the save panel covers anything.
+        let png = crate::window_image::png(window, bounds);
+        let name = crate::window_image::file_name(self.repo_path.as_deref());
+        let path = cx.prompt_for_new_path(&crate::window_image::default_dir(), Some(&name));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            let result = png.and_then(|png| {
+                std::fs::write(&path, png).map_err(|error| format!("{}: {error}", path.display()))
+            });
+            if let Err(error) = result {
+                cx.update(|window, cx| {
+                    let title = "Cannot save the graph image";
+                    drop(window.prompt(PromptLevel::Critical, title, Some(&error), &["OK"], cx));
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Whether the graph shows the First and Latest buttons.
     pub(super) fn graph_away_now(&self) -> (bool, bool) {
         let full_width = self.band.width.get() + 2. * graph_view::MARGIN;

@@ -8,9 +8,9 @@ use crate::workspace::{
 
 use crate::repo_view::{
     CommandPalette, CreateBranch, Fetch, Find, FindNext, FindPrevious, GoTo, ManageRemotes,
-    Minimize, OpenRepository, OpenWorktreeWith, Prune, PruneRemotes, StashChanges, StructuralDiff,
-    TextDiff, ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands, ToggleSidePanel,
-    ToggleSnapshot, UndoRewrite, UpdateSubmodules, Zoom,
+    Minimize, OpenRepository, OpenWorktreeWith, Prune, PruneRemotes, SaveGraphImage, StashChanges,
+    StructuralDiff, TextDiff, ToggleCombineCommits, ToggleConsole, ToggleRefreshCommands,
+    ToggleSidePanel, ToggleSnapshot, UndoRewrite, UpdateSubmodules, Zoom,
 };
 
 actions!(
@@ -284,6 +284,8 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
                     name: "Open Recent".into(),
                     items: recent,
                 }),
+                MenuItem::separator(),
+                MenuItem::action("Save Graph Image…", SaveGraphImage),
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
