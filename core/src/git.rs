@@ -94,6 +94,44 @@ pub fn state_stamp(repo_path: &str) -> u64 {
     hasher.finish()
 }
 
+/// The folders to watch for a repository's changes: the `.git` its
+/// worktrees share, which holds the main worktree's state, and every
+/// worktree's folder, the main one first. Read from files, as git keeps
+/// them, without running git.
+pub fn watched_folders(repo_path: &str) -> Vec<PathBuf> {
+    let Some(common) = common_dir(Path::new(repo_path)).and_then(|dir| dir.canonicalize().ok())
+    else {
+        return vec![PathBuf::from(repo_path)];
+    };
+    let mut folders = Vec::new();
+    // A bare repository has no main worktree.
+    if common.file_name() == Some(OsStr::new(".git"))
+        && let Some(main) = common.parent()
+    {
+        folders.push(main.to_path_buf());
+    } else {
+        folders.push(common.clone());
+    }
+    if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+        let mut linked: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| fs::read_to_string(entry.path().join("gitdir")).ok())
+            .filter_map(|gitdir| Path::new(gitdir.trim()).parent().map(Path::to_path_buf))
+            .filter(|folder| folder.is_dir())
+            .filter_map(|folder| folder.canonicalize().ok())
+            .filter(|folder| !folders.iter().any(|watched| folder.starts_with(watched)))
+            .collect();
+        linked.sort();
+        folders.extend(linked);
+    }
+    // The shared `.git` sits in the main worktree, watched with it, unless
+    // the repository is bare.
+    if !folders.iter().any(|folder| common.starts_with(folder)) {
+        folders.push(common);
+    }
+    folders
+}
+
 /// The folder a repository's worktrees share, from the `.git` of `dir`: the
 /// folder itself, or a worktree's `gitdir:` file and its `commondir`.
 fn common_dir(dir: &Path) -> Option<PathBuf> {
@@ -1224,6 +1262,23 @@ mod tests {
         }
         // From the worktree, the stamp is the repository's.
         assert_eq!(state_stamp(wt), last);
+        // Watched: the main worktree, with its `.git` and the worktree
+        // inside it; one elsewhere, besides.
+        let main = Path::new(path).canonicalize().unwrap();
+        assert_eq!(watched_folders(path), std::slice::from_ref(&main));
+        let elsewhere = tempfile::tempdir().unwrap();
+        let away = elsewhere.path().join("away");
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            away.to_str().unwrap(),
+            "-b",
+            "away",
+        ]);
+        let away = away.canonicalize().unwrap();
+        assert_eq!(watched_folders(path), [main.clone(), away.clone()]);
+        assert_eq!(watched_folders(wt), [main, away]);
     }
 
     #[test]
