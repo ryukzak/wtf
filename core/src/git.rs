@@ -55,7 +55,17 @@ pub fn activity(repo_path: &str) -> u64 {
         .lines()
         .filter_map(|line| line.strip_prefix("worktree "))
     {
-        let Some(status) = quiet(path, &["status", "--porcelain", "-z", "--no-renames"]) else {
+        // Edits inside submodules are left out: each would cost a git of
+        // its own, every few seconds. A submodule moved to another commit
+        // still shows.
+        let args = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+        ];
+        let Some(status) = quiet(path, &args) else {
             continue;
         };
         status.hash(&mut hasher);
