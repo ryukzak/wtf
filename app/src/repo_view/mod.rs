@@ -78,6 +78,11 @@ const REBUILD_AFTER: Duration = Duration::from_secs(60);
 const STASH_WAIT: Duration = Duration::from_secs(120);
 /// How often every tab, shown or not, looks for work under way in it.
 const ACTIVITY_POLL: Duration = Duration::from_secs(5);
+/// How far apart a tab not shown looks at its worktrees' changes, at
+/// most, after a long while with none.
+const ACTIVITY_MAX_WAIT: Duration = Duration::from_secs(60);
+/// The same for the tab shown: an edit shows within this.
+const STATUS_MAX_WAIT: Duration = Duration::from_secs(10);
 /// How long after the last change a tab still shows work under way.
 const ACTIVITY_SPAN: Duration = Duration::from_secs(180);
 /// The most of the window's height the graph takes by itself; dragged, it
@@ -148,6 +153,56 @@ actions!(
         SaveGraphImage,
     ]
 );
+
+/// Looks at worktrees' changes with `git status` less often while nothing
+/// changes, from `min` apart up to `max`; the git state, read from files
+/// for nothing, is looked at every time, and a change in it looks again
+/// at once and starts over from `min`.
+struct Backoff {
+    min: Duration,
+    max: Duration,
+    wait: Duration,
+    /// The git state and the changes as last looked at, and when.
+    stamp: Option<u64>,
+    activity: Option<u64>,
+    at: Option<std::time::Instant>,
+}
+
+impl Backoff {
+    fn new(min: Duration, max: Duration) -> Self {
+        Self {
+            min,
+            max,
+            wait: min,
+            stamp: None,
+            activity: None,
+            at: None,
+        }
+    }
+
+    /// Forgets what was seen: the next look is a full one.
+    fn reset(&mut self) {
+        *self = Self::new(self.min, self.max);
+    }
+
+    /// Whether the changes are to be looked at again, given the git state.
+    fn due(&self, stamp: u64) -> bool {
+        self.stamp != Some(stamp) || self.at.is_none_or(|at| at.elapsed() >= self.wait)
+    }
+
+    /// Notes a full look; whether the changes moved since the last one.
+    fn record(&mut self, stamp: u64, activity: u64) -> bool {
+        let changed = self.activity.is_some_and(|last| last != activity);
+        let moved = changed || self.stamp.is_some_and(|last| last != stamp);
+        self.wait = match moved {
+            true => self.min,
+            false => (self.wait * 2).min(self.max),
+        };
+        (self.stamp, self.activity, self.at) =
+            (Some(stamp), Some(activity), Some(std::time::Instant::now()));
+        changed
+    }
+}
 
 /// What the graph is built from: the repository's git state, its
 /// worktrees' changes, and what attention and the view ask of it.
@@ -1165,22 +1220,29 @@ impl RepoView {
     fn watch_activity(&mut self, path: String, cx: &mut Context<Self>) {
         self.changed_at = None;
         self.activity_task = Some(cx.spawn(async move |this, cx| {
-            let mut last = None;
+            let mut seen = Backoff::new(ACTIVITY_POLL, ACTIVITY_MAX_WAIT);
             loop {
                 // What changes in the tab shown is seen there: nothing to
                 // look for, and the next look away starts afresh.
                 if this.update(cx, |this, _| this.seen()).unwrap_or(false) {
-                    last = None;
+                    seen.reset();
                     cx.background_executor().timer(ACTIVITY_POLL).await;
                     continue;
                 }
                 let repo = path.clone();
-                let now = cx
+                let stamp = cx
                     .background_executor()
-                    .spawn(async move { wtf_core::activity(&repo) })
+                    .spawn(async move { wtf_core::state_stamp(&repo) })
                     .await;
-                let changed = last.is_some_and(|last| last != now);
-                last = Some(now);
+                let mut changed = false;
+                if seen.due(stamp) {
+                    let repo = path.clone();
+                    let now = cx
+                        .background_executor()
+                        .spawn(async move { wtf_core::activity(&repo) })
+                        .await;
+                    changed = seen.record(stamp, now);
+                }
                 let alive = this.update(cx, |this, cx| {
                     let was = this.changing();
                     if changed && !this.seen() {
@@ -1299,6 +1361,7 @@ impl RepoView {
             // What the graph was last built from, and when: unchanged, the
             // graph is not built again until it is a while old.
             let mut built: Option<(RefreshKey, std::time::Instant)> = None;
+            let mut changes = Backoff::new(REFRESH, STATUS_MAX_WAIT);
             loop {
                 let settings = this.update(cx, |this, _| {
                     (
@@ -1313,17 +1376,24 @@ impl RepoView {
                 };
                 let started = std::time::Instant::now();
                 let key = {
-                    let path = path.clone();
-                    let settings = (attention.clone(), combine, history, command_path.clone());
-                    cx.background_executor()
-                        .spawn(async move {
-                            RefreshKey {
-                                state: wtf_core::state_stamp(&path),
-                                activity: wtf_core::activity(&path),
-                                settings,
-                            }
-                        })
-                        .await
+                    let repo = path.clone();
+                    let state = cx
+                        .background_executor()
+                        .spawn(async move { wtf_core::state_stamp(&repo) })
+                        .await;
+                    if changes.due(state) {
+                        let repo = path.clone();
+                        let activity = cx
+                            .background_executor()
+                            .spawn(async move { wtf_core::activity(&repo) })
+                            .await;
+                        changes.record(state, activity);
+                    }
+                    RefreshKey {
+                        state,
+                        activity: changes.activity.unwrap_or_default(),
+                        settings: (attention.clone(), combine, history, command_path.clone()),
+                    }
                 };
                 let unchanged = built
                     .as_ref()
@@ -5515,6 +5585,26 @@ mod tests {
 
     use super::stack::stack_items;
     use super::*;
+
+    #[test]
+    fn status_checks_spread_out_while_nothing_changes() {
+        let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(60));
+        assert!(backoff.due(1), "the first look is due");
+        assert!(!backoff.record(1, 10), "the first look is no change");
+        let waits: Vec<u64> = (0..6)
+            .map(|_| {
+                backoff.record(1, 10);
+                backoff.wait.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [20, 40, 60, 60, 60, 60]);
+        assert!(!backoff.due(1), "not due again so soon");
+        assert!(backoff.due(2), "a change in git is due at once");
+        assert!(backoff.record(1, 11), "changes in the worktrees count");
+        assert_eq!(backoff.wait.as_secs(), 5);
+        backoff.record(2, 11);
+        assert_eq!(backoff.wait.as_secs(), 5, "a change in git starts over");
+    }
 
     #[test]
     fn snapshot_lines_wrap_at_spaces_into_rows_of_their_bytes() {
