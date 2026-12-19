@@ -147,6 +147,24 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether git ignores `name` in the worktree at `root`; a folder's name
+/// ends in `/`. Asked of every path the file watcher reports, it is not
+/// logged: its "no" is an exit of 1, not a failure.
+pub fn is_ignored(root: &Path, name: &OsStr) -> bool {
+    use std::process::Stdio;
+    // Exit 0: ignored; 1: not; anything else: not, so the change counts.
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-q", "--"])
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// A fingerprint of a repository's work under way: each worktree's HEAD,
 /// its changed files, and when they were last written. It changes with an
 /// edit, a commit or a checkout in any worktree. Run often for tabs not
