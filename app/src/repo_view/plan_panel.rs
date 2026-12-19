@@ -888,7 +888,7 @@ impl RepoView {
 
     fn start_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plan_focus.focus(window);
-        self.caret_on = true;
+        self.overlays.caret_on = true;
         self.blink(cx);
         cx.notify();
     }
@@ -943,8 +943,8 @@ impl RepoView {
                 view.plan.steps[step].edits.insert(path, Some(text));
             }
         }
-        self.caret_on = true;
-        self.blink_task = None;
+        self.overlays.caret_on = true;
+        self.overlays.blink_task = None;
         self.blink(cx);
         self.work_out_soon(cx);
         cx.stop_propagation();
@@ -984,7 +984,7 @@ impl RepoView {
             "plan-editor-text",
             "",
             focused,
-            self.caret_on,
+            self.overlays.caret_on,
             styles,
             &self.plan_focus,
             theme,

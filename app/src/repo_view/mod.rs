@@ -43,6 +43,7 @@ mod overlays;
 mod plan_panel;
 mod previews;
 mod search;
+mod snapshot;
 mod stack;
 mod staging;
 mod sync_strip;
@@ -50,6 +51,8 @@ mod text_select;
 mod time;
 mod trees;
 mod widgets;
+
+use snapshot::{Snapshot, SnapshotRow};
 
 use attention_panel::*;
 use header::*;
@@ -162,65 +165,6 @@ struct RefreshKey {
     settings: (Attention, bool, usize, Option<String>),
 }
 
-/// What a file's history was read for.
-#[derive(Clone, PartialEq)]
-struct HistoryKey {
-    /// The folder git runs in: the repository, or the worktree shown.
-    dir: String,
-    /// The newest commit of the line the history is read along.
-    tip: String,
-    /// The state shown.
-    at: String,
-    file: String,
-}
-
-/// The repository as it is after the selection, shown in Snapshot mode:
-/// every file, and the one open.
-#[derive(Default)]
-struct Snapshot {
-    /// The state listed, its files, sorted, and a state being listed.
-    revision: Option<Revision>,
-    files: Vec<String>,
-    /// Which of them are submodules.
-    submodules: HashSet<String>,
-    loading: Option<Revision>,
-    /// The file open, and its text as last read: at which state, and
-    /// whether it is there.
-    path: Option<String>,
-    text: Option<(Revision, String, Result<String, String>)>,
-    text_loading: Option<(Revision, String)>,
-    /// A worktree's files changed on disk: read them again.
-    stale: bool,
-    /// What the search field holds; the lines of text it found, for which
-    /// query and state, and the query and state searched now.
-    search: crate::text_field::Field,
-    found: Option<(String, Revision, Vec<wtf_core::Found>)>,
-    searching: Option<(String, Revision)>,
-    /// A line found and opened: shown marked, scrolled to once read.
-    found_line: Option<(String, u32)>,
-    only_changed: bool,
-    /// Folders open in the tree: by a click, or on the way to a file opened.
-    /// Only a click closes one.
-    open_folders: HashSet<String>,
-    /// The commits that changed the open file along the selected line, newest
-    /// first, for what they were read (folder, line tip, state, file), and
-    /// which of them the shown state stands at.
-    history: Option<(HistoryKey, Vec<String>, Option<usize>)>,
-    history_loading: Option<HistoryKey>,
-    /// A commit stepped to that the graph does not reach yet.
-    pending: Option<String>,
-    /// The commits the header last showed, kept while the next ones load.
-    header: RefCell<Vec<Commit>>,
-    /// The change marks and tints last shown, kept while the next ones load.
-    marks: RefCell<HashMap<String, String>>,
-    tints: RefCell<Option<(String, Rc<HashSet<u32>>)>>,
-    /// Code colors of the open text, for the appearance they were made for.
-    colors: RefCell<Option<(bool, Rc<syntax::Colors>)>>,
-    /// The open text's lines as drawn, those too long cut: made once a
-    /// text is read, not every frame.
-    lines: RefCell<Option<Rc<Vec<String>>>>,
-}
-
 /// The diff pane: how it shows diffs, and the open file's diff when files
 /// show one at a time.
 struct DiffPane {
@@ -272,30 +216,6 @@ impl Default for DiffPane {
     }
 }
 
-/// The Snapshot's reads under way.
-#[derive(Default)]
-struct SnapshotTasks {
-    /// Its files.
-    files: Option<Task<()>>,
-    /// The open file's text.
-    text: Option<Task<()>>,
-    /// The commits that changed the open file.
-    history: Option<Task<()>>,
-    /// The lines of text a search finds.
-    search: Option<Task<()>>,
-}
-
-/// The Snapshot's file tree as drawn: its files, its folders with whether
-/// a file in each changed, the folders closed, and its rows.
-#[derive(Default)]
-struct SnapshotTree {
-    entries: Vec<ChangedFile>,
-    folders: HashMap<String, bool>,
-    closed: HashSet<String>,
-    rows: Vec<TreeRow>,
-}
-
-/// A row of the file list.
 #[derive(Debug, PartialEq)]
 enum TreeRow {
     /// Unstaged or staged files, with how many.
@@ -580,54 +500,18 @@ pub struct RepoView {
     menus_for: Option<MenuState>,
     worktree_names: WorktreeNames,
     worktree_order: WorktreeOrder,
-    context_menu: Option<(Target, Point<Pixels>)>,
-    /// The context menu's folded run open beside it.
-    context_submenu: Option<usize>,
-    prompt: Option<Prompt>,
-    prompt_focus: FocusHandle,
-    /// A worktree removal that would lose work, asking first.
-    force_removal: Option<overlays::ForceRemoval>,
+    /// The menus and dialogs over the window, and their focus.
+    overlays: overlays::Overlays,
     /// Worktrees being removed, in the background.
     removals: Vec<overlays::Removal>,
-    force_focus: FocusHandle,
-    /// The prompt's caret shows; it blinks while the prompt is open.
-    caret_on: bool,
-    blink_task: Option<Task<()>>,
-    prune: overlays::Prune,
-    goto: Option<Goto>,
-    /// The Stash picker, open on a worktree: its path and the highlighted
-    /// row, the first one running the stash.
-    stash_picker: Option<(String, usize)>,
-    /// The flags the Stash picker has on, by their place in its list.
-    stash_flags: [bool; popups::STASH_FLAGS.len()],
-    stash_focus: FocusHandle,
-    goto_focus: FocusHandle,
-    /// Snapshot mode: the review shows whole files as they are after the
-    /// selection, the Files panel the whole tree.
-    snapshot_mode: bool,
+    /// Snapshot mode and all it shows.
     snapshot: Snapshot,
-    snapshot_tasks: SnapshotTasks,
-    snapshot_scroll: UniformListScrollHandle,
-    /// The Snapshot file's rows as drawn: each a line's bytes, many to a
-    /// line that wraps.
-    snapshot_rows: RefCell<Rc<Vec<SnapshotRow>>>,
-    /// How far the Snapshot file's code is scrolled sideways, and how far
-    /// it can go, while its lines run on.
-    snapshot_x: Cell<f32>,
-    snapshot_max_x: Cell<f32>,
-    /// A line to scroll the Snapshot file to once its rows are laid out:
-    /// to the top, so far into it, or to the middle.
-    snapshot_goto: Cell<Option<(usize, Option<f32>)>>,
     /// The Settings' files that wrap on Auto, as last read.
     wrap_rule: wtf_core::TextDiff,
     snapshot_search_focus: FocusHandle,
     /// Find over the review, ⌘F, and its field's focus.
     find: find::Find,
     find_focus: FocusHandle,
-    /// The commit list's, for ↑ and ↓ through it and its ⌘A.
-    commit_list_focus: FocusHandle,
-    /// Whether the commit list had the keys when the tab was left.
-    list_had_keys: bool,
     /// The last commands used to open a worktree, newest first.
     open_with: Vec<String>,
     /// Shell commands run from the palette, newest first.
@@ -646,7 +530,6 @@ pub struct RepoView {
     attention_search: crate::text_field::Field,
     attention_search_focus: FocusHandle,
     collapsed_sections: HashSet<Section>,
-    dropdown: Option<(Dropdown, Point<Pixels>)>,
     /// What shows is a branch the graph cannot draw, so a new graph keeps it.
     outside_graph: bool,
     /// The stash shown, read-only, in the staging view's sections.
@@ -733,9 +616,6 @@ pub struct RepoView {
     /// Code selected as text, to copy, and whether a drag is selecting it.
     text_selection: Option<text_select::TextSelection>,
     selecting_text: bool,
-    /// Text selected in the Snapshot file: which file, from where to where.
-    snapshot_selection: Option<(String, text_select::TextAt, text_select::TextAt)>,
-    selecting_snapshot: bool,
     /// The next changes to load keep the diff's scroll: the selection only
     /// grew under the reader.
     keep_place: bool,
@@ -755,43 +635,10 @@ pub struct RepoView {
     commit_focus: FocusHandle,
     /// A commit picked in the graph, to select once its node's commits load.
     pending_commit: Option<String>,
-    commit_list_state: gpui::ListState,
-    /// The rows the commit list was last drawn with.
-    commit_rows: RefCell<Vec<lists::LineRow>>,
-    /// The selection the commit list last scrolled to.
-    commit_list_selection: RefCell<Vec<usize>>,
-    /// The line the commit list last showed, by its top node's key: on
-    /// another, the list starts at its top again.
-    commit_list_line: RefCell<Option<String>>,
-    /// A listed commit to scroll to once the list is drawn.
-    scroll_to_commit: Cell<Option<usize>>,
-    /// The key of the node the commit list's line starts at.
-    thread: Option<String>,
-    /// Bars of the commit list folded or opened by hand, by node key.
-    folds: HashMap<String, bool>,
-    /// The bars whose summaries are wanted, top down, and whether one is
-    /// being made: they are made one at a time.
-    summary_wanted: RefCell<Vec<usize>>,
-    bar_summary_running: bool,
-    message_scroll: ScrollHandle,
-    /// A commit message being edited: the commit, the worktree whose latest
-    /// commit it is, and the text so far.
-    rewording: Option<(String, String, crate::text_field::Field)>,
-    /// Text picked in a commit's message: the commit, where the pick started
-    /// and where it ends, and whether a drag is extending it.
-    message_selection: Option<(String, usize, usize)>,
-    /// Summaries of selections of several commits, by their commits: `None`
-    /// while the model writes one.
-    summaries: HashMap<String, Option<Result<wtf_core::Summary, String>>>,
-    /// Summaries asked for again, shown until the new ones come.
-    replaced_summaries: HashMap<String, wtf_core::Summary>,
-    /// The commits' own subjects show under a summary.
-    show_subjects: bool,
-    selecting_message: bool,
-    message_focus: FocusHandle,
-    /// The commit whose hash was just copied, shown so for a moment.
-    copied: Option<String>,
-    reword_focus: FocusHandle,
+    /// The commit list beside the diff: how it was last drawn and its folds.
+    commit_list: lists::CommitList,
+    /// The commit header's messages: their selection, rewording and summaries.
+    messages: header::Messages,
     /// Paths of files folded to their headers in the all-files view.
     folded: HashSet<String>,
     /// With more files than [`MAX_STACKED_FILES`] they all start folded:
@@ -950,35 +797,14 @@ impl RepoView {
             menus_for: None,
             worktree_names: WorktreeNames::FolderAndBranch,
             worktree_order: WorktreeOrder::ForkPoint,
-            context_menu: None,
-            context_submenu: None,
-            prompt: None,
-            prompt_focus: cx.focus_handle(),
-            force_removal: None,
+            overlays: overlays::Overlays::new(cx),
             removals: Vec::new(),
-            force_focus: cx.focus_handle(),
-            caret_on: true,
-            blink_task: None,
-            goto: None,
-            stash_picker: None,
-            stash_flags: [true, false, false],
-            stash_focus: cx.focus_handle(),
-            goto_focus: cx.focus_handle(),
-            snapshot_mode: false,
             snapshot: Snapshot::default(),
-            snapshot_tasks: SnapshotTasks::default(),
-            snapshot_scroll: UniformListScrollHandle::new(),
-            snapshot_rows: RefCell::new(Rc::new(Vec::new())),
-            snapshot_x: Cell::new(0.),
-            snapshot_max_x: Cell::new(0.),
-            snapshot_goto: Cell::new(None),
             wrap_rule: wtf_core::TextDiff::default(),
             snapshot_search_focus: cx.focus_handle(),
             find: Default::default(),
             find_focus: cx.focus_handle(),
-            commit_list_focus: cx.focus_handle(),
-            list_had_keys: false,
-            prune: overlays::Prune::new(cx),
+            commit_list: lists::CommitList::new(cx),
             open_with: popups::load_recent("open-with"),
             shell_commands: popups::load_recent("commands"),
             palette_recent: popups::load_recent("palette-recent"),
@@ -989,7 +815,6 @@ impl RepoView {
             attention_search: Default::default(),
             attention_search_focus: cx.focus_handle(),
             collapsed_sections: HashSet::new(),
-            dropdown: None,
             outside_graph: false,
             stash_view: None,
             reveal_stash: false,
@@ -1033,8 +858,6 @@ impl RepoView {
             line_drag: None,
             text_selection: None,
             selecting_text: false,
-            snapshot_selection: None,
-            selecting_snapshot: false,
             keep_place: false,
             fallback: false,
             notice: None,
@@ -1044,25 +867,7 @@ impl RepoView {
             drafts: HashMap::new(),
             commit_focus: cx.focus_handle(),
             pending_commit: None,
-            commit_list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
-            commit_rows: RefCell::new(Vec::new()),
-            commit_list_selection: RefCell::new(Vec::new()),
-            commit_list_line: RefCell::new(None),
-            scroll_to_commit: Cell::new(None),
-            thread: None,
-            folds: HashMap::new(),
-            summary_wanted: RefCell::new(Vec::new()),
-            bar_summary_running: false,
-            message_scroll: ScrollHandle::new(),
-            rewording: None,
-            message_selection: None,
-            summaries: HashMap::new(),
-            replaced_summaries: HashMap::new(),
-            show_subjects: false,
-            selecting_message: false,
-            message_focus: cx.focus_handle(),
-            copied: None,
-            reword_focus: cx.focus_handle(),
+            messages: header::Messages::new(cx),
             folded: HashSet::new(),
             unfolded: HashSet::new(),
             folded_sections: [false; 2],
@@ -1238,9 +1043,9 @@ impl RepoView {
         let was_refreshing = self.active && self.window_active;
         let was_active = self.active;
         // The list keeps the keys it had when its tab or window was left.
-        let list = self.commit_list_focus.is_focused(window);
+        let list = self.commit_list.focus.is_focused(window);
         if !active {
-            self.list_had_keys = list;
+            self.commit_list.had_keys = list;
         }
         self.active = active;
         self.window_active = window.is_window_active();
@@ -1252,8 +1057,8 @@ impl RepoView {
             // The terminal goes on from here: what ran while away is not
             // printed.
             self.log_seq = wtf_core::log_seq();
-            match list || (!was_active && self.list_had_keys) {
-                true => self.commit_list_focus.focus(window),
+            match list || (!was_active && self.commit_list.had_keys) {
+                true => self.commit_list.focus.focus(window),
                 false => self.focus.focus(window),
             }
             self.menus_for = None;
@@ -2579,7 +2384,7 @@ impl RepoView {
         let is_file = !rel.is_empty() && !std::path::Path::new(&path).is_dir();
         if !is_file {
             self.pending_file = None;
-        } else if self.snapshot_mode {
+        } else if self.snapshot.mode {
             self.pending_file = None;
             self.open_found(rel, None, cx);
         } else if moved || self.files_task.is_some() {
@@ -2597,7 +2402,7 @@ impl RepoView {
     /// Opens a file in the snapshot, switching to it, as one not changed
     /// has nothing to show among the changes.
     fn open_in_tree(&mut self, path: String, cx: &mut Context<Self>) {
-        self.snapshot_mode = true;
+        self.snapshot.mode = true;
         self.side_panel = Some(SidePanel::Files);
         self.update_menus(cx);
         self.open_found(path, None, cx);
@@ -2695,7 +2500,7 @@ impl RepoView {
         self.follow_thread();
         // A snapshot keeps the last commits and files in view until the new
         // ones come, so stepping through versions does not flash.
-        if !self.snapshot_mode {
+        if !self.snapshot.mode {
             self.commits.clear();
             self.files.clear();
         }
@@ -2718,7 +2523,7 @@ impl RepoView {
             if std::mem::take(&mut previous.writing_message) {
                 (previous.suggest_task, previous.suggest_key) = (None, None);
             }
-            self.message_scroll.set_offset(point(px(0.), px(0.)));
+            self.messages.scroll.set_offset(point(px(0.), px(0.)));
             if let Some(path) = previous.worktree.clone() {
                 self.drafts.insert(path, previous);
             }
@@ -2854,7 +2659,7 @@ impl RepoView {
         };
         self.narrowed = vec![index];
         self.commit_anchor = Some(index);
-        self.scroll_to_commit.set(Some(index));
+        self.commit_list.scroll_to.set(Some(index));
         self.reload_files(cx);
     }
 
@@ -2866,7 +2671,7 @@ impl RepoView {
     }
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
-        if !self.snapshot_mode {
+        if !self.snapshot.mode {
             self.files.clear();
         }
         self.select_file(None, cx);
@@ -2908,7 +2713,7 @@ impl RepoView {
 
     fn load_files(&mut self, keep: Option<String>, cx: &mut Context<Self>) {
         // A snapshot's open file is the one whose changes load, for its tints.
-        let keep = match self.snapshot_mode {
+        let keep = match self.snapshot.mode {
             true => self.snapshot.path.clone().or(keep),
             false => keep,
         };
@@ -3170,7 +2975,7 @@ impl RepoView {
             SidePanel::Plan => None,
         });
         let console = self.console_open(cx).then_some("console");
-        let snapshot = self.snapshot_mode.then_some("snapshot");
+        let snapshot = self.snapshot.mode.then_some("snapshot");
         let structural = (self.diff_pane.mode == DiffMode::Structural).then_some("structural");
         let wrap = match self.diff_pane.wrap {
             WrapMode::Wrap => Some("wrap"),
@@ -3205,7 +3010,7 @@ impl RepoView {
                 "files" => self.side_panel = Some(SidePanel::Files),
                 "console" => self.terminal.update(cx, |terminal, _| terminal.open = true),
                 "snapshot" => {
-                    self.snapshot_mode = true;
+                    self.snapshot.mode = true;
                     self.side_panel = Some(SidePanel::Files);
                 }
                 "structural" => self.diff_pane.mode = DiffMode::Structural,
@@ -3471,7 +3276,7 @@ impl RepoView {
         if let Some(step) = self.plan_middle_view(theme, window, cx) {
             return step;
         }
-        if self.snapshot_mode {
+        if self.snapshot.mode {
             let view = self.snapshot_view(theme, window, cx);
             // The message keeps one height, four lines unless dragged, so
             // the file under it stays put from version to version.
@@ -3840,7 +3645,7 @@ impl RepoView {
                     .h_full()
                     .bg(theme.background)
                     .text_sm()
-                    .map(|panel| match self.snapshot_mode {
+                    .map(|panel| match self.snapshot.mode {
                         true => panel.child(self.snapshot_list(theme, window, cx)),
                         false => panel.child(self.file_list(cx)),
                     })
@@ -3994,7 +3799,9 @@ type DiffRange = (Option<String>, Revision);
 impl Render for RepoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // An open prompt's caret blinks, from when it opened or was typed in.
-        if (self.prompt.is_some() || self.plan_editing()) && self.blink_task.is_none() {
+        if (self.overlays.prompt.is_some() || self.plan_editing())
+            && self.overlays.blink_task.is_none()
+        {
             self.blink(cx);
         }
         let theme = Theme::for_appearance(window.appearance());
@@ -4063,7 +3870,7 @@ impl Render for RepoView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSnapshot, window, cx| {
-                let on = !this.snapshot_mode;
+                let on = !this.snapshot.mode;
                 this.set_snapshot_mode(on, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenWorktreeWith, window, cx| {
@@ -4143,13 +3950,13 @@ impl Render for RepoView {
                 let keystroke = &event.keystroke;
                 // Esc closes an open menu.
                 if keystroke.key == "escape"
-                    && (this.context_menu.is_some()
-                        || this.dropdown.is_some()
+                    && (this.overlays.context_menu.is_some()
+                        || this.overlays.dropdown.is_some()
                         || this.sync_menu.is_some()
                         || this.submodule_menu)
                 {
-                    this.context_menu = None;
-                    this.dropdown = None;
+                    this.overlays.context_menu = None;
+                    this.overlays.dropdown = None;
                     this.sync_menu = None;
                     this.submodule_menu = false;
                     cx.stop_propagation();
@@ -4158,11 +3965,11 @@ impl Render for RepoView {
                 }
                 // Text fields keep ⌘A to themselves.
                 let typing = [
-                    &this.prompt_focus,
-                    &this.goto_focus,
+                    &this.overlays.prompt_focus,
+                    &this.overlays.goto_focus,
                     &this.attention_search_focus,
-                    &this.prune.focus,
-                    &this.reword_focus,
+                    &this.overlays.prune.focus,
+                    &this.messages.reword_focus,
                 ]
                 .iter()
                 .any(|focus| focus.is_focused(window));
@@ -4175,7 +3982,7 @@ impl Render for RepoView {
                     && keystroke.modifiers.platform
                     && !keystroke.modifiers.shift
                     && !editing
-                    && ((this.snapshot_mode && this.copy_snapshot_text(cx))
+                    && ((this.snapshot.mode && this.copy_snapshot_text(cx))
                         || this.copy_selected_text(cx)
                         || this.copy_picked_lines(cx))
                 {
@@ -4191,8 +3998,8 @@ impl Render for RepoView {
                 // and ⌥↑ ⌥↓ from the graph.
                 let vertical = matches!(keystroke.key.as_str(), "up" | "down");
                 if vertical
-                    && this.context_menu.is_none()
-                    && ((this.commit_list_focus.is_focused(window) && !modifiers.modified())
+                    && this.overlays.context_menu.is_none()
+                    && ((this.commit_list.focus.is_focused(window) && !modifiers.modified())
                         || (alt && !modifiers.shift && this.focus.is_focused(window)))
                 {
                     this.step_list(keystroke.key == "down", cx);
@@ -4203,8 +4010,8 @@ impl Render for RepoView {
                 // selected branch's last commit, as a click on its label.
                 if keystroke.key == "left"
                     && !modifiers.modified()
-                    && this.context_menu.is_none()
-                    && this.commit_list_focus.is_focused(window)
+                    && this.overlays.context_menu.is_none()
+                    && this.commit_list.focus.is_focused(window)
                 {
                     this.focus.focus(window);
                     if let Some(&node) = this.selected_nodes.last() {
@@ -4222,14 +4029,14 @@ impl Render for RepoView {
                 if keystroke.key == "enter"
                     && !modifiers.modified()
                     && this.focus.is_focused(window)
-                    && this.context_menu.is_none()
+                    && this.overlays.context_menu.is_none()
                     && let Some(target) = this.selected_branch()
                 {
                     this.check_out_here(&target, cx);
                     cx.stop_propagation();
                     return;
                 }
-                if arrow && this.focus.is_focused(window) && this.context_menu.is_none() {
+                if arrow && this.focus.is_focused(window) && this.overlays.context_menu.is_none() {
                     match (
                         modifiers.modified(),
                         alt && !modifiers.shift,
@@ -4248,7 +4055,7 @@ impl Render for RepoView {
                 if modifiers.platform
                     && keystroke.key == "enter"
                     && !typing
-                    && this.context_menu.is_none()
+                    && this.overlays.context_menu.is_none()
                     && this.staging_worktree().is_some()
                 {
                     this.commit(cx);
@@ -4256,7 +4063,7 @@ impl Render for RepoView {
                     return;
                 }
                 if keystroke.modifiers.platform && keystroke.key == "a" && !typing {
-                    this.message_selection = None;
+                    this.messages.selection = None;
                     if !this.narrowed.is_empty() {
                         this.show_all_commits(cx);
                     }
@@ -4306,7 +4113,7 @@ impl Render for RepoView {
                                         .min_h_0()
                                         .child(
                                             column(self.panel_sizes.commits)
-                                                .child(self.commit_list(cx)),
+                                                .child(self.commit_list_view(cx)),
                                         )
                                         .child(self.column_handle(
                                             "commits-border",
@@ -4422,1100 +4229,14 @@ fn save_folds(repo: &str, folded: &HashSet<String>, unfolded: &HashSet<String>) 
     recent::save_repo_fields(FOLDS, repo, &fields);
 }
 
-/// The folders of a snapshot's files, each with whether a file in it changed.
-fn snapshot_folders(entries: &[ChangedFile]) -> HashMap<String, bool> {
-    let mut folders: HashMap<String, bool> = HashMap::new();
-    for entry in entries {
-        let path = entry.path();
-        let mut at = 0;
-        while let Some(slash) = path[at..].find('/') {
-            at += slash + 1;
-            let changed = folders.entry(path[..at].to_string()).or_default();
-            *changed |= !entry.status.is_empty();
-        }
-    }
-    folders
-}
-
 /// Space between the side strip's boxes, and above the first.
 const STRIP_GAP: f32 = 6.;
-
-impl RepoView {
-    /// Switches between the changes and the snapshot; a snapshot opens on
-    /// the file in view, or the first changed one.
-    fn set_snapshot_mode(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // A snapshot shows one file at a time, picked in the files panel.
-        if on && self.side_panel != Some(SidePanel::Files) {
-            self.side_panel = Some(SidePanel::Files);
-            self.update_menus(cx);
-        }
-        self.snapshot_mode = on;
-        if on && self.snapshot.path.is_none() {
-            let first = self
-                .selected_file
-                .and_then(|i| self.files.get(i))
-                .or_else(|| self.files.first())
-                .map(|file| file.path().to_string());
-            if let Some(path) = first {
-                self.open_snapshot_file(path);
-            }
-        }
-        if !on {
-            self.focus.focus(window);
-        }
-        self.update_menus(cx);
-        cx.notify();
-    }
-
-    /// The state a snapshot shows: after the commits picked in the list,
-    /// else after the selection, or a worktree's files on disk.
-    fn snapshot_revision(&self) -> Option<Revision> {
-        // A commit stepped to is shown at once, before the list narrows.
-        if let Some(id) = &self.pending_commit {
-            return Some(Revision::Commit(id.clone()));
-        }
-        commit_range(&self.commits, &self.narrowed)
-            .or_else(|| self.range.clone())
-            .map(|(_, tip)| tip)
-    }
-
-    /// Lists the snapshot's files and reads the open one, when the state
-    /// or the file changed, or a worktree's files did. What was read last
-    /// stays in view meanwhile.
-    fn sync_snapshot(&mut self, cx: &mut Context<Self>) {
-        if !self.snapshot_mode {
-            return;
-        }
-        let (Some(repo), Some(revision)) = (self.repo_path.clone(), self.snapshot_revision())
-        else {
-            return;
-        };
-        let stale = std::mem::take(&mut self.snapshot.stale);
-        self.sync_search(cx);
-        let listed = self.snapshot.revision.as_ref() == Some(&revision) && !stale;
-        if !listed && self.snapshot.loading.as_ref() != Some(&revision) {
-            self.snapshot.loading = Some(revision.clone());
-            let (repo, wanted, listing) = (repo.clone(), revision.clone(), revision.clone());
-            let load = cx.background_executor().spawn(async move {
-                let files = wtf_core::snapshot_files(&repo, &wanted);
-                (files, wtf_core::snapshot_submodules(&repo, &wanted))
-            });
-            self.snapshot_tasks.files = Some(cx.spawn(async move |this, cx| {
-                let (files, submodules) = load.await;
-                this.update(cx, |this, cx| {
-                    if this.snapshot.loading.as_ref() == Some(&listing) {
-                        this.snapshot.loading = None;
-                        this.snapshot.files = files.unwrap_or_default();
-                        this.snapshot.submodules = submodules.into_iter().collect();
-                        this.snapshot.revision = Some(listing);
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }));
-        }
-        let Some(path) = self.snapshot.path.clone() else {
-            return;
-        };
-        // A commit stepped to beyond the graph is selected once it is in.
-        if let Some(id) = self.snapshot.pending.clone()
-            && let Some(node) = self.node_of_commit(&id)
-        {
-            self.snapshot.pending = None;
-            self.select_commit(node, id, cx);
-        }
-        self.sync_history(&repo, &revision, &path, cx);
-        let wanted = (revision.clone(), path.clone());
-        let read = self
-            .snapshot
-            .text
-            .as_ref()
-            .is_some_and(|(r, p, _)| (r, p) == (&wanted.0, &wanted.1))
-            && !stale;
-        if read || self.snapshot.text_loading.as_ref() == Some(&wanted) {
-            return;
-        }
-        self.snapshot.text_loading = Some(wanted.clone());
-        let load = cx
-            .background_executor()
-            .spawn(async move { wtf_core::snapshot_file(&repo, &revision, &path) });
-        self.snapshot_tasks.text = Some(cx.spawn(async move |this, cx| {
-            let text = load.await.map_err(message);
-            this.update(cx, |this, cx| {
-                if this.snapshot.text_loading.as_ref() == Some(&wanted) {
-                    this.snapshot.text_loading = None;
-                    let (revision, path) = wanted;
-                    this.keep_reading_position(&path, &text);
-                    let found = this
-                        .snapshot
-                        .found_line
-                        .as_ref()
-                        .is_some_and(|(p, _)| *p == path);
-                    this.snapshot.text = Some((revision, path, text));
-                    this.snapshot.lines.replace(None);
-                    if found {
-                        this.scroll_to_found();
-                    }
-                    this.snapshot.colors.replace(None);
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
-    }
-
-    /// Whether the snapshot's text of `path` is of the state now selected.
-    fn snapshot_text_is_current(&self, path: &str) -> bool {
-        let revision = self.snapshot_revision();
-        self.snapshot
-            .text
-            .as_ref()
-            .is_some_and(|(r, p, _)| p == path && Some(r) == revision.as_ref())
-    }
-
-    /// The lines of `path`, as it is after the selection, that the selection
-    /// added or changed: from the diff the review loaded for it.
-    fn changed_lines(&self, path: &str) -> HashSet<u32> {
-        let index = self.files.iter().position(|file| file.path() == path);
-        let diff = match index {
-            Some(i) if self.selected_file == Some(i) && self.diff_pane.diff.is_some() => {
-                self.diff_pane.diff.as_ref()
-            }
-            Some(i) => self.stack.diffs.get(i).and_then(|diff| diff.as_ref().ok()),
-            None => None,
-        };
-        diff.into_iter()
-            .flat_map(|diff| &diff.rows)
-            .filter(|row| diff_view::is_change(row))
-            .filter_map(|row| row.right.as_ref().map(|side| side.line_number))
-            .collect()
-    }
-
-    /// Reads which commits changed the open file along the selected line,
-    /// when the file, the line or the state changed.
-    fn sync_history(
-        &mut self,
-        repo: &str,
-        revision: &Revision,
-        path: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let (dir, at) = match revision {
-            Revision::Commit(id) => (repo.to_string(), id.clone()),
-            Revision::Worktree(worktree) => (worktree.clone(), "HEAD".to_string()),
-        };
-        // Stepping through the file's own history keeps the line it was read
-        // along, so its count holds; selecting elsewhere reads it anew.
-        let kept_tip = self
-            .snapshot
-            .history
-            .as_ref()
-            .filter(|(key, history, _)| key.dir == dir && key.file == path && history.contains(&at))
-            .map(|(key, _, _)| key.tip.clone());
-        let tip = kept_tip
-            .or_else(|| self.line_tip())
-            .unwrap_or_else(|| at.clone());
-        let key = HistoryKey {
-            dir,
-            tip,
-            at,
-            file: path.to_string(),
-        };
-        let read = self
-            .snapshot
-            .history
-            .as_ref()
-            .is_some_and(|(k, _, _)| *k == key);
-        if read || self.snapshot.history_loading.as_ref() == Some(&key) {
-            return;
-        }
-        self.snapshot.history_loading = Some(key.clone());
-        let wanted = key.clone();
-        let load = cx.background_executor().spawn(async move {
-            wtf_core::file_history(&wanted.dir, &wanted.tip, &wanted.at, &wanted.file)
-        });
-        self.snapshot_tasks.history = Some(cx.spawn(async move |this, cx| {
-            let result = load.await;
-            this.update(cx, |this, cx| {
-                if this.snapshot.history_loading.as_ref() == Some(&key) {
-                    this.snapshot.history_loading = None;
-                    let (history, at) = result.unwrap_or_default();
-                    this.snapshot.history = Some((key, history, at));
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
-    }
-
-    /// The newest commit of the selected node's line: its lane followed to
-    /// its end, so later changes to the file can be stepped to.
-    fn line_tip(&self) -> Option<String> {
-        let (mut at, node) = self.single_node()?;
-        if node.kind == wtf_core::NodeKind::Uncommitted {
-            return None;
-        }
-        while let Some(next) = self.graph.nodes.iter().position(|child| {
-            child.kind != wtf_core::NodeKind::Uncommitted
-                && child.lane == node.lane
-                && child.parents.first() == Some(&at)
-        }) {
-            at = next;
-        }
-        Some(self.graph.nodes[at].commits.last()?.id.clone())
-    }
-
-    /// The graph node holding a commit.
-    fn node_of_commit(&self, id: &str) -> Option<usize> {
-        self.graph.nodes.iter().position(|node| {
-            node.kind != wtf_core::NodeKind::Uncommitted
-                && node.commits.iter().any(|commit| commit.id == id)
-        })
-    }
-
-    /// The commits the open file changed in before and after the shown
-    /// state, and which change of how many it stands at.
-    fn file_steps(&self) -> Option<(Option<String>, Option<String>, usize, usize)> {
-        let (_, history, at) = self.snapshot.history.as_ref()?;
-        // Before the file's first change: the way on is to where it is added.
-        let Some(at) = *at else {
-            return Some((None, history.last().cloned(), 0, history.len()));
-        };
-        let current = match self.snapshot_revision()? {
-            Revision::Commit(id) => Some(id),
-            Revision::Worktree(_) => None,
-        };
-        let on_change = current.as_deref() == history.get(at).map(String::as_str);
-        let older = match on_change {
-            true => history.get(at + 1),
-            false => history.get(at),
-        };
-        let newer = match current {
-            Some(_) => at.checked_sub(1).and_then(|newer| history.get(newer)),
-            None => None,
-        };
-        Some((
-            older.cloned(),
-            newer.cloned(),
-            history.len() - at,
-            history.len(),
-        ))
-    }
-
-    /// Steps to the commit the open file changed in before or after this
-    /// state: selects it, so the graph and the commit list follow.
-    fn step_file(&mut self, older: bool, cx: &mut Context<Self>) {
-        let Some((before, after, _, _)) = self.file_steps() else {
-            return;
-        };
-        let Some(id) = (if older { before } else { after }) else {
-            return;
-        };
-        match self.node_of_commit(&id) {
-            Some(node) => self.select_commit(node, id, cx),
-            // Not in the graph, as on an old merged branch it leaves out:
-            // shown on its own, as the graph cannot select it.
-            None => self.show_commit_off_graph(id, cx),
-        }
-        cx.notify();
-    }
-
-    /// Shows a commit the graph has no node for: its changes from its first
-    /// parent, its own commit listed alone.
-    fn show_commit_off_graph(&mut self, id: String, cx: &mut Context<Self>) {
-        self.set_selection(Vec::new(), cx);
-        self.range = Some((Some(format!("{id}^")), Revision::Commit(id)));
-        self.outside_graph = true;
-        self.load_commits(cx);
-        self.load_files(None, cx);
-        cx.notify();
-    }
-
-    /// The bar over a snapshot's file: its path, and buttons to the commits
-    /// it changed in before and after.
-    fn file_steps_bar(&self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let steps = self.file_steps();
-        let (older, newer) = steps
-            .as_ref()
-            .map_or((false, false), |(o, n, _, _)| (o.is_some(), n.is_some()));
-        let menu = this_path_menu(path.to_string(), cx);
-        let switch = previews::previewable(path)
-            .then(|| self.preview_switch("snapshot-preview", path, theme, cx));
-        let button = |id: &'static str, label: &'static str, on: bool, older: bool| {
-            crate::button::button(id, crate::button::Kind::Normal, theme)
-                .px(px(8.))
-                .when(!on, |button| {
-                    button
-                        .text_color(theme.secondary)
-                        .opacity(0.5)
-                        .cursor_default()
-                })
-                .when(on, |button| {
-                    button.on_click(cx.listener(move |this, _, _, cx| this.step_file(older, cx)))
-                })
-                .child(label)
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(theme.separator)
-            .text_sm()
-            .child(
-                div()
-                    .id("file-steps-path")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .on_mouse_down(MouseButton::Right, menu)
-                    .child(path.to_string()),
-            )
-            .children(switch)
-            .children(steps.as_ref().map(|(_, _, at, of)| {
-                div().text_xs().text_color(theme.secondary).child(match at {
-                    0 => "not added yet".to_string(),
-                    at => format!("change {at} of {of}"),
-                })
-            }))
-            .child(button("file-older", "◀ Older change", older, true))
-            .child(button("file-newer", "Newer change ▶", newer, false))
-            .into_any_element()
-    }
-
-    /// Before another version of the open file replaces the one shown, moves
-    /// the view so the line at its top stays there: carried through what
-    /// changed between them, so the reader keeps their place.
-    fn keep_reading_position(&self, path: &str, text: &Result<String, String>) {
-        let (Some((_, shown, Ok(old))), Ok(new)) = (&self.snapshot.text, text) else {
-            return;
-        };
-        if shown != path || old == new {
-            return;
-        }
-        let offset = self.snapshot_scroll.0.borrow().base_handle.offset();
-        let row = diff_view::row_height();
-        let scrolled = f32::from(-offset.y).max(0.);
-        let top = (scrolled / row) as usize;
-        let within = scrolled - top as f32 * row;
-        // Rows are lines, or parts of them where lines wrap.
-        let line = self
-            .snapshot_rows
-            .borrow()
-            .get(top)
-            .map_or(top, |row| row.line);
-        let carried = wtf_core::carry_line(old, new, line);
-        self.snapshot_goto.set(Some((carried, Some(within))));
-    }
-
-    /// Opens a file in the snapshot, with the folders on the way to it.
-    fn open_snapshot_file(&mut self, path: String) {
-        let mut at = 0;
-        while let Some(slash) = path[at..].find('/') {
-            at += slash + 1;
-            self.snapshot.open_folders.insert(path[..at].to_string());
-        }
-        self.snapshot.path = Some(path);
-    }
-
-    /// The selection's changes by path: how each file changed.
-    fn changed_paths(&self) -> HashMap<String, String> {
-        if self.files_task.is_some() {
-            return self.snapshot.marks.borrow().clone();
-        }
-        let marks: HashMap<String, String> = self
-            .files
-            .iter()
-            .map(|file| (file.path().to_string(), file.status.clone()))
-            .collect();
-        self.snapshot.marks.replace(marks.clone());
-        marks
-    }
-
-    /// The snapshot's files as the tree lists them, with how the
-    /// selection changed them; files it deleted are listed too.
-    fn snapshot_entries(&self) -> Vec<ChangedFile> {
-        let changed = self.changed_paths();
-        let deleted = changed
-            .iter()
-            .filter(|(_, status)| status.as_str() == "D")
-            .map(|(path, _)| path.clone());
-        // The open file stays listed, there or not, so it is never lost.
-        let open = self.snapshot.path.clone();
-        let mut paths: Vec<String> = self
-            .snapshot
-            .files
-            .iter()
-            .cloned()
-            .chain(deleted)
-            .chain(open)
-            .collect();
-        paths.sort();
-        paths.dedup();
-        paths
-            .into_iter()
-            .filter(|path| {
-                let open = self.snapshot.path.as_ref() == Some(path);
-                open || !self.snapshot.only_changed || changed.contains_key(path)
-            })
-            .map(|path| ChangedFile {
-                status: changed.get(&path).cloned().unwrap_or_default(),
-                old_path: None,
-                new_path: Some(path),
-                old_id: String::new(),
-                new_id: String::new(),
-                worktree: None,
-                submodule: false,
-            })
-            .collect()
-    }
-
-    /// Folders of the snapshot tree that are closed: those without changes,
-    /// unless opened, and those with changes the user closed.
-    /// `folders` are the tree's, from [`snapshot_folders`]: worked out once
-    /// per drawing, as they take a walk over every file.
-    fn snapshot_closed(&self, folders: &HashMap<String, bool>) -> HashSet<String> {
-        // Folders open and close by hand only, so stepping through versions
-        // leaves the tree as it is: closed at first, but for the way to the
-        // open file. A click turns one from how it starts.
-        folders
-            .keys()
-            .filter(|folder| !self.snapshot.open_folders.contains(*folder))
-            .cloned()
-            .collect()
-    }
-
-    /// The Snapshot's tree as it is drawn now: it takes a walk over every
-    /// file of the repository, so it is made once a frame.
-    fn snapshot_tree(&self) -> SnapshotTree {
-        let entries = self.snapshot_entries();
-        let folders = snapshot_folders(&entries);
-        let closed = self.snapshot_closed(&folders);
-        let rows = file_tree(&entries, None, &closed);
-        SnapshotTree {
-            entries,
-            folders,
-            closed,
-            rows,
-        }
-    }
-
-    /// Whether the snapshot lists `path`; its files are sorted.
-    fn snapshot_has(&self, path: &str) -> bool {
-        self.snapshot
-            .files
-            .binary_search_by(|file| file.as_str().cmp(path))
-            .is_ok()
-    }
-
-    /// The Files panel in Snapshot mode: a search, and the whole tree with
-    /// the selection's changes marked, or what the search found.
-    fn snapshot_list(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let focused = self.snapshot_search_focus.is_focused(window);
-        let only = self.snapshot.only_changed;
-        // While a search lists what it found, the tree is not drawn.
-        let searching = !self.snapshot.search.text().trim().is_empty();
-        let tree = Rc::new(match searching {
-            true => SnapshotTree::default(),
-            false => self.snapshot_tree(),
-        });
-        let list = uniform_list(
-            "snapshot-files",
-            tree.rows.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                let theme = Theme::for_appearance(window.appearance());
-                let SnapshotTree {
-                    entries,
-                    folders,
-                    closed,
-                    rows,
-                } = &*tree;
-                range
-                    .filter_map(|k| rows.get(k).map(|row| (k, row)))
-                    .map(|(k, row)| {
-                        let item = div()
-                            .id(("snapshot-row", k))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .w_full()
-                            .h(px(FILE_ROW_HEIGHT))
-                            .pr(px(8.))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .hover(|item| item.bg(theme.selection.opacity(0.5)));
-                        let indent = |depth: usize| px(8. + depth as f32 * 14.);
-                        match row {
-                            TreeRow::Dir { key, label, depth } => {
-                                let closed = closed.contains(key);
-                                // Something changed inside: a mark, the
-                                // folder stays as it is.
-                                let changed = folders.get(key).copied().unwrap_or(false);
-                                let key = key.clone();
-                                item.pl(indent(*depth))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        this_path_menu(key.clone(), cx),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.snapshot.open_folders.remove(&key) {
-                                            this.snapshot.open_folders.insert(key.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(panel_chevron(!closed, &theme))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_color(theme.secondary)
-                                            .child(label.clone()),
-                                    )
-                                    .when(changed, |item| {
-                                        item.child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(6.))
-                                                .rounded(px(3.))
-                                                .bg(theme.accent),
-                                        )
-                                    })
-                            }
-                            TreeRow::File { index, name, depth } => {
-                                let file = &entries[*index];
-                                let path = file.path().to_string();
-                                let open = this.snapshot.path.as_deref() == Some(path.as_str());
-                                let deleted = file.status == "D";
-                                let missing = this.snapshot.revision.is_some()
-                                    && !deleted
-                                    && !this.snapshot_has(&path);
-                                let submodule = this.snapshot.submodules.contains(&path);
-                                let open_path = path.clone();
-                                item.pl(indent(*depth))
-                                    .when(open, |item| item.bg(theme.selection))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        this_path_menu(path.clone(), cx),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_snapshot_file(path.clone());
-                                        this.snapshot_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                                        // Its changes load too, for its tints.
-                                        let index =
-                                            this.files.iter().position(|file| file.path() == path);
-                                        if index.is_some() && this.selected_file != index {
-                                            this.select_file(index, cx);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(10.))
-                                            .font_family(preferences::code_font())
-                                            .font_weight(preferences::code_weight())
-                                            .text_xs()
-                                            .text_color(theme.accent)
-                                            .child(match submodule {
-                                                true => "⊞".to_string(),
-                                                false => file.status.clone(),
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .when(file.status.is_empty(), |name| {
-                                                name.text_color(theme.secondary)
-                                            })
-                                            .when(deleted, |name| name.line_through())
-                                            .when(missing, |name| {
-                                                name.italic().text_color(theme.secondary)
-                                            })
-                                            .child(name.clone()),
-                                    )
-                                    // A submodule opens as a tab of its own.
-                                    .when(submodule, |item| {
-                                        item.child(div().flex_1()).child(
-                                            div()
-                                                .id(("snapshot-open-sub", k))
-                                                .flex_none()
-                                                .text_xs()
-                                                .text_color(theme.accent)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_submodule(&open_path, cx)
-                                                }))
-                                                .child("Open"),
-                                        )
-                                    })
-                            }
-                            TreeRow::Section(..) => item,
-                        }
-                    })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .py(px(4.));
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .p(px(6.))
-                    .border_b_1()
-                    .border_color(theme.separator)
-                    .child(
-                        div()
-                            .id("snapshot-search")
-                            .track_focus(&self.snapshot_search_focus)
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                let keystroke = &event.keystroke;
-                                match keystroke.key.as_str() {
-                                    "escape" if this.snapshot.search.text().is_empty() => {
-                                        this.focus.focus(window);
-                                    }
-                                    "escape" => this.snapshot.search.edit.set_text(""),
-                                    "enter" => {}
-                                    _ if this.snapshot.search.key(keystroke, cx) => {}
-                                    _ => return,
-                                }
-                                this.snapshot.found_line = None;
-                                this.sync_search(cx);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.snapshot_search_focus.focus(window);
-                                cx.notify();
-                            }))
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if focused {
-                                theme.accent
-                            } else {
-                                theme.separator
-                            })
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(self.snapshot.search.render(
-                                "snapshot-search-text",
-                                "Search",
-                                focused,
-                                true,
-                                Vec::new(),
-                                &self.snapshot_search_focus,
-                                theme,
-                                |this: &mut Self| Some(&mut this.snapshot.search),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("snapshot-only-changed")
-                            .flex_none()
-                            .px(px(6.))
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(theme.separator)
-                            .text_xs()
-                            .cursor_pointer()
-                            .when(only, |toggle| toggle.bg(theme.selection))
-                            .hover(|toggle| toggle.bg(theme.selection))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.snapshot.only_changed = !this.snapshot.only_changed;
-                                cx.notify();
-                            }))
-                            .child("Changed"),
-                    ),
-            )
-            .child(match searching {
-                false => list.into_any_element(),
-                true => self.search_list(cx),
-            })
-            .into_any_element()
-    }
-
-    /// The open file, whole, as it is in the snapshot; while another state
-    /// is read, the last one read stays.
-    fn snapshot_view(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(revision) = self.snapshot_revision() else {
-            return placeholder("Nothing selected", None, theme);
-        };
-        let Some(path) = self.snapshot.path.clone() else {
-            let hint = "Pick a file in the Files panel (⌘R).";
-            return placeholder("No file open", Some(hint.into()), theme);
-        };
-        let text = match &self.snapshot.text {
-            Some((_, shown, text)) if *shown == path => text,
-            _ => return placeholder("Loading…", None, theme),
-        };
-        let listed = self.snapshot.revision.as_ref() == Some(&revision);
-        let missing = listed && !self.snapshot_has(&path);
-        let text = match (text, missing) {
-            // The file stays open where it is missing: it is added later, or
-            // was deleted by here.
-            (_, true) => {
-                let not_yet = self
-                    .snapshot
-                    .history
-                    .as_ref()
-                    .is_some_and(|(_, history, at)| at.is_none() && !history.is_empty());
-                let (title, hint) = match not_yet {
-                    true => (
-                        "Doesn't exist yet",
-                        format!("{path} is added in a later commit: Newer change ▶ goes there."),
-                    ),
-                    false => (
-                        "Deleted",
-                        format!("{path} was deleted before this version."),
-                    ),
-                };
-                return placeholder(title, Some(hint), theme);
-            }
-            (Err(error), _) => return placeholder(&path, Some(error.clone()), theme),
-            (Ok(text), _) => text,
-        };
-        // A line too long to draw, as a minified file's, is cut.
-        let lines = self
-            .snapshot
-            .lines
-            .borrow_mut()
-            .get_or_insert_with(|| {
-                Rc::new(
-                    text.lines()
-                        .map(|line| wtf_core::cap_line(line).into_owned())
-                        .collect(),
-                )
-            })
-            .clone();
-        let dark = theme.background.l < 0.5;
-        let colors = {
-            let cached = self.snapshot.colors.borrow().clone();
-            match cached {
-                Some((made_dark, colors)) if made_dark == dark => colors,
-                _ => {
-                    let diff = FileDiff::new(
-                        String::new(),
-                        lines
-                            .iter()
-                            .enumerate()
-                            .map(|(i, line)| wtf_core::DiffRow {
-                                left: None,
-                                right: Some(wtf_core::DiffSide {
-                                    line_number: i as u32 + 1,
-                                    text: line.clone(),
-                                    changes: Vec::new(),
-                                }),
-                            })
-                            .collect(),
-                    );
-                    let colors = Rc::new(syntax::colors(&path, &diff, dark));
-                    self.snapshot.colors.replace(Some((dark, colors.clone())));
-                    colors
-                }
-            }
-        };
-        let foreground = theme.foreground;
-        let secondary = theme.secondary;
-        let inserted = theme.inserted;
-        // A line a search found and opened shows marked.
-        let marked = self
-            .snapshot
-            .found_line
-            .as_ref()
-            .filter(|(found, _)| *found == path)
-            .map(|(_, line)| *line);
-        let selection = theme.selection;
-        // Lines the selection added or changed, from its diff of the file,
-        // when the state shown is the selection's own.
-        let fresh = self.snapshot_text_is_current(&path)
-            && self.files_task.is_none()
-            && !self.stack.loading
-            && !self.diff_pane.loading;
-        let kept = self.snapshot.tints.borrow().clone();
-        let changed: Rc<HashSet<u32>> = match (fresh, kept) {
-            (true, _) => {
-                let lines = Rc::new(self.changed_lines(&path));
-                self.snapshot
-                    .tints
-                    .replace(Some((path.clone(), lines.clone())));
-                lines
-            }
-            (false, Some((shown, lines))) if shown == path => lines,
-            (false, _) => Rc::new(HashSet::new()),
-        };
-        let selected = self
-            .snapshot_selection
-            .as_ref()
-            .filter(|(shown, _, _)| *shown == path)
-            .map(|&(_, anchor, head)| (anchor.min(head), anchor.max(head)));
-        // Long lines wrap at the view's edge, or run on and scroll sideways.
-        let wraps = match self.diff_pane.wrap {
-            WrapMode::Wrap => true,
-            WrapMode::NoWrap => false,
-            WrapMode::Auto => self.wrap_rule.takes(&path, 0),
-        };
-        let width = f32::from(
-            self.snapshot_scroll
-                .0
-                .borrow()
-                .base_handle
-                .bounds()
-                .size
-                .width,
-        );
-        let char_width = stack::code_char_width(window).max(1.);
-        let room = (width - diff_view::gutter_width()).max(0.);
-        // JSON, previewed: a tree to fold.
-        if self.shows_preview(&path) && crate::json_view::is_json(&path) {
-            let root = crate::json_view::file_tree(text);
-            let tree = format!("snapshot:{path}");
-            return div()
-                .id("snapshot-json")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.preview_scroll)
-                .child(
-                    div()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .child(self.json_page(&tree, &root, false, theme, cx)),
-                )
-                .into_any_element();
-        }
-        // Markdown, previewed: as it reads, the blocks changed marked.
-        if self.shows_preview(&path) && crate::markdown::is_markdown(&path) {
-            let blocks = crate::markdown::file_doc(text, &|n| changed.contains(&n));
-            return div()
-                .id("snapshot-preview")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.preview_scroll)
-                .child(
-                    div()
-                        .max_w(px(PREVIEW_WIDTH))
-                        .px(px(32.))
-                        .py(px(24.))
-                        .child(crate::markdown::render(&blocks, theme)),
-                )
-                .into_any_element();
-        }
-        let cols = (wraps && room > 0.).then(|| ((room / char_width).floor() as usize).max(1));
-        let rows: Rc<Vec<SnapshotRow>> = Rc::new(snapshot_rows(&lines, cols));
-        self.snapshot_rows.replace(rows.clone());
-        let widest = match cols {
-            Some(_) => 0,
-            None => lines
-                .iter()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(0),
-        };
-        let max_x = (widest as f32 * char_width - room + 8.).max(0.);
-        self.snapshot_max_x.set(max_x);
-        if let Some(hit) = self.find_reveal() {
-            self.snapshot_goto.set(Some((hit.row, None)));
-            if let (None, Some(text)) = (cols, lines.get(hit.row)) {
-                let x = self.snapshot_x.get();
-                let x = Self::reveal_sideways(text, &hit.range, x, room, char_width, max_x);
-                self.snapshot_x.set(x);
-            }
-        }
-        let hits = self.find_hits();
-        let current = self.find.current();
-        let (found, found_current) = (theme.found, theme.found_current);
-        let x = self.snapshot_x.get().min(max_x);
-        self.snapshot_x.set(x);
-        if let Some((line, within)) = self.snapshot_goto.take() {
-            let at = rows.partition_point(|row| row.line < line);
-            match within {
-                Some(within) => {
-                    let handle = &self.snapshot_scroll.0.borrow().base_handle;
-                    let offset = handle.offset();
-                    let y = at as f32 * diff_view::row_height() + within;
-                    handle.set_offset(point(offset.x, px(-y)));
-                }
-                None => self
-                    .snapshot_scroll
-                    .scroll_to_item(at, ScrollStrategy::Center),
-            }
-        }
-        uniform_list(
-            "snapshot-text",
-            rows.len(),
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|k| {
-                        let SnapshotRow {
-                            line: i,
-                            start,
-                            end,
-                        } = rows[k];
-                        let whole = &lines[i];
-                        let line = &whole[start..end];
-                        let spans = colors.right.get(&(i as u32 + 1));
-                        let highlights: Vec<_> = spans
-                            .into_iter()
-                            .flatten()
-                            .filter(|(range, _)| {
-                                range.end <= whole.len()
-                                    && whole.is_char_boundary(range.start)
-                                    && whole.is_char_boundary(range.end)
-                                    && range.end > start
-                                    && range.start < end
-                            })
-                            .map(|(range, color)| {
-                                (
-                                    range.start.max(start) - start..range.end.min(end) - start,
-                                    HighlightStyle {
-                                        color: Some(*color),
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect();
-                        let picked = selected.and_then(|(from, to)| {
-                            (from.row..=to.row).contains(&i).then(|| {
-                                let a = if i == from.row { from.byte } else { 0 };
-                                let b = if i == to.row { to.byte } else { whole.len() };
-                                a.clamp(start, end) - start..b.clamp(start, end) - start
-                            })
-                        });
-                        let from = hits.partition_point(|hit| hit.row < i);
-                        let marks: Vec<_> = hits[from..]
-                            .iter()
-                            .enumerate()
-                            .take_while(|(_, hit)| hit.row == i)
-                            .filter_map(|(k, hit)| {
-                                let a = hit.range.start.clamp(start, end);
-                                let b = hit.range.end.clamp(start, end);
-                                let color = match from + k == current {
-                                    true => found_current,
-                                    false => found,
-                                };
-                                (a < b).then(|| (a - start..b - start, color))
-                            })
-                            .collect();
-                        let highlights = diff_view::with_selection(
-                            diff_view::with_marks(
-                                diff_view::covering(highlights, line.len()),
-                                marks,
-                            ),
-                            picked,
-                            selection,
-                        );
-                        div()
-                            .id(("snapshot-line", k))
-                            .flex()
-                            .w_full()
-                            .h(px(diff_view::row_height()))
-                            .cursor(gpui::CursorStyle::IBeam)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    this.press_snapshot(k, event, window, cx)
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(
-                                move |this, event: &gpui::MouseMoveEvent, window, cx| {
-                                    this.drag_snapshot(k, event, window, cx)
-                                },
-                            ))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .when(changed.contains(&(i as u32 + 1)), |row| row.bg(inserted))
-                            .when(marked == Some(i as u32 + 1), |row| row.bg(selection))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(diff_view::gutter_width()))
-                                    .pr(px(8.))
-                                    .text_right()
-                                    .text_color(secondary)
-                                    .when(start == 0, |gutter| gutter.child((i + 1).to_string())),
-                            )
-                            .child(div().flex_1().min_w_0().overflow_hidden().child(
-                                div().ml(px(-x)).text_color(foreground).child(
-                                    StyledText::new(line.to_string()).with_highlights(highlights),
-                                ),
-                            ))
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(self.snapshot_scroll.clone())
-        .size_full()
-        .on_scroll_wheel(cx.listener(Self::scroll_snapshot_sideways))
-        .font_family(preferences::code_font())
-        .font_weight(preferences::code_weight())
-        .text_size(px(preferences::code_size()))
-        .line_height(px(diff_view::row_height()))
-        .into_any_element()
-    }
-}
 
 /// A saved panel naming a file shown as it reads, before its path.
 const PREVIEW_PANEL: &str = "preview=";
 
 /// How wide a Markdown preview reads at most, as GitHub's page.
 pub(super) const PREVIEW_WIDTH: f32 = 980.;
-
-/// A row of the Snapshot file: line `line`'s bytes `start..end`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct SnapshotRow {
-    pub line: usize,
-    pub start: usize,
-    pub end: usize,
-}
-
-/// The rows `lines` show in: one a line, or wrapped at `cols` characters,
-/// as many as each needs.
-fn snapshot_rows(lines: &[String], cols: Option<usize>) -> Vec<SnapshotRow> {
-    let mut rows = Vec::with_capacity(lines.len());
-    for (line, text) in lines.iter().enumerate() {
-        let Some(cols) = cols.filter(|&cols| text.len() > cols) else {
-            rows.push(SnapshotRow {
-                line,
-                start: 0,
-                end: text.len(),
-            });
-            continue;
-        };
-        let bytes: Vec<usize> = text
-            .char_indices()
-            .map(|(at, _)| at)
-            .chain([text.len()])
-            .collect();
-        let starts = diff_view::wrap_starts(text, cols);
-        for (k, &from) in starts.iter().enumerate() {
-            let to = starts.get(k + 1).map_or(text.len(), |&to| bytes[to]);
-            rows.push(SnapshotRow {
-                line,
-                start: bytes[from],
-                end: to,
-            });
-        }
-    }
-    rows
-}
 
 /// Right-click on a changed file, in the diff or the file tree: its menu.
 fn this_file_menu(
@@ -5578,24 +4299,6 @@ mod tests {
 
     use super::stack::stack_items;
     use super::*;
-
-    #[test]
-    fn snapshot_lines_wrap_at_spaces_into_rows_of_their_bytes() {
-        let lines = vec!["short".to_string(), "один два три".to_string()];
-        let rows = |cols| -> Vec<(usize, usize, usize)> {
-            snapshot_rows(&lines, cols)
-                .into_iter()
-                .map(|row| (row.line, row.start, row.end))
-                .collect()
-        };
-        assert_eq!(rows(None), [(0, 0, 5), (1, 0, lines[1].len())]);
-        // "один " is 9 bytes; "два три", 7 characters, fits in the rest.
-        assert_eq!(rows(Some(8)), [(0, 0, 5), (1, 0, 9), (1, 9, 22)]);
-        assert_eq!(
-            rows(Some(5)),
-            [(0, 0, 5), (1, 0, 9), (1, 9, 16), (1, 16, 22)]
-        );
-    }
 
     fn diff(changed: &[bool]) -> FileDiff {
         let rows = changed

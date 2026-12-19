@@ -2,6 +2,47 @@
 
 use super::*;
 
+/// The commit header's messages: text picked in them, one being reworded,
+/// and the summaries the model writes of several commits.
+pub(super) struct Messages {
+    pub scroll: ScrollHandle,
+    /// Text picked in a commit's message: the commit, where the pick started
+    /// and where it ends; and whether a drag is extending it.
+    pub selection: Option<(String, usize, usize)>,
+    pub selecting: bool,
+    pub focus: FocusHandle,
+    /// A commit message being edited: the commit, the worktree whose latest
+    /// commit it is, and the text so far.
+    pub rewording: Option<(String, String, crate::text_field::Field)>,
+    pub reword_focus: FocusHandle,
+    /// Summaries of selections of several commits, by their commits: `None`
+    /// while the model writes one.
+    pub summaries: HashMap<String, Option<Result<wtf_core::Summary, String>>>,
+    /// Summaries asked for again, shown until the new ones come.
+    pub replaced: HashMap<String, wtf_core::Summary>,
+    /// The commits' own subjects show under a summary.
+    pub show_subjects: bool,
+    /// The commit whose hash was just copied, shown so for a moment.
+    pub copied: Option<String>,
+}
+
+impl Messages {
+    pub fn new(cx: &mut Context<RepoView>) -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            selection: None,
+            selecting: false,
+            focus: cx.focus_handle(),
+            rewording: None,
+            reword_focus: cx.focus_handle(),
+            summaries: HashMap::new(),
+            replaced: HashMap::new(),
+            show_subjects: false,
+            copied: None,
+        }
+    }
+}
+
 impl RepoView {
     /// A commit's message as text to select, its subject in bold; a
     /// right-click opens the commit's menu.
@@ -49,7 +90,8 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selection = self
-            .message_selection
+            .messages
+            .selection
             .as_ref()
             .filter(|(id, _, _)| *id == key)
             .map(|&(_, anchor, head)| (anchor.min(head), anchor.max(head)))
@@ -85,12 +127,12 @@ impl RepoView {
         let down_text = text.clone();
         div()
             .id(SharedString::from(format!("text-{key}")))
-            .track_focus(&self.message_focus)
+            .track_focus(&self.messages.focus)
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.message_focus.focus(window);
+                    this.messages.focus.focus(window);
                     let at = down_layout
                         .index_for_position(event.position)
                         .unwrap_or_else(|nearest| nearest);
@@ -98,27 +140,27 @@ impl RepoView {
                         1 => (at, at),
                         _ => word_around(&down_text, at),
                     };
-                    this.message_selection = Some((down_key.clone(), anchor, head));
-                    this.selecting_message = event.click_count == 1;
+                    this.messages.selection = Some((down_key.clone(), anchor, head));
+                    this.messages.selecting = event.click_count == 1;
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if !this.selecting_message || event.pressed_button != Some(MouseButton::Left) {
-                    this.selecting_message = false;
+                if !this.messages.selecting || event.pressed_button != Some(MouseButton::Left) {
+                    this.messages.selecting = false;
                     return;
                 }
                 let at = move_layout
                     .index_for_position(event.position)
                     .unwrap_or_else(|nearest| nearest);
-                if let Some((_, _, head)) = &mut this.message_selection {
+                if let Some((_, _, head)) = &mut this.messages.selection {
                     *head = at;
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting_message = false),
+                cx.listener(|this, _, _, _| this.messages.selecting = false),
             )
             .when_some(menu, |text, menu| {
                 text.on_mouse_down(
@@ -139,7 +181,7 @@ impl RepoView {
                         cx.write_to_clipboard(ClipboardItem::new_string(text[start..end].into()))
                     }
                     ("a", _) => {
-                        this.message_selection = Some((key.clone(), 0, text.len()));
+                        this.messages.selection = Some((key.clone(), 0, text.len()));
                         cx.notify();
                     }
                     _ => return,
@@ -177,15 +219,15 @@ impl RepoView {
     /// Copies a commit's full hash, and says so where it was clicked.
     fn copy_sha(&mut self, sha: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()));
-        self.copied = Some(sha.clone());
+        self.messages.copied = Some(sha.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1200))
                 .await;
             this.update(cx, |this, cx| {
-                if this.copied.as_ref() == Some(&sha) {
-                    this.copied = None;
+                if this.messages.copied.as_ref() == Some(&sha) {
+                    this.messages.copied = None;
                     cx.notify();
                 }
             })
@@ -200,13 +242,13 @@ impl RepoView {
         };
         let message = full_message(commit);
         let field = crate::text_field::Field::new(crate::line_edit::LineEdit::multiline(message));
-        self.rewording = Some((commit.id.clone(), path, field));
-        self.reword_focus.focus(window);
+        self.messages.rewording = Some((commit.id.clone(), path, field));
+        self.messages.reword_focus.focus(window);
         cx.notify();
     }
 
     fn reword(&mut self, cx: &mut Context<Self>) {
-        let Some((commit, path, message)) = self.rewording.take() else {
+        let Some((commit, path, message)) = self.messages.rewording.take() else {
             return;
         };
         let message = message.text().trim().to_string();
@@ -227,13 +269,13 @@ impl RepoView {
 
     fn reword_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let Some((_, _, message)) = &mut self.rewording else {
+        let Some((_, _, message)) = &mut self.messages.rewording else {
             return;
         };
         match keystroke.key.as_str() {
             "enter" if keystroke.modifiers.platform => self.reword(cx),
             "escape" => {
-                self.rewording = None;
+                self.messages.rewording = None;
                 self.focus.focus(window);
             }
             _ if message.key(keystroke, cx) => {}
@@ -370,7 +412,7 @@ impl RepoView {
         let (Some(key), Some(repo)) = (self.summary_key(), self.repo_path.clone()) else {
             return;
         };
-        if !preferences::summaries() || self.summaries.contains_key(&key) {
+        if !preferences::summaries() || self.messages.summaries.contains_key(&key) {
             return;
         }
         if let Some(index) = self.whole_bar().and(self.selected_nodes.first().copied()) {
@@ -383,7 +425,7 @@ impl RepoView {
             return;
         };
         let (base, tip) = (oldest.parent.clone(), Revision::Commit(newest.id.clone()));
-        self.summaries.insert(key.clone(), None);
+        self.messages.summaries.insert(key.clone(), None);
         let prompt = preferences::summary_template(&repo);
         let run = cx.background_executor().spawn(async move {
             wtf_core::summarize_commits(&repo, &commits, base.as_deref(), &tip, &prompt)
@@ -392,7 +434,7 @@ impl RepoView {
         cx.spawn(async move |this, cx| {
             let summary = run.await;
             this.update(cx, |this, cx| {
-                this.summaries.insert(key, Some(summary));
+                this.messages.summaries.insert(key, Some(summary));
                 cx.notify();
             })
             .ok();
@@ -409,7 +451,7 @@ impl RepoView {
         let node = self.graph.nodes.get(index)?;
         (self.narrowed.is_empty()
             && self.pending_commit.is_none()
-            && !self.snapshot_mode
+            && !self.snapshot.mode
             && node.kind != wtf_core::NodeKind::Uncommitted
             && node.commits.len() >= 2)
             .then_some(node)
@@ -417,7 +459,7 @@ impl RepoView {
 
     /// The summary of the selected commits, once the model has written it.
     pub(super) fn summary(&self) -> Option<&wtf_core::Summary> {
-        match self.summaries.get(&self.summary_key()?)? {
+        match self.messages.summaries.get(&self.summary_key()?)? {
             Some(Ok(summary)) if preferences::summaries() => Some(summary),
             _ => None,
         }
@@ -428,7 +470,7 @@ impl RepoView {
     fn header_commits(&self) -> Vec<Commit> {
         // A snapshot keeps the last header while the next commits load or a
         // step waits to narrow to its commit, so the message changes once.
-        if self.snapshot_mode && (self.commits_task.is_some() || self.pending_commit.is_some()) {
+        if self.snapshot.mode && (self.commits_task.is_some() || self.pending_commit.is_some()) {
             return self.snapshot.header.borrow().clone();
         }
         // A commit stepped to heads the diff at once, from the graph, before
@@ -454,7 +496,7 @@ impl RepoView {
                 .collect(),
             _ => self.commits.clone(),
         };
-        if self.snapshot_mode {
+        if self.snapshot.mode {
             self.snapshot.header.replace(commits.clone());
         }
         commits
@@ -488,10 +530,10 @@ impl RepoView {
         let pairs: [AnyElement; 4] = [
             // Changes or a snapshot: what the review shows, first.
             group()
-                .child(option("Diff", !self.snapshot_mode).on_click(
+                .child(option("Diff", !self.snapshot.mode).on_click(
                     cx.listener(|this, _, window, cx| this.set_snapshot_mode(false, window, cx)),
                 ))
-                .child(option("Tree", self.snapshot_mode).on_click(
+                .child(option("Tree", self.snapshot.mode).on_click(
                     cx.listener(|this, _, window, cx| this.set_snapshot_mode(true, window, cx)),
                 ))
                 .into_any_element(),
@@ -582,7 +624,7 @@ impl RepoView {
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             let modes = Dropdown::Modes(room);
-                            this.dropdown = Some((modes, event.position));
+                            this.overlays.dropdown = Some((modes, event.position));
                             cx.notify();
                         }),
                     )
@@ -753,6 +795,7 @@ impl RepoView {
                 let editable = self.reword_worktree(&commit.id).is_some();
                 let edited = (*commit).clone();
                 let editing = self
+                    .messages
                     .rewording
                     .as_ref()
                     .filter(|(id, _, _)| *id == commit.id)
@@ -769,7 +812,7 @@ impl RepoView {
                 let message = match editing {
                     None => self.selectable_message(commit, theme, cx),
                     Some(field) => {
-                        let focused = self.reword_focus.is_focused(window);
+                        let focused = self.messages.reword_focus.is_focused(window);
                         let text = field.text();
                         let first = text.find('\n').unwrap_or(text.len());
                         let styles = vec![
@@ -790,7 +833,7 @@ impl RepoView {
                         ];
                         div()
                             .id("reword-message")
-                            .track_focus(&self.reword_focus)
+                            .track_focus(&self.messages.reword_focus)
                             .on_key_down(cx.listener(Self::reword_key))
                             .mx(px(-5.))
                             .px(px(4.))
@@ -803,10 +846,10 @@ impl RepoView {
                                 focused,
                                 true,
                                 styles,
-                                &self.reword_focus,
+                                &self.messages.reword_focus,
                                 theme,
                                 |this: &mut Self| {
-                                    this.rewording.as_mut().map(|(_, _, field)| field)
+                                    this.messages.rewording.as_mut().map(|(_, _, field)| field)
                                 },
                                 cx,
                             ))
@@ -831,7 +874,7 @@ impl RepoView {
                             )
                             .child(link("reword-cancel", "Cancel").on_click(cx.listener(
                                 |this, _, window, cx| {
-                                    this.rewording = None;
+                                    this.messages.rewording = None;
                                     this.focus.focus(window);
                                     cx.notify();
                                 },
@@ -854,15 +897,12 @@ impl RepoView {
                 let key = self.summary_key();
                 let state = key
                     .as_ref()
-                    .and_then(|key| self.summaries.get(key).cloned());
+                    .and_then(|key| self.messages.summaries.get(key).cloned());
                 let on = preferences::summaries();
                 let summarizing = on && matches!(state, Some(None) | None);
                 let summary = self.summary().cloned().or_else(|| {
                     summarizing
-                        .then(|| {
-                            key.as_ref()
-                                .and_then(|key| self.replaced_summaries.get(key))
-                        })
+                        .then(|| key.as_ref().and_then(|key| self.messages.replaced.get(key)))
                         .flatten()
                         .cloned()
                 });
@@ -943,7 +983,7 @@ impl RepoView {
                             .child(mark),
                     );
                 }
-                let show_subjects = summary.is_none() || self.show_subjects;
+                let show_subjects = summary.is_none() || self.messages.show_subjects;
                 // Each commit's first line, marked when its message goes on,
                 // as one text to select; their hashes and times beside them.
                 let subjects: Vec<String> = several
@@ -1019,10 +1059,11 @@ impl RepoView {
                                         .text_color(theme.accent)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_subjects = !this.show_subjects;
+                                            this.messages.show_subjects =
+                                                !this.messages.show_subjects;
                                             cx.notify();
                                         }))
-                                        .child(match self.show_subjects {
+                                        .child(match self.messages.show_subjects {
                                             true => "Hide commits".to_string(),
                                             false => format!("Show {} commits", several.len()),
                                         }),
@@ -1119,11 +1160,11 @@ impl RepoView {
     fn regenerate_summary(&mut self, cx: &mut Context<Self>) {
         if let Some(key) = self.summary_key() {
             // One being written is left to finish.
-            if matches!(self.summaries.get(&key), Some(Some(_))) {
+            if matches!(self.messages.summaries.get(&key), Some(Some(_))) {
                 // The old one stays in view while the new one is written,
                 // so the header keeps its size.
-                if let Some(Some(Ok(old))) = self.summaries.remove(&key) {
-                    self.replaced_summaries.insert(key, old);
+                if let Some(Some(Ok(old))) = self.messages.summaries.remove(&key) {
+                    self.messages.replaced.insert(key, old);
                 }
                 self.request_summary(cx);
                 cx.notify();
@@ -1148,7 +1189,7 @@ impl RepoView {
             }
         };
         let sha = |id: &str, short: &str, key: &'static str| {
-            let copied = self.copied.as_deref() == Some(id);
+            let copied = self.messages.copied.as_deref() == Some(id);
             let id = id.to_string();
             div()
                 .id(SharedString::from(format!("facts-{key}")))

@@ -341,11 +341,86 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     let mut xs = topological(graph);
     // Branches stacked on others get lanes of their own, as stairs; the
     // layout's other lanes come after them.
-    let (lane_of, mut step_from) = stair_lanes(graph);
+    let (lane_of, step_from) = stair_lanes(graph);
     let base = step_from.len();
-    // A branch growing off another branch, not the main line, goes below
-    // it too, however its lane came about: a stack reads down. Work on a
-    // release line goes right under the line.
+    let mut step_from = stack_lanes(graph, &lane_of, step_from);
+    let worktrees = place_worktrees(graph, &mut xs);
+    let lanes = Lanes::new(graph, lane_of, base, worktrees);
+    let stash_x: Vec<f32> = lanes
+        .stash_rows
+        .iter()
+        .map(|&(p, _, tag)| {
+            let mark = if tag { 0. } else { symbol() / 2. };
+            xs[p].1 + style().dot / 2. + z(FORK_GAP) + mark
+        })
+        .collect();
+    lanes.step_own_rows(&mut step_from);
+    let spans = lanes.spans(&xs, &stash_x);
+    let sorted = lanes.sorted(&spans, &step_from, order);
+    let ordered = lanes.stacked(sorted, &step_from);
+    let (row_of, row_count) = lanes.rows_below(&ordered, &spans, &step_from);
+    let (above_row, above_count) = lanes.rows_above(&spans);
+
+    let shift = above_count as f32 * style().row_height;
+    let above_y = |row: usize| {
+        z(PAD_Y) + shift - (row + 1) as f32 * style().row_height + style().row_height / 2.
+    };
+    let row_y = |lane: usize| match above_row[lane] {
+        Some(row) => above_y(row),
+        None => {
+            z(PAD_Y) + shift + row_of[lane] as f32 * style().row_height + style().row_height / 2.
+        }
+    };
+    let nodes: Vec<(f32, f32, f32)> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, _)| (xs[i].0, xs[i].1, row_y(lanes.row(i))))
+        .collect();
+    let runs: Vec<(usize, f32)> = lanes
+        .run_nodes
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| (i, row_y(lanes.run_lane(k))))
+        .collect();
+    let stashes: Vec<StashPlace> = lanes
+        .stash_rows
+        .iter()
+        .enumerate()
+        .map(|(k, (node, name, tag))| StashPlace {
+            node: *node,
+            name: name.clone(),
+            tag: *tag,
+            x: stash_x[k],
+            y: row_y(lanes.stash_lane(k)),
+        })
+        .collect();
+    let leads = lanes.leads(&xs, &nodes);
+    let (column, list_x, list) = lanes.list(&xs, &spans, &leads);
+    let Lanes { worktrees, .. } = lanes;
+    Layout {
+        nodes,
+        detached: worktrees.detached,
+        framed: worktrees.framed,
+        column,
+        leads,
+        list_x,
+        stashes,
+        runs,
+        width: column + list + z(PAD_X),
+        height: z(PAD_Y) + shift + row_count as f32 * style().row_height,
+    }
+}
+
+/// Which lanes step down from which, past the stairs: a branch growing off
+/// another branch, not the main line, goes below it too, however its lane
+/// came about, and so does one merged into another branch.
+fn stack_lanes(
+    graph: &WorkflowGraph,
+    lane_of: &[usize],
+    mut step_from: Vec<Option<usize>>,
+) -> Vec<Option<usize>> {
+    // A stack reads down. Work on a release line goes right under the line.
     for (i, node) in graph.nodes.iter().enumerate() {
         let lane = lane_of[i];
         let Some(&p) = node.parents.first() else {
@@ -377,11 +452,26 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             }
         }
     }
+    step_from
+}
 
-    // A clean worktree is a frame around its HEAD commit. A changed one is a
-    // square right after that commit when nothing follows it; otherwise later
-    // commits or a merge rail are in the way, so it branches off to a row of
-    // its own.
+/// Where each worktree goes, by its commit.
+struct Worktrees {
+    /// Commits something follows: later commits, or a merge rail.
+    followed: Vec<bool>,
+    /// Changed worktrees right after their commit, by the commit.
+    at_tip: Vec<Vec<usize>>,
+    /// Worktrees off a commit in the middle of a lane, on rows of their own.
+    detached: Vec<usize>,
+    /// Clean worktrees: frames around their commits.
+    framed: Vec<usize>,
+}
+
+/// Places the worktrees along their rows. A clean worktree is a frame
+/// around its HEAD commit. A changed one is a square right after that
+/// commit when nothing follows it; otherwise later commits or a merge rail
+/// are in the way, so it branches off to a row of its own.
+fn place_worktrees(graph: &WorkflowGraph, xs: &mut [(f32, f32)]) -> Worktrees {
     let mut followed = vec![false; graph.nodes.len()];
     for node in graph
         .nodes
@@ -445,631 +535,747 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
             xs[worktree] = xs[first];
         }
     }
+    Worktrees {
+        followed,
+        at_tip: worktrees,
+        detached,
+        framed,
+    }
+}
 
-    // Lanes span from their first edge to their last tag, or to the worktree
-    // list for rows with a worktree's dashed line. The main lane keeps the top
-    // row; other lanes share rows where they do not overlap.
-    // Worktrees off a commit with something after it get layout lanes of their
-    // own, past the graph's lanes, so their rows never hold their commit.
-    // Stashes fork off their commits onto rows of their own too, as short
-    // branches do; so do tags, off the main line, which they would break.
-    let stash_rows: Vec<(usize, String, bool)> = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| node.kind != NodeKind::Uncommitted)
-        .flat_map(|(i, node)| {
-            let stashes = node
-                .stashes
-                .iter()
-                .map(move |name| (i, name.clone(), false));
-            stashes.chain(node.tags.iter().map(move |name| (i, name.clone(), true)))
-        })
-        .collect();
-    let stash_x: Vec<f32> = stash_rows
-        .iter()
-        .map(|&(p, _, tag)| {
-            let mark = if tag { 0. } else { symbol() / 2. };
-            xs[p].1 + style().dot / 2. + z(FORK_GAP) + mark
-        })
-        .collect();
-    // Clean worktrees on a commit with history after it: their frames stay
-    // on the commit, but their leads rise to rows of their own above the
-    // main row, not along the commit's row past later commits and their
-    // labels, which would read as if the worktree were on them.
-    // Only what goes on along the commit's own row counts: branches forking
-    // off it go elsewhere, so the lead along the row passes none of them.
-    let mut continued = vec![false; graph.nodes.len()];
-    for (i, node) in graph.nodes.iter().enumerate() {
-        if node.kind == NodeKind::Uncommitted {
-            continue;
-        }
-        for &p in &node.parents {
-            if lane_of[p] == lane_of[i] {
-                continued[p] = true;
+/// The layout's lanes, each laid out on a row: the graph's own, then, past
+/// them, rows of their own for worktrees off the middle of a lane, for
+/// stashes and tags, for leads of clean worktrees that rise, and for what
+/// merges into release lines brought.
+struct Lanes<'a> {
+    graph: &'a WorkflowGraph,
+    /// The graph lane of each node.
+    lane_of: Vec<usize>,
+    /// How many lanes the graph's own take; the rows of their own follow.
+    base: usize,
+    worktrees: Worktrees,
+    /// Stashes and tags, each forking off its commit onto a row of its
+    /// own, as short branches do: the commit, the name, and whether a tag.
+    stash_rows: Vec<(usize, String, bool)>,
+    /// For each of them on a line other than the main one, that line.
+    stash_over: Vec<Option<usize>>,
+    /// Clean worktrees whose leads rise to rows of their own.
+    framed_up: Vec<usize>,
+    /// Release lines' bars with what their merges brought.
+    run_nodes: Vec<usize>,
+}
+
+impl<'a> Lanes<'a> {
+    fn new(
+        graph: &'a WorkflowGraph,
+        lane_of: Vec<usize>,
+        base: usize,
+        worktrees: Worktrees,
+    ) -> Self {
+        // Lanes span from their first edge to their last tag, or to the worktree
+        // list for rows with a worktree's dashed line. The main lane keeps the top
+        // row; other lanes share rows where they do not overlap.
+        // Worktrees off a commit with something after it get layout lanes of their
+        // own, past the graph's lanes, so their rows never hold their commit.
+        // Stashes fork off their commits onto rows of their own too, as short
+        // branches do; so do tags, off the main line, which they would break.
+        let stash_rows: Vec<(usize, String, bool)> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.kind != NodeKind::Uncommitted)
+            .flat_map(|(i, node)| {
+                let stashes = node
+                    .stashes
+                    .iter()
+                    .map(move |name| (i, name.clone(), false));
+                stashes.chain(node.tags.iter().map(move |name| (i, name.clone(), true)))
+            })
+            .collect();
+        // Clean worktrees on a commit with history after it: their frames stay
+        // on the commit, but their leads rise to rows of their own above the
+        // main row, not along the commit's row past later commits and their
+        // labels, which would read as if the worktree were on them.
+        // Only what goes on along the commit's own row counts: branches forking
+        // off it go elsewhere, so the lead along the row passes none of them.
+        let mut continued = vec![false; graph.nodes.len()];
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if node.kind == NodeKind::Uncommitted {
+                continue;
+            }
+            for &p in &node.parents {
+                if lane_of[p] == lane_of[i] {
+                    continued[p] = true;
+                }
             }
         }
+        // A detached one on the main line has no branch to start from: its
+        // lead leaves the commit for a row of its own. At the tip of a branch
+        // of no name, it leads on along that branch's row, which goes where
+        // the lead would.
+        let framed_up: Vec<usize> = worktrees
+            .framed
+            .iter()
+            .copied()
+            .filter(|&w| {
+                let commit = graph.nodes[w].parents[0];
+                continued[commit] || graph.nodes[w].branch.is_none() && lane_of[commit] == 0
+            })
+            .collect();
+        // What merges into a release line brought runs on a row of its own
+        // right under the line.
+        let run_nodes: Vec<usize> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.kind != NodeKind::Uncommitted)
+            .filter(|(_, node)| release_layout(graph, node).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        // A stash or tag on a line other than the main one gets a row of its own right
+        // above that line's, below the rest: going up from it, it crosses no
+        // other row. Stashes on the main line go up above it.
+        let stash_over: Vec<Option<usize>> = stash_rows
+            .iter()
+            .map(|&(parent, _, _)| (lane_of[parent] != 0).then_some(lane_of[parent]))
+            .collect();
+        Self {
+            graph,
+            lane_of,
+            base,
+            worktrees,
+            stash_rows,
+            stash_over,
+            framed_up,
+            run_nodes,
+        }
     }
-    // A detached one on the main line has no branch to start from: its
-    // lead leaves the commit for a row of its own. At the tip of a branch
-    // of no name, it leads on along that branch's row, which goes where
-    // the lead would.
-    let framed_up: Vec<usize> = framed
-        .iter()
-        .copied()
-        .filter(|&w| {
-            let commit = graph.nodes[w].parents[0];
-            continued[commit] || graph.nodes[w].branch.is_none() && lane_of[commit] == 0
-        })
-        .collect();
-    // What merges into a release line brought runs on a row of its own
-    // right under the line.
-    let run_nodes: Vec<usize> = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| node.kind != NodeKind::Uncommitted)
-        .filter(|(_, node)| release_layout(graph, node).is_some())
-        .map(|(i, _)| i)
-        .collect();
-    let lane_count = base + detached.len() + stash_rows.len() + framed_up.len() + run_nodes.len();
-    // A worktree off the middle of the main line goes up; off another line,
-    // down, a merged one's too: going up it would cross the main row. Without
-    // the main line's history known, every one goes up.
-    let goes_up = |worktree: usize| {
-        let commit = graph.nodes[worktree].parents[0];
-        followed[commit]
-            && graph
+
+    fn count(&self) -> usize {
+        self.base
+            + self.worktrees.detached.len()
+            + self.stash_rows.len()
+            + self.framed_up.len()
+            + self.run_nodes.len()
+    }
+
+    /// The lane of a worktree off the middle of a lane.
+    fn own_lane(&self, worktree: usize) -> usize {
+        let detached = &self.worktrees.detached;
+        self.base + detached.iter().position(|&w| w == worktree).unwrap_or(0)
+    }
+
+    /// The lane of the `k`th stash or tag.
+    fn stash_lane(&self, k: usize) -> usize {
+        self.base + self.worktrees.detached.len() + k
+    }
+
+    /// The lane of a clean worktree's rising lead.
+    fn framed_lane(&self, worktree: usize) -> usize {
+        self.base
+            + self.worktrees.detached.len()
+            + self.stash_rows.len()
+            + self
+                .framed_up
+                .iter()
+                .position(|&w| w == worktree)
+                .unwrap_or(0)
+    }
+
+    /// The lane of what the `k`th release line's merges brought.
+    fn run_lane(&self, k: usize) -> usize {
+        self.base + self.worktrees.detached.len() + self.stash_rows.len() + self.framed_up.len() + k
+    }
+
+    /// A worktree off the middle of the main line goes up; off another line,
+    /// down, a merged one's too: going up it would cross the main row. Without
+    /// the main line's history known, every one goes up.
+    fn goes_up(&self, worktree: usize) -> bool {
+        let commit = self.graph.nodes[worktree].parents[0];
+        self.worktrees.followed[commit]
+            && self
+                .graph
                 .on_main
                 .get(commit)
-                .is_none_or(|&on| on && lane_of[commit] == 0)
-    };
-    let own_lane =
-        |worktree: usize| base + detached.iter().position(|&w| w == worktree).unwrap_or(0);
-    let stash_lane = |k: usize| base + detached.len() + k;
-    let framed_lane = |worktree: usize| {
-        base + detached.len()
-            + stash_rows.len()
-            + framed_up.iter().position(|&w| w == worktree).unwrap_or(0)
-    };
-    let run_lane = |k: usize| base + detached.len() + stash_rows.len() + framed_up.len() + k;
-    // A worktree off the middle of a line other than the main one steps
-    // down from it, as a stair does: right under it, crossing no other row.
-    step_from.resize(lane_count, None);
-    for (k, &i) in run_nodes.iter().enumerate() {
-        step_from[run_lane(k)] = Some(lane_of[i]);
+                .is_none_or(|&on| on && self.lane_of[commit] == 0)
     }
-    for (&worktree, lane) in detached
-        .iter()
-        .zip(base..)
-        .chain(framed_up.iter().map(|w| (w, framed_lane(*w))))
-    {
-        let commit = graph.nodes[worktree].parents[0];
-        if !goes_up(worktree) && lane_of[commit] != 0 {
-            step_from[lane] = Some(lane_of[commit]);
-        }
+
+    /// Whether the `k`th worktree off the middle of a lane goes up.
+    fn mid_lane(&self, k: usize) -> bool {
+        self.goes_up(self.worktrees.detached[k])
     }
-    // The layout lane whose row a node sits in: a worktree's commit's, or
-    // one of its own when detached.
-    let lane_row = |i: usize| {
-        let node = &graph.nodes[i];
+
+    /// The layout lane whose row a node sits in: a worktree's commit's, or
+    /// one of its own when detached.
+    fn row(&self, i: usize) -> usize {
+        let node = &self.graph.nodes[i];
         match node.kind {
-            NodeKind::Uncommitted if detached.contains(&i) => own_lane(i),
-            NodeKind::Uncommitted if framed_up.contains(&i) => framed_lane(i),
-            NodeKind::Uncommitted => lane_of[node.parents[0]],
-            _ => lane_of[i],
+            NodeKind::Uncommitted if self.worktrees.detached.contains(&i) => self.own_lane(i),
+            NodeKind::Uncommitted if self.framed_up.contains(&i) => self.framed_lane(i),
+            NodeKind::Uncommitted => self.lane_of[node.parents[0]],
+            _ => self.lane_of[i],
         }
-    };
-    let mut spans: Vec<Option<(f32, f32)>> = vec![None; lane_count];
-    let widen = |spans: &mut Vec<Option<(f32, f32)>>, lane: usize, start: f32, end: f32| {
-        let span = spans[lane].get_or_insert((start, end));
-        *span = (span.0.min(start), span.1.max(end));
-    };
-    for &worktree in &detached {
-        let start = xs[graph.nodes[worktree].parents[0]].1;
-        widen(&mut spans, own_lane(worktree), start, f32::INFINITY);
     }
-    for &worktree in &framed_up {
-        let start = xs[graph.nodes[worktree].parents[0]].1;
-        widen(&mut spans, framed_lane(worktree), start, f32::INFINITY);
-    }
-    for (k, &i) in run_nodes.iter().enumerate() {
-        widen(&mut spans, run_lane(k), xs[i].0, xs[i].1);
-    }
-    for (k, (parent, name, tag)) in stash_rows.iter().enumerate() {
-        let mark = if *tag { 0. } else { symbol() / 2. + z(TAG_GAP) };
-        let end = stash_x[k] + mark + label_width(name);
-        widen(&mut spans, stash_lane(k), xs[*parent].1, end);
-    }
-    for (i, node) in graph.nodes.iter().enumerate() {
-        if node.kind == NodeKind::Uncommitted {
-            continue;
+
+    /// The rows of their own that step down from a line: what a release
+    /// line's merges brought, and a worktree off the middle of a line other
+    /// than the main one, right under it, as a stair does, crossing no
+    /// other row.
+    fn step_own_rows(&self, step_from: &mut Vec<Option<usize>>) {
+        step_from.resize(self.count(), None);
+        for (k, &i) in self.run_nodes.iter().enumerate() {
+            step_from[self.run_lane(k)] = Some(self.lane_of[i]);
         }
-        // A rail from another lane's commit drops at that commit and turns
-        // into this row a curve later; one into another lane's leaves this
-        // row a curve before. So a branch merged into a commit and one
-        // forking from it can share a row.
-        let curve = style().curve;
-        let start = node
-            .parents
+        for (&worktree, lane) in self
+            .worktrees
+            .detached
             .iter()
-            .map(|&p| match lane_of[p] == lane_of[i] {
-                true => xs[p].1,
-                false => xs[p].1 + curve,
-            })
-            .fold(xs[i].0, f32::min);
-        let leads_on = !worktrees[i].is_empty()
-            || framed
-                .iter()
-                .any(|&w| graph.nodes[w].parents[0] == i && !framed_up.contains(&w));
-        let end = match leads_on {
-            false => tags_start(i, &xs) + labels_width(graph, node),
-            true => f32::INFINITY,
-        };
-        widen(&mut spans, lane_of[i], start, end);
-        // A merge rail runs in the merged lane's row up to the merge.
-        for &p in node.parents.iter().skip(1) {
-            if let Some(span) = &mut spans[lane_of[p]] {
-                span.1 = span.1.max(xs[i].0 - curve);
+            .zip(self.base..)
+            .chain(self.framed_up.iter().map(|w| (w, self.framed_lane(*w))))
+        {
+            let commit = self.graph.nodes[worktree].parents[0];
+            if !self.goes_up(worktree) && self.lane_of[commit] != 0 {
+                step_from[lane] = Some(self.lane_of[commit]);
             }
         }
     }
-    // Lanes forking from or merging into the main lane sit closest to it, merged
-    // branches first, then branches with names; other lanes come after.
-    let mut touches_main = vec![false; lane_count];
-    let mut named = vec![false; lane_count];
-    // Lanes that come back into the main lane, merged.
-    let mut returns = vec![false; lane_count];
-    for (i, node) in graph.nodes.iter().enumerate() {
-        if node.kind == NodeKind::Uncommitted {
-            match detached.contains(&i) {
-                true => {
-                    named[own_lane(i)] = true;
-                    if graph.nodes[node.parents[0]].lane == 0 {
-                        touches_main[own_lane(i)] = true;
+
+    /// Each lane's stretch along its row, from its first edge to its last
+    /// label; one leading to the worktree list runs on without end.
+    fn spans(&self, xs: &[(f32, f32)], stash_x: &[f32]) -> Vec<Option<(f32, f32)>> {
+        let graph = self.graph;
+        let lane_of = &self.lane_of;
+        let mut spans: Vec<Option<(f32, f32)>> = vec![None; self.count()];
+        let widen = |spans: &mut Vec<Option<(f32, f32)>>, lane: usize, start: f32, end: f32| {
+            let span = spans[lane].get_or_insert((start, end));
+            *span = (span.0.min(start), span.1.max(end));
+        };
+        for &worktree in &self.worktrees.detached {
+            let start = xs[graph.nodes[worktree].parents[0]].1;
+            widen(&mut spans, self.own_lane(worktree), start, f32::INFINITY);
+        }
+        for &worktree in &self.framed_up {
+            let start = xs[graph.nodes[worktree].parents[0]].1;
+            widen(&mut spans, self.framed_lane(worktree), start, f32::INFINITY);
+        }
+        for (k, &i) in self.run_nodes.iter().enumerate() {
+            widen(&mut spans, self.run_lane(k), xs[i].0, xs[i].1);
+        }
+        for (k, (parent, name, tag)) in self.stash_rows.iter().enumerate() {
+            let mark = if *tag { 0. } else { symbol() / 2. + z(TAG_GAP) };
+            let end = stash_x[k] + mark + label_width(name);
+            widen(&mut spans, self.stash_lane(k), xs[*parent].1, end);
+        }
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if node.kind == NodeKind::Uncommitted {
+                continue;
+            }
+            // A rail from another lane's commit drops at that commit and turns
+            // into this row a curve later; one into another lane's leaves this
+            // row a curve before. So a branch merged into a commit and one
+            // forking from it can share a row.
+            let curve = style().curve;
+            let start = node
+                .parents
+                .iter()
+                .map(|&p| match lane_of[p] == lane_of[i] {
+                    true => xs[p].1,
+                    false => xs[p].1 + curve,
+                })
+                .fold(xs[i].0, f32::min);
+            let leads_on = !self.worktrees.at_tip[i].is_empty()
+                || self
+                    .worktrees
+                    .framed
+                    .iter()
+                    .any(|&w| graph.nodes[w].parents[0] == i && !self.framed_up.contains(&w));
+            let end = match leads_on {
+                false => tags_start(i, xs) + labels_width(graph, node),
+                true => f32::INFINITY,
+            };
+            widen(&mut spans, lane_of[i], start, end);
+            // A merge rail runs in the merged lane's row up to the merge.
+            for &p in node.parents.iter().skip(1) {
+                if let Some(span) = &mut spans[lane_of[p]] {
+                    span.1 = span.1.max(xs[i].0 - curve);
+                }
+            }
+        }
+        spans
+    }
+
+    /// The lanes that go below the main row, with their spans, in the
+    /// order they are placed down from it.
+    fn sorted(
+        &self,
+        spans: &[Option<(f32, f32)>],
+        step_from: &[Option<usize>],
+        order: WorktreeOrder,
+    ) -> Vec<(usize, (f32, f32))> {
+        let graph = self.graph;
+        let lane_of = &self.lane_of;
+        let lane_count = self.count();
+        // Lanes forking from or merging into the main lane sit closest to it, merged
+        // branches first, then branches with names; other lanes come after.
+        let mut touches_main = vec![false; lane_count];
+        let mut named = vec![false; lane_count];
+        // Lanes that come back into the main lane, merged.
+        let mut returns = vec![false; lane_count];
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if node.kind == NodeKind::Uncommitted {
+                match self.worktrees.detached.contains(&i) {
+                    true => {
+                        named[self.own_lane(i)] = true;
+                        if graph.nodes[node.parents[0]].lane == 0 {
+                            touches_main[self.own_lane(i)] = true;
+                        }
                     }
+                    false => named[lane_of[node.parents[0]]] = true,
                 }
-                false => named[lane_of[node.parents[0]]] = true,
+                continue;
             }
-            continue;
-        }
-        named[lane_of[i]] |= !node.refs.is_empty();
-        for &p in &node.parents {
-            match (lane_of[i], lane_of[p]) {
-                (0, 0) => {}
-                (0, lane) => {
-                    touches_main[lane] = true;
-                    returns[lane] = true;
+            named[lane_of[i]] |= !node.refs.is_empty();
+            for &p in &node.parents {
+                match (lane_of[i], lane_of[p]) {
+                    (0, 0) => {}
+                    (0, lane) => {
+                        touches_main[lane] = true;
+                        returns[lane] = true;
+                    }
+                    (lane, 0) => touches_main[lane] = true,
+                    _ => {}
                 }
-                (lane, 0) => touches_main[lane] = true,
-                _ => {}
             }
         }
-    }
-    // Rows of worktrees off the middle of the main line, and stash rows,
-    // are placed apart, above the main row. Worktrees off the middle of
-    // another line stay below, near it: going up they would cross every
-    // row between; so do worktrees stacked under another at a tip.
-    let mid_lane = |k: usize| goes_up(detached[k]);
-    // A stash or tag on a line other than the main one gets a row of its own right
-    // above that line's, below the rest: going up from it, it crosses no
-    // other row. Stashes on the main line go up above it.
-    let stash_over: Vec<Option<usize>> = stash_rows
-        .iter()
-        .map(|&(parent, _, _)| (lane_of[parent] != 0).then_some(lane_of[parent]))
-        .collect();
-    let mut lanes: Vec<(usize, (f32, f32))> = (1..stash_lane(0))
-        .filter(|&lane| !(base..stash_lane(0)).contains(&lane) || { !mid_lane(lane - base) })
-        .chain(
-            framed_up
-                .iter()
-                .filter(|&&w| !goes_up(w))
-                .map(|&w| framed_lane(w)),
-        )
-        .chain(
-            (0..stash_rows.len())
-                .filter(|&k| stash_over[k].is_some())
-                .map(stash_lane),
-        )
-        .chain((0..run_nodes.len()).map(run_lane))
-        .filter_map(|lane| Some((lane, spans[lane]?)))
-        .collect();
-    // Worktree rows come right after merged branches, newest first by the chosen
-    // commit; other lanes follow by where they start.
-    let mut times: Vec<Option<(i64, i64)>> = vec![None; lane_count];
-    for (i, node) in graph
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.kind != NodeKind::Uncommitted)
-    {
-        let time = times[lane_of[i]].get_or_insert((node.first_time, node.last_time));
-        *time = (time.0.min(node.first_time), time.1.max(node.last_time));
-    }
-    for (i, node) in graph.nodes.iter().enumerate() {
-        if node.kind != NodeKind::Uncommitted {
-            continue;
-        }
-        let parent = &graph.nodes[node.parents[0]];
-        let lane = lane_row(i);
-        times[lane].get_or_insert((parent.last_time, parent.last_time));
-    }
-
-    let time = |lane: usize| {
-        let (first, last) = times[lane].unwrap_or_default();
-        match order {
-            WorktreeOrder::ForkPoint | WorktreeOrder::LastCommit => last,
-            WorktreeOrder::FirstCommit => first,
-        }
-    };
-    // Merged branches come first, named or not: their way back to the main
-    // row then crosses no other row. Branches come next, checked out in a
-    // worktree or not, so a checkout leaves the rows where they were.
-    // A lane that runs on to the list, a worktree's or a branch's lead,
-    // crosses the rows under it all the way: the later it starts, the
-    // nearer its line it goes, so the way down to one starting later
-    // crosses none of them, merged or not.
-    // A worktree's lead on a row of its own, stepping down from the
-    // branch's, counts as the branch's.
-    let runs_on = |lane: usize| spans[lane].is_some_and(|(_, end)| end.is_infinite());
-    let leads = |lane: usize| {
-        runs_on(lane)
-            || (0..lane_count).any(|l| step_from.get(l) == Some(&Some(lane)) && runs_on(l))
-    };
-    let group = |lane: usize| match (touches_main[lane], named[lane]) {
-        (true, _) if returns[lane] && !leads(lane) => 0,
-        (true, false) => 0,
-        (true, true) => 1,
-        (false, _) if leads(lane) => 2,
-        (false, _) => 3,
-    };
-    // A lane's name, by the refs at its newest node, to keep lanes the rest
-    // can't tell apart in a set order.
-    let mut names: Vec<Option<(i64, &str)>> = vec![None; lane_count];
-    for (i, node) in graph.nodes.iter().enumerate() {
-        if node.kind == NodeKind::Uncommitted {
-            continue;
-        }
-        if let Some(name) = node.refs.first() {
-            let lane = lane_of[i];
-            if names[lane].is_none_or(|(time, _)| node.last_time > time) {
-                names[lane] = Some((node.last_time, name.as_str()));
-            }
-        }
-    }
-    // Lanes alike in all else: the latest work first, then by name.
-    let tie = |a: usize, b: usize| {
-        let last = |lane: usize| times[lane].map_or(0, |(_, last)| last);
-        last(b)
-            .cmp(&last(a))
-            .then_with(|| names[a].map(|(_, n)| n).cmp(&names[b].map(|(_, n)| n)))
-    };
-    lanes.sort_by(|&(a, a_span), &(b, b_span)| {
-        group(a)
-            .cmp(&group(b))
-            .then_with(|| match (group(a), order) {
-                // A row that starts further left goes further down: rows above
-                // it start later, so its way down passes none of them.
-                // Merged first where alike: its way back up then crosses
-                // no row of one starting with it.
-                (1, WorktreeOrder::ForkPoint) => b_span
-                    .0
-                    .total_cmp(&a_span.0)
-                    .then_with(|| returns[b].cmp(&returns[a]))
-                    .then_with(|| time(b).cmp(&time(a))),
-                (1, _) => returns[b]
-                    .cmp(&returns[a])
-                    .then_with(|| time(b).cmp(&time(a))),
-                (2, _) => b_span
-                    .0
-                    .total_cmp(&a_span.0)
-                    .then_with(|| time(b).cmp(&time(a))),
-                // Off the main row and back: the one that ends first nearest
-                // it, so a lane inside another's run crosses it neither going
-                // out nor coming back.
-                (0, _) if returns[a] || returns[b] => a_span
-                    .1
-                    .total_cmp(&b_span.1)
-                    .then_with(|| a_span.0.total_cmp(&b_span.0)),
-                // Off it for good: where it ends crosses nothing. One that
-                // starts further left goes further down, its way down
-                // passing no row above.
-                (0, _) => b_span.0.total_cmp(&a_span.0),
-                _ => a_span.0.total_cmp(&b_span.0),
-            })
-            .then_with(|| tie(a, b))
-    });
-
-    // Each lane takes the first row with a free stretch for it; a stair,
-    // one below the lane it steps down from.
-    let mut row_of = vec![0; lane_count];
-    let mut rows: Vec<Vec<(f32, f32)>> = vec![Vec::new()];
-    // A stack goes in whole: each lane right after the one it steps down
-    // from, whatever its own place in the order, so it knows that one's row
-    // and no other lane comes between.
-    let in_order: Vec<usize> = lanes.iter().map(|&(lane, _)| lane).collect();
-    let parent_of = |lane: usize| {
-        step_from
-            .get(lane)
-            .copied()
-            .flatten()
-            .filter(|from| in_order.contains(from))
-    };
-    let mut ordered: Vec<(usize, (f32, f32))> = Vec::with_capacity(lanes.len());
-    let mut stack: Vec<usize> = Vec::new();
-    for &(root, _) in lanes.iter().filter(|&&(lane, _)| parent_of(lane).is_none()) {
-        stack.push(root);
-        while let Some(lane) = stack.pop() {
-            if let Some(&found) = lanes.iter().find(|&&(l, _)| l == lane) {
-                ordered.push(found);
-            }
-            // Children in the order's own order, the first on top.
-            let children: Vec<usize> = in_order
-                .iter()
-                .copied()
-                .filter(|&child| parent_of(child) == Some(lane))
-                .collect();
-            stack.extend(children.into_iter().rev());
-        }
-    }
-    // Any left, as a cycle would leave them, keep their place.
-    for &(lane, span) in &lanes {
-        if !ordered.iter().any(|&(l, _)| l == lane) {
-            ordered.push((lane, span));
-        }
-    }
-    // Each such stash goes right before its line, so it takes the row above
-    // the line's and the line the one under it.
-    for (k, over) in stash_over.iter().enumerate() {
-        let Some(line) = *over else {
-            continue;
-        };
-        let lane = stash_lane(k);
-        let Some(at) = ordered.iter().position(|&(l, _)| l == lane) else {
-            continue;
-        };
-        let stash = ordered.remove(at);
-        let to = ordered
+        // Rows of worktrees off the middle of the main line, and stash rows,
+        // are placed apart, above the main row. Worktrees off the middle of
+        // another line stay below, near it: going up they would cross every
+        // row between; so do worktrees stacked under another at a tip.
+        let base = self.base;
+        let stash_lane0 = self.stash_lane(0);
+        let mut lanes: Vec<(usize, (f32, f32))> = (1..stash_lane0)
+            .filter(|&lane| !(base..stash_lane0).contains(&lane) || { !self.mid_lane(lane - base) })
+            .chain(
+                self.framed_up
+                    .iter()
+                    .filter(|&&w| !self.goes_up(w))
+                    .map(|&w| self.framed_lane(w)),
+            )
+            .chain(
+                (0..self.stash_rows.len())
+                    .filter(|&k| self.stash_over[k].is_some())
+                    .map(|k| self.stash_lane(k)),
+            )
+            .chain((0..self.run_nodes.len()).map(|k| self.run_lane(k)))
+            .filter_map(|lane| Some((lane, spans[lane]?)))
+            .collect();
+        // Worktree rows come right after merged branches, newest first by the chosen
+        // commit; other lanes follow by where they start.
+        let mut times: Vec<Option<(i64, i64)>> = vec![None; lane_count];
+        for (i, node) in graph
+            .nodes
             .iter()
-            .position(|&(l, _)| l == line)
-            .unwrap_or(ordered.len());
-        ordered.insert(to, stash);
-    }
-    let stash_of_lane = |lane: usize| {
-        (0..stash_rows.len())
-            .find(|&k| stash_lane(k) == lane)
-            .and_then(|k| stash_over[k])
-    };
-    let fits = |row: &[(f32, f32)], (start, end): (f32, f32)| {
-        row.iter()
-            .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
-    };
-    let placed: Vec<usize> = ordered.iter().map(|&(lane, _)| lane).collect();
-    for &(lane, span) in &ordered {
-        // A stash or tag off the main line goes in with its line, below.
-        if stash_of_lane(lane).is_some_and(|line| placed.contains(&line)) {
-            continue;
+            .enumerate()
+            .filter(|(_, n)| n.kind != NodeKind::Uncommitted)
+        {
+            let time = times[lane_of[i]].get_or_insert((node.first_time, node.last_time));
+            *time = (time.0.min(node.first_time), time.1.max(node.last_time));
         }
-        let stepped = |lane: usize| {
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if node.kind != NodeKind::Uncommitted {
+                continue;
+            }
+            let parent = &graph.nodes[node.parents[0]];
+            let lane = self.row(i);
+            times[lane].get_or_insert((parent.last_time, parent.last_time));
+        }
+
+        let time = |lane: usize| {
+            let (first, last) = times[lane].unwrap_or_default();
+            match order {
+                WorktreeOrder::ForkPoint | WorktreeOrder::LastCommit => last,
+                WorktreeOrder::FirstCommit => first,
+            }
+        };
+        // Merged branches come first, named or not: their way back to the main
+        // row then crosses no other row. Branches come next, checked out in a
+        // worktree or not, so a checkout leaves the rows where they were.
+        // A lane that runs on to the list, a worktree's or a branch's lead,
+        // crosses the rows under it all the way: the later it starts, the
+        // nearer its line it goes, so the way down to one starting later
+        // crosses none of them, merged or not.
+        // A worktree's lead on a row of its own, stepping down from the
+        // branch's, counts as the branch's.
+        let runs_on = |lane: usize| spans[lane].is_some_and(|(_, end)| end.is_infinite());
+        let leads = |lane: usize| {
+            runs_on(lane)
+                || (0..lane_count).any(|l| step_from.get(l) == Some(&Some(lane)) && runs_on(l))
+        };
+        let group = |lane: usize| match (touches_main[lane], named[lane]) {
+            (true, _) if returns[lane] && !leads(lane) => 0,
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, _) if leads(lane) => 2,
+            (false, _) => 3,
+        };
+        // A lane's name, by the refs at its newest node, to keep lanes the rest
+        // can't tell apart in a set order.
+        let mut names: Vec<Option<(i64, &str)>> = vec![None; lane_count];
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if node.kind == NodeKind::Uncommitted {
+                continue;
+            }
+            if let Some(name) = node.refs.first() {
+                let lane = lane_of[i];
+                if names[lane].is_none_or(|(time, _)| node.last_time > time) {
+                    names[lane] = Some((node.last_time, name.as_str()));
+                }
+            }
+        }
+        // Lanes alike in all else: the latest work first, then by name.
+        let tie = |a: usize, b: usize| {
+            let last = |lane: usize| times[lane].map_or(0, |(_, last)| last);
+            last(b)
+                .cmp(&last(a))
+                .then_with(|| names[a].map(|(_, n)| n).cmp(&names[b].map(|(_, n)| n)))
+        };
+        lanes.sort_by(|&(a, a_span), &(b, b_span)| {
+            group(a)
+                .cmp(&group(b))
+                .then_with(|| match (group(a), order) {
+                    // A row that starts further left goes further down: rows above
+                    // it start later, so its way down passes none of them.
+                    // Merged first where alike: its way back up then crosses
+                    // no row of one starting with it.
+                    (1, WorktreeOrder::ForkPoint) => b_span
+                        .0
+                        .total_cmp(&a_span.0)
+                        .then_with(|| returns[b].cmp(&returns[a]))
+                        .then_with(|| time(b).cmp(&time(a))),
+                    (1, _) => returns[b]
+                        .cmp(&returns[a])
+                        .then_with(|| time(b).cmp(&time(a))),
+                    (2, _) => b_span
+                        .0
+                        .total_cmp(&a_span.0)
+                        .then_with(|| time(b).cmp(&time(a))),
+                    // Off the main row and back: the one that ends first nearest
+                    // it, so a lane inside another's run crosses it neither going
+                    // out nor coming back.
+                    (0, _) if returns[a] || returns[b] => a_span
+                        .1
+                        .total_cmp(&b_span.1)
+                        .then_with(|| a_span.0.total_cmp(&b_span.0)),
+                    // Off it for good: where it ends crosses nothing. One that
+                    // starts further left goes further down, its way down
+                    // passing no row above.
+                    (0, _) => b_span.0.total_cmp(&a_span.0),
+                    _ => a_span.0.total_cmp(&b_span.0),
+                })
+                .then_with(|| tie(a, b))
+        });
+        lanes
+    }
+
+    /// The sorted lanes with each stack in whole: each lane right after the
+    /// one it steps down from, whatever its own place in the order, so it
+    /// knows that one's row and no other lane comes between; and each stash
+    /// or tag off a line right before that line.
+    fn stacked(
+        &self,
+        lanes: Vec<(usize, (f32, f32))>,
+        step_from: &[Option<usize>],
+    ) -> Vec<(usize, (f32, f32))> {
+        let in_order: Vec<usize> = lanes.iter().map(|&(lane, _)| lane).collect();
+        let parent_of = |lane: usize| {
             step_from
                 .get(lane)
                 .copied()
                 .flatten()
-                .map_or(1, |from| row_of[from] + 1)
+                .filter(|from| in_order.contains(from))
         };
-        // The line's stashes and tags, packed into rows of their own, the
-        // first right above the line.
-        let mut tags: Vec<Vec<(usize, (f32, f32))>> = Vec::new();
-        if stash_of_lane(lane).is_none() {
-            let mut own: Vec<(usize, (f32, f32))> = (0..stash_rows.len())
-                .filter(|&k| stash_over[k] == Some(lane))
-                .filter_map(|k| Some((stash_lane(k), spans[stash_lane(k)]?)))
-                .collect();
-            own.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
-            for tag in own {
-                match tags.iter().position(|row| {
-                    let spans: Vec<(f32, f32)> = row.iter().map(|&(_, span)| span).collect();
-                    fits(&spans, tag.1)
-                }) {
-                    Some(row) => tags[row].push(tag),
-                    None => tags.push(vec![tag]),
+        let mut ordered: Vec<(usize, (f32, f32))> = Vec::with_capacity(lanes.len());
+        let mut stack: Vec<usize> = Vec::new();
+        for &(root, _) in lanes.iter().filter(|&&(lane, _)| parent_of(lane).is_none()) {
+            stack.push(root);
+            while let Some(lane) = stack.pop() {
+                if let Some(&found) = lanes.iter().find(|&&(l, _)| l == lane) {
+                    ordered.push(found);
                 }
+                // Children in the order's own order, the first on top.
+                let children: Vec<usize> = in_order
+                    .iter()
+                    .copied()
+                    .filter(|&child| parent_of(child) == Some(lane))
+                    .collect();
+                stack.extend(children.into_iter().rev());
             }
         }
-        // The line and its tags as one block, so nothing comes between: the
-        // first row from which all of it has room.
-        let t = tags.len();
-        let free_at = |row: usize, spans: &[(f32, f32)]| {
-            rows.get(row)
-                .is_none_or(|have| spans.iter().all(|&span| fits(have, span)))
-        };
-        let top = (stepped(lane).max(1)..)
-            .find(|&top| {
-                (0..t).all(|j| {
-                    let spans: Vec<(f32, f32)> = tags[j].iter().map(|&(_, s)| s).collect();
-                    free_at(top + t - 1 - j, &spans)
-                }) && free_at(top + t, &[span])
-            })
-            .unwrap_or(rows.len());
-        if rows.len() <= top + t {
-            rows.resize(top + t + 1, Vec::new());
-        }
-        for (j, row) in tags.iter().enumerate() {
-            for &(tag, tag_span) in row {
-                rows[top + t - 1 - j].push(tag_span);
-                row_of[tag] = top + t - 1 - j;
+        // Any left, as a cycle would leave them, keep their place.
+        for &(lane, span) in &lanes {
+            if !ordered.iter().any(|&(l, _)| l == lane) {
+                ordered.push((lane, span));
             }
         }
-        rows[top + t].push(span);
-        row_of[lane] = top + t;
+        // Each such stash goes right before its line, so it takes the row above
+        // the line's and the line the one under it.
+        for (k, over) in self.stash_over.iter().enumerate() {
+            let Some(line) = *over else {
+                continue;
+            };
+            let lane = self.stash_lane(k);
+            let Some(at) = ordered.iter().position(|&(l, _)| l == lane) else {
+                continue;
+            };
+            let stash = ordered.remove(at);
+            let to = ordered
+                .iter()
+                .position(|&(l, _)| l == line)
+                .unwrap_or(ordered.len());
+            ordered.insert(to, stash);
+        }
+        ordered
     }
 
-    // Branches go down from the main row; stashes, set-aside work rather
-    // than history, go up: each takes the first row above with room for it,
-    // the nearest first.
-    // Worktrees on a commit with something after it go up too, as stashes
-    // do: they are where work stands, off the history, not a branch of it.
-    // The row that ends first comes nearest the main row, as below it: a
-    // stash, ending at its label, sits under a worktree whose lead runs on
-    // to the list, so the stash's way up crosses no worktree's lead.
-    let mut above: Vec<Vec<(f32, f32)>> = Vec::new();
-    let mut above_row: Vec<Option<usize>> = vec![None; lane_count];
-    let mut up: Vec<(usize, (f32, f32))> = (0..detached.len())
-        .filter(|&k| mid_lane(k))
-        .map(|k| base + k)
-        .chain(
-            framed_up
-                .iter()
-                .filter(|&&w| goes_up(w))
-                .map(|&w| framed_lane(w)),
-        )
-        .chain(
-            (0..stash_rows.len())
-                .filter(|&k| stash_over[k].is_none())
-                .map(stash_lane),
-        )
-        .filter_map(|lane| Some((lane, spans[lane]?)))
-        .collect();
-    up.sort_by(|a, b| a.1.1.total_cmp(&b.1.1).then(a.1.0.total_cmp(&b.1.0)));
-    for (lane, (start, end)) in up {
-        let free = |row: &Vec<(f32, f32)>| {
+    /// Places the lanes in rows from the main one down: each takes the
+    /// first row with a free stretch for it; a stair, one below the lane it
+    /// steps down from. The row of each lane, and how many rows there are.
+    fn rows_below(
+        &self,
+        ordered: &[(usize, (f32, f32))],
+        spans: &[Option<(f32, f32)>],
+        step_from: &[Option<usize>],
+    ) -> (Vec<usize>, usize) {
+        let mut row_of = vec![0; self.count()];
+        let mut rows: Vec<Vec<(f32, f32)>> = vec![Vec::new()];
+        let stash_of_lane = |lane: usize| {
+            (0..self.stash_rows.len())
+                .find(|&k| self.stash_lane(k) == lane)
+                .and_then(|k| self.stash_over[k])
+        };
+        let fits = |row: &[(f32, f32)], (start, end): (f32, f32)| {
             row.iter()
                 .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
         };
-        let row = match above.iter().position(free) {
-            Some(row) => row,
-            None => {
-                above.push(Vec::new());
-                above.len() - 1
+        let placed: Vec<usize> = ordered.iter().map(|&(lane, _)| lane).collect();
+        for &(lane, span) in ordered {
+            // A stash or tag off the main line goes in with its line, below.
+            if stash_of_lane(lane).is_some_and(|line| placed.contains(&line)) {
+                continue;
             }
-        };
-        above[row].push((start, end));
-        above_row[lane] = Some(row);
-    }
-    let shift = above.len() as f32 * style().row_height;
-    let above_y = |row: usize| {
-        z(PAD_Y) + shift - (row + 1) as f32 * style().row_height + style().row_height / 2.
-    };
-    let row_y = |lane: usize| match above_row[lane] {
-        Some(row) => above_y(row),
-        None => {
-            z(PAD_Y) + shift + row_of[lane] as f32 * style().row_height + style().row_height / 2.
-        }
-    };
-    let nodes: Vec<(f32, f32, f32)> = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, _)| (xs[i].0, xs[i].1, row_y(lane_row(i))))
-        .collect();
-    let runs: Vec<(usize, f32)> = run_nodes
-        .iter()
-        .enumerate()
-        .map(|(k, &i)| (i, row_y(run_lane(k))))
-        .collect();
-    let stashes: Vec<StashPlace> = stash_rows
-        .into_iter()
-        .enumerate()
-        .map(|(k, (node, name, tag))| StashPlace {
-            node,
-            name,
-            tag,
-            x: stash_x[k],
-            y: row_y(stash_lane(k)),
-        })
-        .collect();
-    // A row of squares after a commit gets one lead, from the commit; a
-    // worktree on a row of its own starts at its square. The list starts past
-    // the labels of the commits those leads leave.
-    let mut leads: Vec<(f32, f32, Vec<usize>)> = Vec::new();
-    for (parent, group) in worktrees.iter().enumerate() {
-        // From the commit, under its squares and labels, which hide it, so it
-        // shows right where they end.
-        if !group.is_empty() {
-            let from = xs[parent].1 + style().dot / 2.;
-            leads.push((from, nodes[parent].2, group.clone()));
-        }
-    }
-    for &worktree in &detached {
-        leads.push((
-            xs[worktree].1 + symbol() / 2. + z(3.),
-            nodes[worktree].2,
-            vec![worktree],
-        ));
-    }
-    // A framed worktree's lead leaves its commit and runs under the commit's
-    // labels, which hide it, so it shows right where they end, however wide
-    // they turn out.
-    for &worktree in &framed {
-        let parent = graph.nodes[worktree].parents[0];
-        match framed_up.contains(&worktree) {
-            // On a row of its own: from past the way off the frame.
-            true => {
-                let from = xs[parent].1 + style().dot / 2. + z(FORK_GAP);
-                leads.push((from, nodes[worktree].2, vec![worktree]));
+            let stepped = |lane: usize| {
+                step_from
+                    .get(lane)
+                    .copied()
+                    .flatten()
+                    .map_or(1, |from| row_of[from] + 1)
+            };
+            // The line's stashes and tags, packed into rows of their own, the
+            // first right above the line.
+            let mut tags: Vec<Vec<(usize, (f32, f32))>> = Vec::new();
+            if stash_of_lane(lane).is_none() {
+                let mut own: Vec<(usize, (f32, f32))> = (0..self.stash_rows.len())
+                    .filter(|&k| self.stash_over[k] == Some(lane))
+                    .filter_map(|k| Some((self.stash_lane(k), spans[self.stash_lane(k)]?)))
+                    .collect();
+                own.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+                for tag in own {
+                    match tags.iter().position(|row| {
+                        let spans: Vec<(f32, f32)> = row.iter().map(|&(_, span)| span).collect();
+                        fits(&spans, tag.1)
+                    }) {
+                        Some(row) => tags[row].push(tag),
+                        None => tags.push(vec![tag]),
+                    }
+                }
             }
-            false => {
+            // The line and its tags as one block, so nothing comes between: the
+            // first row from which all of it has room.
+            let t = tags.len();
+            let free_at = |row: usize, spans: &[(f32, f32)]| {
+                rows.get(row)
+                    .is_none_or(|have| spans.iter().all(|&span| fits(have, span)))
+            };
+            let top = (stepped(lane).max(1)..)
+                .find(|&top| {
+                    (0..t).all(|j| {
+                        let spans: Vec<(f32, f32)> = tags[j].iter().map(|&(_, s)| s).collect();
+                        free_at(top + t - 1 - j, &spans)
+                    }) && free_at(top + t, &[span])
+                })
+                .unwrap_or(rows.len());
+            if rows.len() <= top + t {
+                rows.resize(top + t + 1, Vec::new());
+            }
+            for (j, row) in tags.iter().enumerate() {
+                for &(tag, tag_span) in row {
+                    rows[top + t - 1 - j].push(tag_span);
+                    row_of[tag] = top + t - 1 - j;
+                }
+            }
+            rows[top + t].push(span);
+            row_of[lane] = top + t;
+        }
+        (row_of, rows.len())
+    }
+
+    /// Places the lanes that go up from the main row. Branches go down
+    /// from it; stashes, set-aside work rather than history, go up: each
+    /// takes the first row above with room for it, the nearest first.
+    /// Worktrees on a commit with something after it go up too, as stashes
+    /// do: they are where work stands, off the history, not a branch of it.
+    /// The row that ends first comes nearest the main row, as below it: a
+    /// stash, ending at its label, sits under a worktree whose lead runs on
+    /// to the list, so the stash's way up crosses no worktree's lead.
+    /// The row above of each lane that goes up, and how many rows there are.
+    fn rows_above(&self, spans: &[Option<(f32, f32)>]) -> (Vec<Option<usize>>, usize) {
+        let mut above: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut above_row: Vec<Option<usize>> = vec![None; self.count()];
+        let mut up: Vec<(usize, (f32, f32))> = (0..self.worktrees.detached.len())
+            .filter(|&k| self.mid_lane(k))
+            .map(|k| self.base + k)
+            .chain(
+                self.framed_up
+                    .iter()
+                    .filter(|&&w| self.goes_up(w))
+                    .map(|&w| self.framed_lane(w)),
+            )
+            .chain(
+                (0..self.stash_rows.len())
+                    .filter(|&k| self.stash_over[k].is_none())
+                    .map(|k| self.stash_lane(k)),
+            )
+            .filter_map(|lane| Some((lane, spans[lane]?)))
+            .collect();
+        up.sort_by(|a, b| a.1.1.total_cmp(&b.1.1).then(a.1.0.total_cmp(&b.1.0)));
+        for (lane, (start, end)) in up {
+            let free = |row: &Vec<(f32, f32)>| {
+                row.iter()
+                    .all(|&(s, e)| end + z(ROW_GAP) < s || e + z(ROW_GAP) < start)
+            };
+            let row = match above.iter().position(free) {
+                Some(row) => row,
+                None => {
+                    above.push(Vec::new());
+                    above.len() - 1
+                }
+            };
+            above[row].push((start, end));
+            above_row[lane] = Some(row);
+        }
+        (above_row, above.len())
+    }
+
+    /// The dashed leads to the worktree list, one a row. A row of squares
+    /// after a commit gets one lead, from the commit; a worktree on a row
+    /// of its own starts at its square.
+    fn leads(&self, xs: &[(f32, f32)], nodes: &[(f32, f32, f32)]) -> Vec<(f32, f32, Vec<usize>)> {
+        let graph = self.graph;
+        let mut leads: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for (parent, group) in self.worktrees.at_tip.iter().enumerate() {
+            // From the commit, under its squares and labels, which hide it, so it
+            // shows right where they end.
+            if !group.is_empty() {
                 let from = xs[parent].1 + style().dot / 2.;
-                leads.push((from, nodes[parent].2, vec![worktree]));
+                leads.push((from, nodes[parent].2, group.clone()));
             }
         }
-    }
-    // Leads on one row merge into one, from its leftmost start, and their
-    // worktrees share the row of the list, in the order their leads start.
-    leads.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
-    let mut merged: Vec<(f32, f32, Vec<usize>)> = Vec::new();
-    for (from, y, group) in leads {
-        match merged.last_mut() {
-            Some(last) if last.1 == y => last.2.extend(group),
-            _ => merged.push((from, y, group)),
+        for &worktree in &self.worktrees.detached {
+            leads.push((
+                xs[worktree].1 + symbol() / 2. + z(3.),
+                nodes[worktree].2,
+                vec![worktree],
+            ));
         }
-    }
-    let leads = merged;
-    let labels_end = worktrees
-        .iter()
-        .enumerate()
-        .filter(|(_, group)| !group.is_empty())
-        .map(|(parent, _)| parent)
-        .chain(framed.iter().map(|&w| graph.nodes[w].parents[0]))
-        .map(|parent| tags_start(parent, &xs) + labels_width(graph, &graph.nodes[parent]));
-    let own_labels_end = detached.iter().filter_map(|&w| {
-        let name = own_row_branch(graph, &detached, w)?;
-        Some(xs[w].1 + symbol() / 2. + z(TAG_GAP) + label_width(name) + extras_width(graph, name))
-    });
-    let right = spans
-        .iter()
-        .flatten()
-        .map(|span| span.1)
-        .chain(own_labels_end)
-        .filter(|end| end.is_finite())
-        .chain(xs.iter().map(|x| x.1 + symbol()))
-        .chain(leads.iter().map(|lead| lead.0))
-        .chain(labels_end)
-        .fold(0., f32::max);
-    let column = right + z(COLUMN_GAP);
-    let mut list_x = vec![None; graph.nodes.len()];
-    let mut list = 0.;
-    for (_, _, group) in &leads {
-        let mut x = 0.;
-        for &worktree in group {
-            list_x[worktree] = Some(column + x);
-            let node = &graph.nodes[worktree];
-            // Its branch's standing shows on the branch's own label.
-            x += label_width(&worktree_label(node, WorktreeNames::Folder)) + z(AGE_WIDTH);
+        // A framed worktree's lead leaves its commit and runs under the commit's
+        // labels, which hide it, so it shows right where they end, however wide
+        // they turn out.
+        for &worktree in &self.worktrees.framed {
+            let parent = graph.nodes[worktree].parents[0];
+            match self.framed_up.contains(&worktree) {
+                // On a row of its own: from past the way off the frame.
+                true => {
+                    let from = xs[parent].1 + style().dot / 2. + z(FORK_GAP);
+                    leads.push((from, nodes[worktree].2, vec![worktree]));
+                }
+                false => {
+                    let from = xs[parent].1 + style().dot / 2.;
+                    leads.push((from, nodes[parent].2, vec![worktree]));
+                }
+            }
         }
-        list = f32::max(list, x);
+        // Leads on one row merge into one, from its leftmost start, and their
+        // worktrees share the row of the list, in the order their leads start.
+        leads.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        let mut merged: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for (from, y, group) in leads {
+            match merged.last_mut() {
+                Some(last) if last.1 == y => last.2.extend(group),
+                _ => merged.push((from, y, group)),
+            }
+        }
+        merged
     }
-    Layout {
-        nodes,
-        detached,
-        framed,
-        column,
-        leads,
-        list_x,
-        stashes,
-        runs,
-        width: column + list + z(PAD_X),
-        height: z(PAD_Y) + shift + rows.len() as f32 * style().row_height,
+
+    /// The worktree list: where it starts, past the labels of the commits
+    /// the leads leave; where each worktree's tag sits in it; and how wide
+    /// it is.
+    fn list(
+        &self,
+        xs: &[(f32, f32)],
+        spans: &[Option<(f32, f32)>],
+        leads: &[(f32, f32, Vec<usize>)],
+    ) -> (f32, Vec<Option<f32>>, f32) {
+        let graph = self.graph;
+        let detached = &self.worktrees.detached;
+        let labels_end = self
+            .worktrees
+            .at_tip
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| !group.is_empty())
+            .map(|(parent, _)| parent)
+            .chain(
+                self.worktrees
+                    .framed
+                    .iter()
+                    .map(|&w| graph.nodes[w].parents[0]),
+            )
+            .map(|parent| tags_start(parent, xs) + labels_width(graph, &graph.nodes[parent]));
+        let own_labels_end = detached.iter().filter_map(|&w| {
+            let name = own_row_branch(graph, detached, w)?;
+            Some(
+                xs[w].1
+                    + symbol() / 2.
+                    + z(TAG_GAP)
+                    + label_width(name)
+                    + extras_width(graph, name),
+            )
+        });
+        let right = spans
+            .iter()
+            .flatten()
+            .map(|span| span.1)
+            .chain(own_labels_end)
+            .filter(|end| end.is_finite())
+            .chain(xs.iter().map(|x| x.1 + symbol()))
+            .chain(leads.iter().map(|lead| lead.0))
+            .chain(labels_end)
+            .fold(0., f32::max);
+        let column = right + z(COLUMN_GAP);
+        let mut list_x = vec![None; graph.nodes.len()];
+        let mut list = 0.;
+        for (_, _, group) in leads {
+            let mut x = 0.;
+            for &worktree in group {
+                list_x[worktree] = Some(column + x);
+                let node = &graph.nodes[worktree];
+                // Its branch's standing shows on the branch's own label.
+                x += label_width(&worktree_label(node, WorktreeNames::Folder)) + z(AGE_WIDTH);
+            }
+            list = f32::max(list, x);
+        }
+        (column, list_x, list)
     }
 }
 

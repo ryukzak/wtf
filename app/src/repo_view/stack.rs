@@ -399,7 +399,7 @@ impl RepoView {
     pub(super) fn set_wrap(&mut self, wrap: WrapMode, window: &mut Window, cx: &mut Context<Self>) {
         self.diff_pane.wrap = wrap;
         self.diff_pane.x.set(0.);
-        self.snapshot_x.set(0.);
+        self.snapshot.x.set(0.);
         self.sync_wrap(window, cx);
         cx.notify();
     }
@@ -570,9 +570,9 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) {
         let dx = f32::from(event.delta.pixel_delta(px(diff_view::row_height())).x);
-        let x = (self.snapshot_x.get() - dx).clamp(0., self.snapshot_max_x.get());
-        if x != self.snapshot_x.get() {
-            self.snapshot_x.set(x);
+        let x = (self.snapshot.x.get() - dx).clamp(0., self.snapshot.max_x.get());
+        if x != self.snapshot.x.get() {
+            self.snapshot.x.set(x);
             cx.notify();
         }
     }

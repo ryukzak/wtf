@@ -215,7 +215,7 @@ impl RepoView {
         self.set_message(text, letter);
         self.draft.message_cursor = Some(cursor);
         if at_end {
-            self.message_scroll.scroll_to_bottom();
+            self.messages.scroll.scroll_to_bottom();
         }
     }
 
@@ -502,7 +502,7 @@ impl RepoView {
                             .text_size(px(message_size))
                             .line_height(px(MESSAGE_LINE * message_size))
                             .overflow_y_scroll()
-                            .track_scroll(&self.message_scroll)
+                            .track_scroll(&self.messages.scroll)
                             .p(px(6.))
                             .rounded(px(4.))
                             .border_1()

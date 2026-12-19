@@ -109,7 +109,7 @@ impl RepoView {
             return;
         }
         self.snapshot.searching = Some(wanted.clone());
-        self.snapshot_tasks.search = Some(cx.spawn(async move |this, cx| {
+        self.snapshot.tasks.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_PAUSE).await;
             let found = cx
                 .background_executor()
@@ -158,7 +158,7 @@ impl RepoView {
         match line {
             Some(_) if self.snapshot_text_is_current(&path) => self.scroll_to_found(),
             Some(_) => {}
-            None => self.snapshot_scroll.scroll_to_item(0, ScrollStrategy::Top),
+            None => self.snapshot.scroll.scroll_to_item(0, ScrollStrategy::Top),
         }
         // Its changes load too, for its tints.
         let index = self.files.iter().position(|file| file.path() == path);
@@ -171,7 +171,8 @@ impl RepoView {
     /// Scrolls the open file to the line found in it, once its text is in.
     pub(super) fn scroll_to_found(&mut self) {
         if let Some((_, line)) = &self.snapshot.found_line {
-            self.snapshot_goto
+            self.snapshot
+                .goto
                 .set(Some(((*line as usize).saturating_sub(1), None)));
         }
     }

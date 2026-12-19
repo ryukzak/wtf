@@ -27,9 +27,9 @@ pub use attention::{Attention, Scope};
 pub use channels::{add_channel, channel_patterns, glob, is_channel, remove_channel};
 pub use console::{CommandKind, LogEntry, Running, log_seq, log_since, running};
 pub use git::{
-    activity, changed_files, commit, discard, discard_lines, head_message, push, range_commits,
-    reword, stage, stage_lines, stash_files, state_stamp, switch, unstage, watched_folders,
-    worktree_status,
+    activity, changed_files, commit, discard, discard_lines, head_message, is_ignored, push,
+    range_commits, reword, stage, stage_lines, stash_files, state_stamp, switch, unstage,
+    watched_folders, worktree_status,
 };
 pub use pick::{
     Forecast, has_commit, has_merges, merge_into_branch, pick_forecast, pick_onto_branch, picking,

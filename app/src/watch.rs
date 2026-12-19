@@ -178,17 +178,7 @@ impl Ignored {
         if folder {
             name.push("/");
         }
-        // Exit 0: ignored; 1: not; anything else: not, so the change counts.
-        let ignored = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["check-ignore", "-q", "--"])
-            .arg(&name)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let ignored = wtf_core::is_ignored(root, &name);
         self.known.insert(path.to_path_buf(), ignored);
         ignored
     }

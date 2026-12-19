@@ -228,12 +228,12 @@ impl RepoView {
     /// Where in the Snapshot file the mouse at `position` over its row
     /// `shown` is nearest: the line, and the byte in it.
     fn snapshot_at(&self, shown: usize, position: Point<Pixels>, window: &Window) -> TextAt {
-        let bounds = self.snapshot_scroll.0.borrow().base_handle.bounds();
+        let bounds = self.snapshot.scroll.0.borrow().base_handle.bounds();
         let x = f32::from(position.x - bounds.origin.x) - diff_view::gutter_width()
-            + self.snapshot_x.get();
+            + self.snapshot.x.get();
         let width = stack::code_char_width(window).max(1.);
         let column = (x / width).round().max(0.) as usize;
-        let row = self.snapshot_rows.borrow().get(shown).copied();
+        let row = self.snapshot.rows.borrow().get(shown).copied();
         let Some(super::SnapshotRow { line, start, end }) = row else {
             return TextAt {
                 row: shown,
@@ -262,8 +262,8 @@ impl RepoView {
             return;
         };
         let TextAt { row, byte } = self.snapshot_at(row, event.position, window);
-        self.selecting_snapshot = true;
-        match &mut self.snapshot_selection {
+        self.snapshot.selecting = true;
+        match &mut self.snapshot.selection {
             Some((shown, _, head)) if event.modifiers.shift && *shown == path => {
                 *head = TextAt { row, byte };
             }
@@ -274,7 +274,7 @@ impl RepoView {
                     2 => word_around(text, byte),
                     _ => (0, text.len()),
                 };
-                self.snapshot_selection =
+                self.snapshot.selection =
                     Some((path, TextAt { row, byte: start }, TextAt { row, byte: end }));
             }
         }
@@ -290,15 +290,15 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.selecting_snapshot {
+        if !self.snapshot.selecting {
             return;
         }
         if event.pressed_button != Some(gpui::MouseButton::Left) {
-            self.selecting_snapshot = false;
+            self.snapshot.selecting = false;
             return;
         }
         let head = self.snapshot_at(row, event.position, window);
-        if let Some((_, _, at)) = &mut self.snapshot_selection
+        if let Some((_, _, at)) = &mut self.snapshot.selection
             && *at != head
         {
             *at = head;
@@ -308,7 +308,7 @@ impl RepoView {
 
     /// Copies the text selected in the Snapshot file; false with none.
     pub(super) fn copy_snapshot_text(&self, cx: &mut Context<Self>) -> bool {
-        let Some((path, anchor, head)) = &self.snapshot_selection else {
+        let Some((path, anchor, head)) = &self.snapshot.selection else {
             return false;
         };
         if self.snapshot.path.as_ref() != Some(path) || anchor == head {
