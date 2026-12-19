@@ -637,25 +637,8 @@ pub struct RepoView {
     pending_commit: Option<String>,
     /// The commit list beside the diff: how it was last drawn and its folds.
     commit_list: lists::CommitList,
-    message_scroll: ScrollHandle,
-    /// A commit message being edited: the commit, the worktree whose latest
-    /// commit it is, and the text so far.
-    rewording: Option<(String, String, crate::text_field::Field)>,
-    /// Text picked in a commit's message: the commit, where the pick started
-    /// and where it ends, and whether a drag is extending it.
-    message_selection: Option<(String, usize, usize)>,
-    /// Summaries of selections of several commits, by their commits: `None`
-    /// while the model writes one.
-    summaries: HashMap<String, Option<Result<wtf_core::Summary, String>>>,
-    /// Summaries asked for again, shown until the new ones come.
-    replaced_summaries: HashMap<String, wtf_core::Summary>,
-    /// The commits' own subjects show under a summary.
-    show_subjects: bool,
-    selecting_message: bool,
-    message_focus: FocusHandle,
-    /// The commit whose hash was just copied, shown so for a moment.
-    copied: Option<String>,
-    reword_focus: FocusHandle,
+    /// The commit header's messages: their selection, rewording and summaries.
+    messages: header::Messages,
     /// Paths of files folded to their headers in the all-files view.
     folded: HashSet<String>,
     /// With more files than [`MAX_STACKED_FILES`] they all start folded:
@@ -884,16 +867,7 @@ impl RepoView {
             drafts: HashMap::new(),
             commit_focus: cx.focus_handle(),
             pending_commit: None,
-            message_scroll: ScrollHandle::new(),
-            rewording: None,
-            message_selection: None,
-            summaries: HashMap::new(),
-            replaced_summaries: HashMap::new(),
-            show_subjects: false,
-            selecting_message: false,
-            message_focus: cx.focus_handle(),
-            copied: None,
-            reword_focus: cx.focus_handle(),
+            messages: header::Messages::new(cx),
             folded: HashSet::new(),
             unfolded: HashSet::new(),
             folded_sections: [false; 2],
@@ -2549,7 +2523,7 @@ impl RepoView {
             if std::mem::take(&mut previous.writing_message) {
                 (previous.suggest_task, previous.suggest_key) = (None, None);
             }
-            self.message_scroll.set_offset(point(px(0.), px(0.)));
+            self.messages.scroll.set_offset(point(px(0.), px(0.)));
             if let Some(path) = previous.worktree.clone() {
                 self.drafts.insert(path, previous);
             }
@@ -3995,7 +3969,7 @@ impl Render for RepoView {
                     &this.overlays.goto_focus,
                     &this.attention_search_focus,
                     &this.overlays.prune.focus,
-                    &this.reword_focus,
+                    &this.messages.reword_focus,
                 ]
                 .iter()
                 .any(|focus| focus.is_focused(window));
@@ -4089,7 +4063,7 @@ impl Render for RepoView {
                     return;
                 }
                 if keystroke.modifiers.platform && keystroke.key == "a" && !typing {
-                    this.message_selection = None;
+                    this.messages.selection = None;
                     if !this.narrowed.is_empty() {
                         this.show_all_commits(cx);
                     }

@@ -655,12 +655,13 @@ impl RepoView {
             LineRow::Unpushed { count, key } => {
                 // What the model makes of them, under the title.
                 let size = (preferences::ui_size() * 0.7).round();
-                let (title, waiting) = match self.summaries.get(&key) {
+                let (title, waiting) = match self.messages.summaries.get(&key) {
                     Some(Some(Ok(summary))) if preferences::summaries() => {
                         (summary.header.clone(), false)
                     }
                     Some(None) => (
-                        self.replaced_summaries
+                        self.messages
+                            .replaced
                             .get(&key)
                             .filter(|_| preferences::summaries())
                             .map(|old| old.header.clone())
@@ -986,11 +987,12 @@ impl RepoView {
             .last()
             .map_or(node.last_time, |commit| commit.time);
         let age = short_age(time, now_seconds());
-        let (title, waiting) = match self.summaries.get(&bar_summary_key(node)) {
+        let (title, waiting) = match self.messages.summaries.get(&bar_summary_key(node)) {
             Some(Some(Ok(summary))) if preferences::summaries() => (summary.header.clone(), false),
             // Asked for again: the old one until the new one comes.
             Some(None) => (
-                self.replaced_summaries
+                self.messages
+                    .replaced
                     .get(&bar_summary_key(node))
                     .filter(|_| preferences::summaries())
                     .map(|old| old.header.clone())
@@ -1010,6 +1012,7 @@ impl RepoView {
         let detail = format!("{count} · {age}");
         let summarized = !waiting
             && self
+                .messages
                 .summaries
                 .get(&bar_summary_key(node))
                 .is_some_and(|summary| matches!(summary, Some(Ok(_))) && preferences::summaries());
@@ -1141,7 +1144,7 @@ impl RepoView {
                 LineRow::Unpushed { key, .. } if !key.is_empty() => Some(key.clone()),
                 _ => None,
             });
-        if let Some(key) = unpushed.filter(|key| !self.summaries.contains_key(key)) {
+        if let Some(key) = unpushed.filter(|key| !self.messages.summaries.contains_key(key)) {
             self.request_unpushed_summary(key, cx);
             return;
         }
@@ -1152,10 +1155,9 @@ impl RepoView {
             .iter()
             .copied()
             .find(|&node| {
-                self.graph
-                    .nodes
-                    .get(node)
-                    .is_some_and(|node| !self.summaries.contains_key(&bar_summary_key(node)))
+                self.graph.nodes.get(node).is_some_and(|node| {
+                    !self.messages.summaries.contains_key(&bar_summary_key(node))
+                })
             });
         if let Some(node) = next {
             self.request_bar_summary(node, cx);
@@ -1209,10 +1211,10 @@ impl RepoView {
         let Some(repo) = self.repo_path.clone() else {
             return;
         };
-        if !preferences::summaries() || self.summaries.contains_key(&key) {
+        if !preferences::summaries() || self.messages.summaries.contains_key(&key) {
             return;
         }
-        self.summaries.insert(key.clone(), None);
+        self.messages.summaries.insert(key.clone(), None);
         self.commit_list.summary_running = true;
         let prompt = preferences::summary_template(&repo);
         let run = cx.background_executor().spawn(async move {
@@ -1222,7 +1224,7 @@ impl RepoView {
         cx.spawn(async move |this, cx| {
             let summary = run.await;
             this.update(cx, |this, cx| {
-                this.summaries.insert(key, Some(summary));
+                this.messages.summaries.insert(key, Some(summary));
                 this.commit_list.summary_running = false;
                 cx.notify();
             })
