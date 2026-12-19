@@ -582,7 +582,7 @@ impl RepoView {
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             let modes = Dropdown::Modes(room);
-                            this.dropdown = Some((modes, event.position));
+                            this.overlays.dropdown = Some((modes, event.position));
                             cx.notify();
                         }),
                     )

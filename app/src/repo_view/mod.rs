@@ -500,28 +500,10 @@ pub struct RepoView {
     menus_for: Option<MenuState>,
     worktree_names: WorktreeNames,
     worktree_order: WorktreeOrder,
-    context_menu: Option<(Target, Point<Pixels>)>,
-    /// The context menu's folded run open beside it.
-    context_submenu: Option<usize>,
-    prompt: Option<Prompt>,
-    prompt_focus: FocusHandle,
-    /// A worktree removal that would lose work, asking first.
-    force_removal: Option<overlays::ForceRemoval>,
+    /// The menus and dialogs over the window, and their focus.
+    overlays: overlays::Overlays,
     /// Worktrees being removed, in the background.
     removals: Vec<overlays::Removal>,
-    force_focus: FocusHandle,
-    /// The prompt's caret shows; it blinks while the prompt is open.
-    caret_on: bool,
-    blink_task: Option<Task<()>>,
-    prune: overlays::Prune,
-    goto: Option<Goto>,
-    /// The Stash picker, open on a worktree: its path and the highlighted
-    /// row, the first one running the stash.
-    stash_picker: Option<(String, usize)>,
-    /// The flags the Stash picker has on, by their place in its list.
-    stash_flags: [bool; popups::STASH_FLAGS.len()],
-    stash_focus: FocusHandle,
-    goto_focus: FocusHandle,
     /// Snapshot mode and all it shows.
     snapshot: Snapshot,
     /// The Settings' files that wrap on Auto, as last read.
@@ -552,7 +534,6 @@ pub struct RepoView {
     attention_search: crate::text_field::Field,
     attention_search_focus: FocusHandle,
     collapsed_sections: HashSet<Section>,
-    dropdown: Option<(Dropdown, Point<Pixels>)>,
     /// What shows is a branch the graph cannot draw, so a new graph keeps it.
     outside_graph: bool,
     /// The stash shown, read-only, in the staging view's sections.
@@ -853,20 +834,8 @@ impl RepoView {
             menus_for: None,
             worktree_names: WorktreeNames::FolderAndBranch,
             worktree_order: WorktreeOrder::ForkPoint,
-            context_menu: None,
-            context_submenu: None,
-            prompt: None,
-            prompt_focus: cx.focus_handle(),
-            force_removal: None,
+            overlays: overlays::Overlays::new(cx),
             removals: Vec::new(),
-            force_focus: cx.focus_handle(),
-            caret_on: true,
-            blink_task: None,
-            goto: None,
-            stash_picker: None,
-            stash_flags: [true, false, false],
-            stash_focus: cx.focus_handle(),
-            goto_focus: cx.focus_handle(),
             snapshot: Snapshot::default(),
             wrap_rule: wtf_core::TextDiff::default(),
             snapshot_search_focus: cx.focus_handle(),
@@ -874,7 +843,6 @@ impl RepoView {
             find_focus: cx.focus_handle(),
             commit_list_focus: cx.focus_handle(),
             list_had_keys: false,
-            prune: overlays::Prune::new(cx),
             open_with: popups::load_recent("open-with"),
             shell_commands: popups::load_recent("commands"),
             palette_recent: popups::load_recent("palette-recent"),
@@ -885,7 +853,6 @@ impl RepoView {
             attention_search: Default::default(),
             attention_search_focus: cx.focus_handle(),
             collapsed_sections: HashSet::new(),
-            dropdown: None,
             outside_graph: false,
             stash_view: None,
             reveal_stash: false,
@@ -3888,7 +3855,9 @@ type DiffRange = (Option<String>, Revision);
 impl Render for RepoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // An open prompt's caret blinks, from when it opened or was typed in.
-        if (self.prompt.is_some() || self.plan_editing()) && self.blink_task.is_none() {
+        if (self.overlays.prompt.is_some() || self.plan_editing())
+            && self.overlays.blink_task.is_none()
+        {
             self.blink(cx);
         }
         let theme = Theme::for_appearance(window.appearance());
@@ -4037,13 +4006,13 @@ impl Render for RepoView {
                 let keystroke = &event.keystroke;
                 // Esc closes an open menu.
                 if keystroke.key == "escape"
-                    && (this.context_menu.is_some()
-                        || this.dropdown.is_some()
+                    && (this.overlays.context_menu.is_some()
+                        || this.overlays.dropdown.is_some()
                         || this.sync_menu.is_some()
                         || this.submodule_menu)
                 {
-                    this.context_menu = None;
-                    this.dropdown = None;
+                    this.overlays.context_menu = None;
+                    this.overlays.dropdown = None;
                     this.sync_menu = None;
                     this.submodule_menu = false;
                     cx.stop_propagation();
@@ -4052,10 +4021,10 @@ impl Render for RepoView {
                 }
                 // Text fields keep ⌘A to themselves.
                 let typing = [
-                    &this.prompt_focus,
-                    &this.goto_focus,
+                    &this.overlays.prompt_focus,
+                    &this.overlays.goto_focus,
                     &this.attention_search_focus,
-                    &this.prune.focus,
+                    &this.overlays.prune.focus,
                     &this.reword_focus,
                 ]
                 .iter()
@@ -4085,7 +4054,7 @@ impl Render for RepoView {
                 // and ⌥↑ ⌥↓ from the graph.
                 let vertical = matches!(keystroke.key.as_str(), "up" | "down");
                 if vertical
-                    && this.context_menu.is_none()
+                    && this.overlays.context_menu.is_none()
                     && ((this.commit_list_focus.is_focused(window) && !modifiers.modified())
                         || (alt && !modifiers.shift && this.focus.is_focused(window)))
                 {
@@ -4097,7 +4066,7 @@ impl Render for RepoView {
                 // selected branch's last commit, as a click on its label.
                 if keystroke.key == "left"
                     && !modifiers.modified()
-                    && this.context_menu.is_none()
+                    && this.overlays.context_menu.is_none()
                     && this.commit_list_focus.is_focused(window)
                 {
                     this.focus.focus(window);
@@ -4116,14 +4085,14 @@ impl Render for RepoView {
                 if keystroke.key == "enter"
                     && !modifiers.modified()
                     && this.focus.is_focused(window)
-                    && this.context_menu.is_none()
+                    && this.overlays.context_menu.is_none()
                     && let Some(target) = this.selected_branch()
                 {
                     this.check_out_here(&target, cx);
                     cx.stop_propagation();
                     return;
                 }
-                if arrow && this.focus.is_focused(window) && this.context_menu.is_none() {
+                if arrow && this.focus.is_focused(window) && this.overlays.context_menu.is_none() {
                     match (
                         modifiers.modified(),
                         alt && !modifiers.shift,
@@ -4142,7 +4111,7 @@ impl Render for RepoView {
                 if modifiers.platform
                     && keystroke.key == "enter"
                     && !typing
-                    && this.context_menu.is_none()
+                    && this.overlays.context_menu.is_none()
                     && this.staging_worktree().is_some()
                 {
                     this.commit(cx);

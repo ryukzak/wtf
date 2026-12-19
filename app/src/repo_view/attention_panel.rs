@@ -37,7 +37,7 @@ impl RepoView {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.dropdown = Some((which, event.position));
+                        this.overlays.dropdown = Some((which, event.position));
                         cx.notify();
                     }),
                 )
@@ -699,7 +699,7 @@ impl RepoView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (which, position) = self.dropdown.as_ref()?;
+        let (which, position) = self.overlays.dropdown.as_ref()?;
         let item = |id: (&'static str, usize), checked: bool, label: String| {
             div()
                 .id(id)
@@ -722,7 +722,7 @@ impl RepoView {
             .map(|panel| floating(panel, theme))
             .text_xs()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.dropdown = None;
+                this.overlays.dropdown = None;
                 cx.notify();
             }));
         match which {
@@ -738,7 +738,7 @@ impl RepoView {
                     let checked = self.attention.window_days == days;
                     menu = menu.child(item(("window", k), checked, label.to_string()).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.dropdown = None;
+                            this.overlays.dropdown = None;
                             this.change_attention(|attention| attention.window_days = days, cx)
                         }),
                     ));
@@ -808,7 +808,7 @@ impl RepoView {
                         menu =
                             menu.child(item(("mode", at), checks[at], name.to_string()).on_click(
                                 cx.listener(move |this, _, window, cx| {
-                                    this.dropdown = None;
+                                    this.overlays.dropdown = None;
                                     match at {
                                         0 | 1 => this.set_snapshot_mode(at == 1, window, cx),
                                         2 | 3 => this.set_unified(at == 3, window, cx),
@@ -881,7 +881,7 @@ impl RepoView {
             menu = menu.child(
                 item("more-submodules", "⧉ Update Submodules", note, any).when(any, |item| {
                     item.on_click(cx.listener(|this, _, _, cx| {
-                        this.dropdown = None;
+                        this.overlays.dropdown = None;
                         this.update_submodules(cx);
                     }))
                 }),
@@ -899,7 +899,7 @@ impl RepoView {
                 let note = (count > 0).then(|| count.to_string());
                 menu = menu.child(item(id, label, note, true).on_click(cx.listener(
                     move |this, _, window, cx| {
-                        this.dropdown = None;
+                        this.overlays.dropdown = None;
                         this.sync(push, option, window, cx);
                     },
                 )));

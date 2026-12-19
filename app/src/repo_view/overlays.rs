@@ -2,6 +2,55 @@
 
 use super::*;
 
+/// The menus and dialogs over the window: what each has open, and the
+/// focus each takes.
+pub(super) struct Overlays {
+    pub context_menu: Option<(Target, Point<Pixels>)>,
+    /// The context menu's folded run open beside it.
+    pub context_submenu: Option<usize>,
+    /// A dropdown open under its button.
+    pub dropdown: Option<(Dropdown, Point<Pixels>)>,
+    pub prompt: Option<Prompt>,
+    pub prompt_focus: FocusHandle,
+    /// The prompt's caret shows; it blinks while the prompt is open.
+    pub caret_on: bool,
+    pub blink_task: Option<Task<()>>,
+    /// A worktree removal that would lose work, asking first.
+    pub force_removal: Option<ForceRemoval>,
+    pub force_focus: FocusHandle,
+    pub prune: Prune,
+    pub goto: Option<Goto>,
+    pub goto_focus: FocusHandle,
+    /// The Stash picker, open on a worktree: its path and the highlighted
+    /// row, the first one running the stash.
+    pub stash_picker: Option<(String, usize)>,
+    /// The flags the Stash picker has on, by their place in its list.
+    pub stash_flags: [bool; popups::STASH_FLAGS.len()],
+    pub stash_focus: FocusHandle,
+}
+
+impl Overlays {
+    pub fn new(cx: &mut Context<RepoView>) -> Self {
+        Self {
+            context_menu: None,
+            context_submenu: None,
+            dropdown: None,
+            prompt: None,
+            prompt_focus: cx.focus_handle(),
+            caret_on: true,
+            blink_task: None,
+            force_removal: None,
+            force_focus: cx.focus_handle(),
+            prune: Prune::new(cx),
+            goto: None,
+            goto_focus: cx.focus_handle(),
+            stash_picker: None,
+            stash_flags: [true, false, false],
+            stash_focus: cx.focus_handle(),
+        }
+    }
+}
+
 /// A path's last folder, as a worktree is known by.
 fn folder(path: &str) -> &str {
     path.trim_end_matches('/')
@@ -206,8 +255,8 @@ impl RepoView {
                 .collect();
             self.forecast_picks(false, picks, cx);
         }
-        self.context_menu = Some((target, position));
-        self.context_submenu = None;
+        self.overlays.context_menu = Some((target, position));
+        self.overlays.context_submenu = None;
         cx.notify();
     }
 
@@ -264,8 +313,8 @@ impl RepoView {
         self.pick_branches = branches;
         let ids = picks.iter().map(|(id, _)| id.clone()).collect();
         self.forecast_picks(true, ids, cx);
-        self.context_menu = Some((Target::PickBranches { commits: picks }, position));
-        self.context_submenu = None;
+        self.overlays.context_menu = Some((Target::PickBranches { commits: picks }, position));
+        self.overlays.context_submenu = None;
         cx.notify();
     }
 
@@ -365,7 +414,7 @@ impl RepoView {
     }
 
     fn run_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((target, position)) = self.context_menu.take() else {
+        let Some((target, position)) = self.overlays.context_menu.take() else {
             return;
         };
         // A section's newest commit stands for it where one commit is meant.
@@ -895,26 +944,26 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.force_removal = Some(ForceRemoval {
+        self.overlays.force_removal = Some(ForceRemoval {
             question,
             path: path.to_string(),
             losses,
             job,
             sure: false,
         });
-        self.force_focus.focus(window);
+        self.overlays.force_focus.focus(window);
         cx.notify();
     }
 
     fn close_force_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.force_removal = None;
+        self.overlays.force_removal = None;
         self.focus.focus(window);
         cx.notify();
     }
 
     /// Removes the worktree, once ticked as understood.
     fn force_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(removal) = self.force_removal.take_if(|removal| removal.sure) else {
+        let Some(removal) = self.overlays.force_removal.take_if(|removal| removal.sure) else {
             return;
         };
         self.close_force_removal(window, cx);
@@ -1446,7 +1495,7 @@ impl RepoView {
         match event.keystroke.key.as_str() {
             "escape" => self.close_force_removal(window, cx),
             "space" => {
-                if let Some(removal) = &mut self.force_removal {
+                if let Some(removal) = &mut self.overlays.force_removal {
                     removal.sure = !removal.sure;
                 }
                 cx.notify();
@@ -1466,7 +1515,7 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         const SHOWN: usize = 8;
-        let removal = self.force_removal.as_ref()?;
+        let removal = self.overlays.force_removal.as_ref()?;
         let sure = removal.sure;
         let code = |text: String| {
             div()
@@ -1510,7 +1559,7 @@ impl RepoView {
             .gap(px(8.))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(removal) = &mut this.force_removal {
+                if let Some(removal) = &mut this.overlays.force_removal {
                     removal.sure = !removal.sure;
                 }
                 cx.notify();
@@ -1531,7 +1580,7 @@ impl RepoView {
             .on_click(cx.listener(|this, _, window, cx| this.close_force_removal(window, cx)));
         let panel = div()
             .id("force-removal")
-            .track_focus(&self.force_focus)
+            .track_focus(&self.overlays.force_focus)
             .on_key_down(cx.listener(Self::force_removal_key))
             .flex()
             .flex_col()
@@ -1620,15 +1669,16 @@ impl RepoView {
     /// Lists what looks stale, worktrees, branches and stashes, merged
     /// branches ticked to go.
     pub(super) fn open_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune.list = Some(self.prune_items());
-        self.prune.focus.focus(window);
+        self.overlays.prune.list = Some(self.prune_items());
+        self.overlays.prune.focus.focus(window);
         self.measure_prune_worktrees(cx);
         cx.notify();
     }
 
     /// The folders of the worktrees the prune dialog offers.
     fn prune_paths(&self) -> Vec<(String, String)> {
-        self.prune
+        self.overlays
+            .prune
             .list
             .iter()
             .flatten()
@@ -1647,7 +1697,7 @@ impl RepoView {
             .prune_paths()
             .into_iter()
             .map(|(_, path)| path)
-            .filter(|path| !self.prune.sizes.contains_key(path))
+            .filter(|path| !self.overlays.prune.sizes.contains_key(path))
             .collect();
         cx.spawn(async move |this, cx| {
             for path in paths {
@@ -1661,7 +1711,7 @@ impl RepoView {
                 };
                 if this
                     .update(cx, |this, cx| {
-                        this.prune.sizes.insert(path, size);
+                        this.overlays.prune.sizes.insert(path, size);
                         cx.notify();
                     })
                     .is_err()
@@ -1679,7 +1729,7 @@ impl RepoView {
             Revision::Worktree(path) => path,
             Revision::Commit(_) => return None,
         };
-        self.prune.sizes.get(path).copied()
+        self.overlays.prune.sizes.get(path).copied()
     }
 
     /// Shows how a job ended in the card beside the strip's button
@@ -1769,7 +1819,7 @@ impl RepoView {
     /// The prune list again, as the graph now reads, keeping what was
     /// ticked or cleared by hand: after its idle time changes.
     pub(super) fn refresh_prune_items(&mut self) {
-        let Some(old) = self.prune.list.take() else {
+        let Some(old) = self.overlays.prune.list.take() else {
             return;
         };
         let mut items = self.prune_items();
@@ -1781,7 +1831,7 @@ impl RepoView {
                 item.on = was.on;
             }
         }
-        self.prune.list = Some(items);
+        self.overlays.prune.list = Some(items);
     }
 
     /// How long until a branch is idle, in the prune dialog, as Settings
@@ -1828,7 +1878,7 @@ impl RepoView {
     }
 
     fn close_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune.list = None;
+        self.overlays.prune.list = None;
         self.focus.focus(window);
         cx.notify();
     }
@@ -1838,7 +1888,8 @@ impl RepoView {
     /// then the stashes, the last first, so the others keep their names.
     /// One that fails leaves the rest to go on.
     fn run_prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(list), Some(repo)) = (self.prune.list.take(), self.repo_path.clone()) else {
+        let (Some(list), Some(repo)) = (self.overlays.prune.list.take(), self.repo_path.clone())
+        else {
             return;
         };
         let ticked: Vec<PruneItem> = list.into_iter().filter(|item| item.on).collect();
@@ -1928,8 +1979,8 @@ impl RepoView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folded = self.prune.folds.contains(&fold);
-        let list = self.prune.list.as_deref().unwrap_or_default();
+        let folded = self.overlays.prune.folds.contains(&fold);
+        let list = self.overlays.prune.list.as_deref().unwrap_or_default();
         let picked = group
             .iter()
             .filter(|&&k| list.get(k).is_some_and(|item| item.on))
@@ -1949,7 +2000,7 @@ impl RepoView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let on = state != Some(true);
-                if let Some(list) = this.prune.list.as_mut() {
+                if let Some(list) = this.overlays.prune.list.as_mut() {
                     for &k in &group {
                         if let Some(item) = list.get_mut(k) {
                             item.on = on;
@@ -1982,8 +2033,8 @@ impl RepoView {
             })
             .when(!kind_level, |header| header.text_color(theme.secondary))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.prune.folds.remove(&fold) {
-                    this.prune.folds.insert(fold);
+                if !this.overlays.prune.folds.remove(&fold) {
+                    this.overlays.prune.folds.insert(fold);
                 }
                 cx.notify();
             }))
@@ -1999,7 +2050,13 @@ impl RepoView {
     /// by what it says with the branch it was made on; why it looks stale,
     /// or for a stash its place and age, after.
     fn prune_row(&self, k: usize, now: i64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.prune.list.as_ref().and_then(|list| list.get(k)) else {
+        let Some(item) = self
+            .overlays
+            .prune
+            .list
+            .as_ref()
+            .and_then(|list| list.get(k))
+        else {
             return div().into_any_element();
         };
         let (name, on) = (&item.name, item.on);
@@ -2087,8 +2144,12 @@ impl RepoView {
                 attention_checkbox(("prune-check", k), Some(on), true, theme).on_click(
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(item) =
-                            this.prune.list.as_mut().and_then(|list| list.get_mut(k))
+                        if let Some(item) = this
+                            .overlays
+                            .prune
+                            .list
+                            .as_mut()
+                            .and_then(|list| list.get_mut(k))
                         {
                             item.on = !item.on;
                             cx.notify();
@@ -2103,7 +2164,13 @@ impl RepoView {
     /// for a branch attention leaves out, its last commit, where the graph
     /// has it or else on its own; for a stash, the commit it was made on.
     fn reveal_prune_item(&mut self, k: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.prune.list.as_ref().and_then(|list| list.get(k)) else {
+        let Some(item) = self
+            .overlays
+            .prune
+            .list
+            .as_ref()
+            .and_then(|list| list.get(k))
+        else {
             return;
         };
         let (name, kind) = (item.name.clone(), item.kind);
@@ -2131,14 +2198,14 @@ impl RepoView {
 
     /// Moves the prune dialog after the mouse while its title is held.
     fn drag_prune(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((start, moved)) = self.prune.drag else {
+        let Some((start, moved)) = self.overlays.prune.drag else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.prune.drag = None;
+            self.overlays.prune.drag = None;
             return;
         }
-        self.prune.moved = point(
+        self.overlays.prune.moved = point(
             moved.x + event.position.x - start.x,
             moved.y + event.position.y - start.y,
         );
@@ -2151,7 +2218,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let list = self.prune.list.as_ref()?;
+        let list = self.overlays.prune.list.as_ref()?;
         let ticked = list.iter().filter(|item| item.on).count();
         // What deleting frees: the ticked worktrees' folders, as measured.
         let freed: u64 = list
@@ -2201,7 +2268,7 @@ impl RepoView {
                 theme,
                 cx,
             ));
-            if self.prune.folds.contains(&(status, None)) {
+            if self.overlays.prune.folds.contains(&(status, None)) {
                 continue;
             }
             for kind in [PruneKind::Worktree, PruneKind::Branch, PruneKind::Stash] {
@@ -2227,7 +2294,7 @@ impl RepoView {
                     theme,
                     cx,
                 ));
-                if self.prune.folds.contains(&(status, Some(kind))) {
+                if self.overlays.prune.folds.contains(&(status, Some(kind))) {
                     continue;
                 }
                 rows.extend(
@@ -2255,7 +2322,7 @@ impl RepoView {
         };
         let panel = div()
             .id("prune-panel")
-            .track_focus(&self.prune.focus)
+            .track_focus(&self.overlays.prune.focus)
             .on_key_down(cx.listener(Self::prune_key))
             .occlude()
             .flex()
@@ -2268,7 +2335,7 @@ impl RepoView {
             .on_mouse_move(cx.listener(Self::drag_prune))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.prune.drag = None),
+                cx.listener(|this, _, _, _| this.overlays.prune.drag = None),
             )
             // The title drags the dialog aside, to see the graph under it.
             .child(
@@ -2279,7 +2346,8 @@ impl RepoView {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.prune.drag = Some((event.position, this.prune.moved));
+                            this.overlays.prune.drag =
+                                Some((event.position, this.overlays.prune.moved));
                         }),
                     )
                     .child("Prune stale worktrees, branches and stashes"),
@@ -2336,14 +2404,14 @@ impl RepoView {
                 .on_mouse_move(cx.listener(Self::drag_prune))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.prune.drag = None),
+                    cx.listener(|this, _, _, _| this.overlays.prune.drag = None),
                 )
         };
         Some(moved_dialog_overlay(
             panel,
             GOTO_WIDTH,
             60.,
-            self.prune.moved,
+            self.overlays.prune.moved,
             backdrop,
             window,
         ))
@@ -2421,7 +2489,7 @@ impl RepoView {
     /// The palette: the commands it matches and those run before on the
     /// worktree; with ⌥ held, the query itself run on the worktree.
     fn goto_found(&self, window: &Window) -> Vec<goto::Entry> {
-        let Some(Goto { query, palette, .. }) = &self.goto else {
+        let Some(Goto { query, palette, .. }) = &self.overlays.goto else {
             return Vec::new();
         };
         let query = query.text();
@@ -2478,17 +2546,17 @@ impl RepoView {
     }
 
     pub(super) fn open_goto(&mut self, palette: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.goto = Some(Goto {
+        self.overlays.goto = Some(Goto {
             query: Default::default(),
             highlighted: 0,
             palette,
         });
-        self.goto_focus.focus(window);
+        self.overlays.goto_focus.focus(window);
         cx.notify();
     }
 
     fn close_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.goto = None;
+        self.overlays.goto = None;
         self.focus.focus(window);
         cx.notify();
     }
@@ -2531,7 +2599,7 @@ impl RepoView {
             query,
             highlighted,
             palette,
-        }) = &mut self.goto
+        }) = &mut self.overlays.goto
         else {
             return;
         };
@@ -2613,7 +2681,7 @@ impl RepoView {
             query,
             highlighted,
             palette: commands,
-        } = self.goto.as_ref()?;
+        } = self.overlays.goto.as_ref()?;
         let found = self.goto_found(window);
         let highlighted = &(*highlighted).min(found.len().saturating_sub(1));
         let running = *commands && window.modifiers().alt && !query.text().trim().is_empty();
@@ -2628,9 +2696,9 @@ impl RepoView {
             true,
             true,
             Vec::new(),
-            &self.goto_focus,
+            &self.overlays.goto_focus,
             theme,
-            |this: &mut Self| this.goto.as_mut().map(|goto| &mut goto.query),
+            |this: &mut Self| this.overlays.goto.as_mut().map(|goto| &mut goto.query),
             cx,
         );
         let rows = found.iter().take(GOTO_ROWS).enumerate().map(|(k, entry)| {
@@ -2707,7 +2775,7 @@ impl RepoView {
             .child(
                 div()
                     .id("goto-input")
-                    .track_focus(&self.goto_focus)
+                    .track_focus(&self.overlays.goto_focus)
                     .on_key_down(cx.listener(Self::goto_key))
                     // Holding ⌥ turns the query into a command to run.
                     .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
@@ -2768,28 +2836,28 @@ impl RepoView {
     }
 
     pub(super) fn show_prompt(&mut self, kind: PromptKind, input: String, window: &mut Window) {
-        self.prompt = Some(Prompt {
+        self.overlays.prompt = Some(Prompt {
             kind,
             field: crate::text_field::Field::new(crate::line_edit::LineEdit::new(input)),
         });
-        self.prompt_focus.focus(window);
-        self.caret_on = true;
-        self.blink_task = None;
+        self.overlays.prompt_focus.focus(window);
+        self.overlays.caret_on = true;
+        self.overlays.blink_task = None;
     }
 
     /// Blinks the prompt's caret, as text fields' carets do, while the
     /// prompt is open; typing shows it again at once.
     pub(super) fn blink(&mut self, cx: &mut Context<Self>) {
-        if self.blink_task.is_some() {
+        if self.overlays.blink_task.is_some() {
             return;
         }
-        self.blink_task = Some(cx.spawn(async move |this, cx| {
+        self.overlays.blink_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CARET_BLINK).await;
                 let open = this.update(cx, |this, cx| {
-                    this.caret_on = !this.caret_on;
+                    this.overlays.caret_on = !this.overlays.caret_on;
                     cx.notify();
-                    this.prompt.is_some() || this.plan_editing()
+                    this.overlays.prompt.is_some() || this.plan_editing()
                 });
                 if !open.unwrap_or(false) {
                     break;
@@ -2799,14 +2867,14 @@ impl RepoView {
     }
 
     fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prompt = None;
-        self.blink_task = None;
+        self.overlays.prompt = None;
+        self.overlays.blink_task = None;
         self.focus.focus(window);
         cx.notify();
     }
 
     fn prompt_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = &mut self.prompt else {
+        let Some(prompt) = &mut self.overlays.prompt else {
             return;
         };
         let keystroke = &event.keystroke;
@@ -2815,8 +2883,8 @@ impl RepoView {
             "escape" => self.close_prompt(window, cx),
             _ if prompt.field.key(keystroke, cx) => {
                 // The caret stays lit while typing, and blinks from there.
-                self.caret_on = true;
-                self.blink_task = None;
+                self.overlays.caret_on = true;
+                self.overlays.blink_task = None;
             }
             _ => return,
         }
@@ -2825,11 +2893,11 @@ impl RepoView {
     }
 
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.prompt.take() else {
+        let Some(prompt) = self.overlays.prompt.take() else {
             return;
         };
         self.focus.focus(window);
-        self.blink_task = None;
+        self.overlays.blink_task = None;
         let input = prompt.field.text().trim().to_string();
         if input.is_empty() {
             return;
@@ -3110,7 +3178,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (target, position) = self.context_menu.as_ref()?;
+        let (target, position) = self.overlays.context_menu.as_ref()?;
         let main = self.graph.main.as_str();
         // A menu taller than the window scrolls.
         let tallest = window.viewport_size().height - px(16.);
@@ -3203,6 +3271,7 @@ impl RepoView {
             };
         }
         let submenu = self
+            .overlays
             .context_submenu
             .and_then(|open| Some((open, runs.get(open)?)))
             .map(|(open, run)| {
@@ -3219,8 +3288,8 @@ impl RepoView {
             .items_start()
             .gap(px(2.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                this.context_submenu = None;
+                this.overlays.context_menu = None;
+                this.overlays.context_submenu = None;
                 cx.notify();
             }))
             .child(menu)
@@ -3274,26 +3343,26 @@ impl RepoView {
             Command::Submenu(run) => Some(run),
             _ => None,
         };
-        let opened = open.is_some() && self.context_submenu == open;
+        let opened = open.is_some() && self.overlays.context_submenu == open;
         item.hover(|item| item.bg(theme.selection))
             .when(opened, |item| item.bg(theme.selection))
             .cursor_pointer()
             // In the menu itself, the pointer opens a run or leaves it.
             .when(k < 1000, |item| {
                 item.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered && this.context_submenu != open {
-                        this.context_submenu = open;
+                    if *hovered && this.overlays.context_submenu != open {
+                        this.overlays.context_submenu = open;
                         cx.notify();
                     }
                 }))
             })
             .on_click(cx.listener(move |this, _, window, cx| match open {
                 Some(_) => {
-                    this.context_submenu = open;
+                    this.overlays.context_submenu = open;
                     cx.notify();
                 }
                 None => {
-                    this.context_submenu = None;
+                    this.overlays.context_submenu = None;
                     this.run_command(command, window, cx)
                 }
             }))
@@ -3312,7 +3381,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let prompt = self.prompt.as_ref()?;
+        let prompt = self.overlays.prompt.as_ref()?;
         let title = match &prompt.kind {
             PromptKind::Rename(name) => format!("Rename branch {name}"),
             PromptKind::OpenWith(_) => {
@@ -3345,7 +3414,7 @@ impl RepoView {
             .child(
                 div()
                     .id("prompt-input")
-                    .track_focus(&self.prompt_focus)
+                    .track_focus(&self.overlays.prompt_focus)
                     .on_key_down(cx.listener(Self::prompt_key))
                     .flex()
                     .items_center()
@@ -3362,11 +3431,16 @@ impl RepoView {
                         "prompt-text",
                         "",
                         true,
-                        self.caret_on,
+                        self.overlays.caret_on,
                         Vec::new(),
-                        &self.prompt_focus,
+                        &self.overlays.prompt_focus,
                         theme,
-                        |this: &mut Self| this.prompt.as_mut().map(|prompt| &mut prompt.field),
+                        |this: &mut Self| {
+                            this.overlays
+                                .prompt
+                                .as_mut()
+                                .map(|prompt| &mut prompt.field)
+                        },
                         cx,
                     )),
             )
@@ -3382,13 +3456,13 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stash_picker = Some((path, 0));
-        self.stash_focus.focus(window);
+        self.overlays.stash_picker = Some((path, 0));
+        self.overlays.stash_focus.focus(window);
         cx.notify();
     }
 
     fn close_stash_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stash_picker = None;
+        self.overlays.stash_picker = None;
         self.focus.focus(window);
         cx.notify();
     }
@@ -3396,13 +3470,13 @@ impl RepoView {
     /// A row of the Stash picker taken: the first runs the stash with the
     /// flags on, the others turn their flag on or off.
     fn pick_stash_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.stash_picker.clone() else {
+        let Some((path, _)) = self.overlays.stash_picker.clone() else {
             return;
         };
         if row == 0 {
             let flags: Vec<&str> = popups::STASH_FLAGS
                 .iter()
-                .zip(self.stash_flags)
+                .zip(self.overlays.stash_flags)
                 .filter(|(_, on)| *on)
                 .map(|((flag, _), _)| *flag)
                 .collect();
@@ -3411,17 +3485,17 @@ impl RepoView {
             self.run_in_terminal(popups::stash_with(&path, &flags), window, cx);
             return;
         }
-        if let Some(flag) = self.stash_flags.get_mut(row - 1) {
+        if let Some(flag) = self.overlays.stash_flags.get_mut(row - 1) {
             *flag = !*flag;
         }
-        if let Some((_, highlighted)) = &mut self.stash_picker {
+        if let Some((_, highlighted)) = &mut self.overlays.stash_picker {
             *highlighted = row;
         }
         cx.notify();
     }
 
     fn stash_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, highlighted)) = &mut self.stash_picker else {
+        let Some((_, highlighted)) = &mut self.overlays.stash_picker else {
             return;
         };
         let rows = popups::STASH_FLAGS.len() + 1;
@@ -3447,7 +3521,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (path, highlighted) = self.stash_picker.as_ref()?;
+        let (path, highlighted) = self.overlays.stash_picker.as_ref()?;
         let highlighted = *highlighted;
         let folder = crate::workspace::folder_name(path);
         let row = |k: usize, cx: &mut Context<Self>| {
@@ -3482,12 +3556,13 @@ impl RepoView {
         for (k, (flag, about)) in popups::STASH_FLAGS.iter().enumerate() {
             rows.push(
                 row(k + 1, cx)
-                    .child(
-                        div()
-                            .w(px(14.))
-                            .text_color(theme.accent)
-                            .child(if self.stash_flags[k] { "✓" } else { "" }),
-                    )
+                    .child(div().w(px(14.)).text_color(theme.accent).child(
+                        if self.overlays.stash_flags[k] {
+                            "✓"
+                        } else {
+                            ""
+                        },
+                    ))
                     .child(
                         div()
                             .font_family(preferences::code_font())
@@ -3506,7 +3581,7 @@ impl RepoView {
         }
         let panel = div()
             .id("stash-picker")
-            .track_focus(&self.stash_focus)
+            .track_focus(&self.overlays.stash_focus)
             .on_key_down(cx.listener(Self::stash_key))
             .occlude()
             .flex()
