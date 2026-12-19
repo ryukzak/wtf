@@ -2,20 +2,65 @@
 
 use super::*;
 
+/// The commit list beside the diff: its focus, how it was last drawn, and
+/// the bars folded or summarized in it.
+pub(super) struct CommitList {
+    /// For ↑ and ↓ through the list and its ⌘A.
+    pub focus: FocusHandle,
+    /// Whether the list had the keys when the tab was left.
+    pub had_keys: bool,
+    pub state: gpui::ListState,
+    /// The rows the list was last drawn with.
+    pub rows: RefCell<Vec<LineRow>>,
+    /// The selection the list last scrolled to.
+    pub selection: RefCell<Vec<usize>>,
+    /// The line the list last showed, by its top node's key: on another,
+    /// the list starts at its top again.
+    pub line: RefCell<Option<String>>,
+    /// A listed commit to scroll to once the list is drawn.
+    pub scroll_to: Cell<Option<usize>>,
+    /// The key of the node the list's line starts at.
+    pub thread: Option<String>,
+    /// Bars folded or opened by hand, by node key.
+    pub folds: HashMap<String, bool>,
+    /// The bars whose summaries are wanted, top down, and whether one is
+    /// being made: they are made one at a time.
+    pub summary_wanted: RefCell<Vec<usize>>,
+    pub summary_running: bool,
+}
+
+impl CommitList {
+    pub fn new(cx: &mut Context<RepoView>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            had_keys: false,
+            state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
+            rows: RefCell::new(Vec::new()),
+            selection: RefCell::new(Vec::new()),
+            line: RefCell::new(None),
+            scroll_to: Cell::new(None),
+            thread: None,
+            folds: HashMap::new(),
+            summary_wanted: RefCell::new(Vec::new()),
+            summary_running: false,
+        }
+    }
+}
+
 impl RepoView {
     /// One line of history, newest first, straight from the graph: a
     /// worktree's changes, empty or not, then every commit down the line.
     /// A bar on the left marks what the diff covers; a click inside it
     /// picks, a click outside selects the commit, and the line stays as it
     /// is to go forward again.
-    pub(super) fn commit_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn commit_list_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.line_rows();
-        let changed = *self.commit_rows.borrow() != rows;
+        let changed = *self.commit_list.rows.borrow() != rows;
         if changed {
             // Only the rows that changed are measured again, and the view
             // stays where it was: a splice over the top row would scroll
             // the list back to the splice's start.
-            let old = self.commit_rows.borrow();
+            let old = self.commit_list.rows.borrow();
             let same_start = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
             let same_end = old[same_start..]
                 .iter()
@@ -25,77 +70,88 @@ impl RepoView {
                 .count();
             let old_len = old.len();
             drop(old);
-            let top = self.commit_list_state.logical_scroll_top();
-            self.commit_list_state.splice(
+            let top = self.commit_list.state.logical_scroll_top();
+            self.commit_list.state.splice(
                 same_start..old_len - same_end,
                 rows.len() - same_start - same_end,
             );
             if (same_start..old_len - same_end).contains(&top.item_ix) {
-                self.commit_list_state.scroll_to(gpui::ListOffset {
+                self.commit_list.state.scroll_to(gpui::ListOffset {
                     item_ix: top.item_ix.min(rows.len().saturating_sub(1)),
                     offset_in_item: top.offset_in_item,
                 });
             }
-            *self.commit_rows.borrow_mut() = rows;
+            *self.commit_list.rows.borrow_mut() = rows;
         }
         // Another worktree or branch starts at the top, at its changes.
         let line = self
             .thread_chain()
             .first()
             .map(|&top| self.graph.nodes[top].key.clone());
-        if *self.commit_list_line.borrow() != line {
-            *self.commit_list_line.borrow_mut() = line;
-            *self.commit_list_selection.borrow_mut() = self.selected_nodes.clone();
-            self.commit_list_state.scroll_to(gpui::ListOffset {
+        if *self.commit_list.line.borrow() != line {
+            *self.commit_list.line.borrow_mut() = line;
+            *self.commit_list.selection.borrow_mut() = self.selected_nodes.clone();
+            self.commit_list.state.scroll_to(gpui::ListOffset {
                 item_ix: 0,
                 offset_in_item: px(0.),
             });
         }
         // A new selection starts at the top of the panel, with the heading
         // over it.
-        if self.commit_list_selection.borrow().as_slice() != self.selected_nodes.as_slice() {
-            *self.commit_list_selection.borrow_mut() = self.selected_nodes.clone();
-            let first = self.commit_rows.borrow().iter().position(|row| match row {
-                LineRow::Uncommitted { covered, .. }
-                | LineRow::Bar { covered, .. }
-                | LineRow::Commit { covered, .. }
-                | LineRow::MergedIn { covered, .. } => *covered,
-                LineRow::Loose(_) => true,
-                LineRow::Detached(_) | LineRow::Heading(..) | LineRow::Unpushed { .. } => false,
-            });
+        if self.commit_list.selection.borrow().as_slice() != self.selected_nodes.as_slice() {
+            *self.commit_list.selection.borrow_mut() = self.selected_nodes.clone();
+            let first = self
+                .commit_list
+                .rows
+                .borrow()
+                .iter()
+                .position(|row| match row {
+                    LineRow::Uncommitted { covered, .. }
+                    | LineRow::Bar { covered, .. }
+                    | LineRow::Commit { covered, .. }
+                    | LineRow::MergedIn { covered, .. } => *covered,
+                    LineRow::Loose(_) => true,
+                    LineRow::Detached(_) | LineRow::Heading(..) | LineRow::Unpushed { .. } => false,
+                });
             if let Some(first) = first {
-                let rows = self.commit_rows.borrow();
+                let rows = self.commit_list.rows.borrow();
                 let heading = matches!(
                     rows.get(first.wrapping_sub(1)),
                     Some(LineRow::Heading(..) | LineRow::Unpushed { .. })
                 );
-                self.commit_list_state.scroll_to(gpui::ListOffset {
+                self.commit_list.state.scroll_to(gpui::ListOffset {
                     item_ix: first - usize::from(heading),
                     offset_in_item: px(0.),
                 });
             }
         }
-        if let Some(index) = self.scroll_to_commit.take() {
+        if let Some(index) = self.commit_list.scroll_to.take() {
             let id = self.commits.get(index).map(|commit| commit.id.as_str());
-            let row = self.commit_rows.borrow().iter().position(|row| match row {
-                LineRow::Commit { node, at, .. } => {
-                    Some(self.graph.nodes[*node].commits[*at].id.as_str()) == id
-                }
-                LineRow::Loose(loose) => *loose == index,
-                LineRow::MergedIn { node, at, k, .. } => {
-                    self.merged_in(*node, *at, *k).map(|c| c.id.as_str()) == id
-                }
-                _ => false,
-            });
+            let row = self
+                .commit_list
+                .rows
+                .borrow()
+                .iter()
+                .position(|row| match row {
+                    LineRow::Commit { node, at, .. } => {
+                        Some(self.graph.nodes[*node].commits[*at].id.as_str()) == id
+                    }
+                    LineRow::Loose(loose) => *loose == index,
+                    LineRow::MergedIn { node, at, k, .. } => {
+                        self.merged_in(*node, *at, *k).map(|c| c.id.as_str()) == id
+                    }
+                    _ => false,
+                });
             if let Some(row) = row {
-                self.commit_list_state.scroll_to_reveal_item(row);
+                self.commit_list.state.scroll_to_reveal_item(row);
             }
         }
         // Bars from the top of the view down, and a few past its bottom,
         // have their summaries made in that order.
-        let top = self.commit_list_state.logical_scroll_top().item_ix;
-        *self.summary_wanted.borrow_mut() = self
-            .commit_rows
+        let top = self.commit_list.state.logical_scroll_top().item_ix;
+        *self.commit_list.summary_wanted.borrow_mut() = self
+            .commit_list
+            .rows
             .borrow()
             .iter()
             .enumerate()
@@ -110,7 +166,7 @@ impl RepoView {
             })
             .collect();
         let list = gpui::list(
-            self.commit_list_state.clone(),
+            self.commit_list.state.clone(),
             cx.processor(|this, row: usize, window, cx| {
                 let theme = Theme::for_appearance(window.appearance());
                 this.next_bar_summary(cx);
@@ -120,7 +176,7 @@ impl RepoView {
         // The wheel, taken before the list sees it: GPUI's list adds up the
         // events of a frame and moves by the sum at each, so a wheel's quick
         // run of them, a trackball's, overshoots. Here each moves once.
-        let state = self.commit_list_state.clone();
+        let state = self.commit_list.state.clone();
         let view = cx.entity().downgrade();
         let wheel = gpui::canvas(
             |_, _, _| {},
@@ -147,10 +203,10 @@ impl RepoView {
             .id("commit-history")
             .relative()
             .size_full()
-            .track_focus(&self.commit_list_focus)
+            .track_focus(&self.commit_list.focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| this.commit_list_focus.focus(window)),
+                cx.listener(|this, _, window, _| this.commit_list.focus.focus(window)),
             )
             .child(list.size_full())
             .child(wheel)
@@ -160,7 +216,7 @@ impl RepoView {
     /// from the selection's first row, picked as a click would; headers
     /// are passed over.
     pub(super) fn step_list(&mut self, down: bool, cx: &mut Context<Self>) {
-        let rows = self.commit_rows.borrow().clone();
+        let rows = self.commit_list.rows.borrow().clone();
         let picked = self
             .pending_commit
             .clone()
@@ -243,7 +299,7 @@ impl RepoView {
             _ => return,
         }
         self.keep_list_scroll();
-        self.commit_list_state.scroll_to_reveal_item(next);
+        self.commit_list.state.scroll_to_reveal_item(next);
         cx.notify();
     }
 
@@ -458,13 +514,23 @@ impl RepoView {
                 });
             }
             let side = sides.get(&index);
-            let side_folded = self.folds.get(&side_key(node)).copied().unwrap_or(false);
+            let side_folded = self
+                .commit_list
+                .folds
+                .get(&side_key(node))
+                .copied()
+                .unwrap_or(false);
             let commit_rows = |rows: &mut Vec<LineRow>, at: usize| {
                 // A merge into a release line folds what it brought too,
                 // though the graph leaves that out.
                 let id = &node.commits[at].id;
                 let brought = self.graph.merged_in.get(id).map(Vec::len);
-                let brought_folded = self.folds.get(&merged_key(id)).copied().unwrap_or(false);
+                let brought_folded = self
+                    .commit_list
+                    .folds
+                    .get(&merged_key(id))
+                    .copied()
+                    .unwrap_or(false);
                 rows.push(LineRow::Commit {
                     node: index,
                     at,
@@ -530,7 +596,12 @@ impl RepoView {
                 // A bar of several commits has a caption: a click selects
                 // them all, and folded, its summary stands for them.
                 if cut >= 2 {
-                    let folded = self.folds.get(&node.key).copied().unwrap_or(false);
+                    let folded = self
+                        .commit_list
+                        .folds
+                        .get(&node.key)
+                        .copied()
+                        .unwrap_or(false);
                     rows.push(LineRow::Bar {
                         node: index,
                         count: cut,
@@ -575,7 +646,7 @@ impl RepoView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(line_row) = self.commit_rows.borrow().get(row).cloned() else {
+        let Some(line_row) = self.commit_list.rows.borrow().get(row).cloned() else {
             return div().into_any_element();
         };
         let now = now_seconds();
@@ -805,7 +876,7 @@ impl RepoView {
                     (true, Some(index)) => {
                         item.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             // Focus moves to the list, for its ⌘A.
-                            this.commit_list_focus.focus(window);
+                            this.commit_list.focus.focus(window);
                             this.click_commit(index, event.modifiers(), cx)
                         }))
                     }
@@ -870,7 +941,7 @@ impl RepoView {
                 let item = match loaded {
                     Some(index) => {
                         item.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            this.commit_list_focus.focus(window);
+                            this.commit_list.focus.focus(window);
                             this.click_commit(index, event.modifiers(), cx)
                         }))
                     }
@@ -888,7 +959,7 @@ impl RepoView {
                 let picked = self.narrowed.is_empty() || self.narrowed.contains(&index);
                 let item = indented(bar(list_item(("loose", index), picked, theme), theme), true)
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.commit_list_focus.focus(window);
+                        this.commit_list.focus.focus(window);
                         this.click_commit(index, event.modifiers(), cx)
                     }));
                 self.commit_row(item, commit, now, None, theme, cx)
@@ -1031,7 +1102,7 @@ impl RepoView {
                 .cursor_pointer()
                 .child(chevron(!folded, theme.secondary, 10.))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.folds.insert(key.clone(), !folded);
+                    this.commit_list.folds.insert(key.clone(), !folded);
                     cx.stop_propagation();
                     cx.notify();
                 })),
@@ -1050,31 +1121,42 @@ impl RepoView {
 
     /// Leaves the commit list where it is for a selection made in it.
     fn keep_list_scroll(&self) {
-        *self.commit_list_selection.borrow_mut() = self.selected_nodes.clone();
+        *self.commit_list.selection.borrow_mut() = self.selected_nodes.clone();
     }
 
     /// Asks the model to sum up a bar's commits, as the commit panel does a
     /// selection's, when summaries are on and none is made or on its way.
     /// Starts the next summary wanted, top down, when none is being made.
     fn next_bar_summary(&mut self, cx: &mut Context<Self>) {
-        if self.bar_summary_running || !preferences::summaries() {
+        if self.commit_list.summary_running || !preferences::summaries() {
             return;
         }
         // What is not pushed first, when the list has it.
-        let unpushed = self.commit_rows.borrow().iter().find_map(|row| match row {
-            LineRow::Unpushed { key, .. } if !key.is_empty() => Some(key.clone()),
-            _ => None,
-        });
+        let unpushed = self
+            .commit_list
+            .rows
+            .borrow()
+            .iter()
+            .find_map(|row| match row {
+                LineRow::Unpushed { key, .. } if !key.is_empty() => Some(key.clone()),
+                _ => None,
+            });
         if let Some(key) = unpushed.filter(|key| !self.summaries.contains_key(key)) {
             self.request_unpushed_summary(key, cx);
             return;
         }
-        let next = self.summary_wanted.borrow().iter().copied().find(|&node| {
-            self.graph
-                .nodes
-                .get(node)
-                .is_some_and(|node| !self.summaries.contains_key(&bar_summary_key(node)))
-        });
+        let next = self
+            .commit_list
+            .summary_wanted
+            .borrow()
+            .iter()
+            .copied()
+            .find(|&node| {
+                self.graph
+                    .nodes
+                    .get(node)
+                    .is_some_and(|node| !self.summaries.contains_key(&bar_summary_key(node)))
+            });
         if let Some(node) = next {
             self.request_bar_summary(node, cx);
         }
@@ -1131,7 +1213,7 @@ impl RepoView {
             return;
         }
         self.summaries.insert(key.clone(), None);
-        self.bar_summary_running = true;
+        self.commit_list.summary_running = true;
         let prompt = preferences::summary_template(&repo);
         let run = cx.background_executor().spawn(async move {
             wtf_core::summarize_commits(&repo, &commits, base.as_deref(), &tip, &prompt)
@@ -1141,7 +1223,7 @@ impl RepoView {
             let summary = run.await;
             this.update(cx, |this, cx| {
                 this.summaries.insert(key, Some(summary));
-                this.bar_summary_running = false;
+                this.commit_list.summary_running = false;
                 cx.notify();
             })
             .ok();
@@ -1180,7 +1262,7 @@ impl RepoView {
                 .cursor_pointer()
                 .child(chevron(!folded, theme.secondary, 10.))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.folds.insert(key.clone(), !folded);
+                    this.commit_list.folds.insert(key.clone(), !folded);
                     cx.stop_propagation();
                     cx.notify();
                 }))
@@ -1252,6 +1334,7 @@ impl RepoView {
     /// The line the list shows, newest node first, down first parents.
     fn thread_chain(&self) -> Vec<usize> {
         let top = self
+            .commit_list
             .thread
             .as_deref()
             .and_then(|key| self.graph.nodes.iter().position(|node| node.key == key))
@@ -1325,17 +1408,18 @@ impl RepoView {
             .current_worktree_node()
             .filter(|&worktree| self.line_holds(worktree, top))
         {
-            self.thread = Some(self.graph.nodes[worktree].key.clone());
+            self.commit_list.thread = Some(self.graph.nodes[worktree].key.clone());
             return;
         }
         let line = self
+            .commit_list
             .thread
             .as_deref()
             .and_then(|key| self.graph.nodes.iter().position(|node| node.key == key));
         if line.is_some_and(|line| self.line_holds(line, top)) {
             return;
         }
-        self.thread = Some(self.graph.nodes[top].key.clone());
+        self.commit_list.thread = Some(self.graph.nodes[top].key.clone());
     }
 
     /// The selected node when it is the only one.

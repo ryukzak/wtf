@@ -512,10 +512,6 @@ pub struct RepoView {
     /// Find over the review, ⌘F, and its field's focus.
     find: find::Find,
     find_focus: FocusHandle,
-    /// The commit list's, for ↑ and ↓ through it and its ⌘A.
-    commit_list_focus: FocusHandle,
-    /// Whether the commit list had the keys when the tab was left.
-    list_had_keys: bool,
     /// The last commands used to open a worktree, newest first.
     open_with: Vec<String>,
     /// Shell commands run from the palette, newest first.
@@ -639,24 +635,8 @@ pub struct RepoView {
     commit_focus: FocusHandle,
     /// A commit picked in the graph, to select once its node's commits load.
     pending_commit: Option<String>,
-    commit_list_state: gpui::ListState,
-    /// The rows the commit list was last drawn with.
-    commit_rows: RefCell<Vec<lists::LineRow>>,
-    /// The selection the commit list last scrolled to.
-    commit_list_selection: RefCell<Vec<usize>>,
-    /// The line the commit list last showed, by its top node's key: on
-    /// another, the list starts at its top again.
-    commit_list_line: RefCell<Option<String>>,
-    /// A listed commit to scroll to once the list is drawn.
-    scroll_to_commit: Cell<Option<usize>>,
-    /// The key of the node the commit list's line starts at.
-    thread: Option<String>,
-    /// Bars of the commit list folded or opened by hand, by node key.
-    folds: HashMap<String, bool>,
-    /// The bars whose summaries are wanted, top down, and whether one is
-    /// being made: they are made one at a time.
-    summary_wanted: RefCell<Vec<usize>>,
-    bar_summary_running: bool,
+    /// The commit list beside the diff: how it was last drawn and its folds.
+    commit_list: lists::CommitList,
     message_scroll: ScrollHandle,
     /// A commit message being edited: the commit, the worktree whose latest
     /// commit it is, and the text so far.
@@ -841,8 +821,7 @@ impl RepoView {
             snapshot_search_focus: cx.focus_handle(),
             find: Default::default(),
             find_focus: cx.focus_handle(),
-            commit_list_focus: cx.focus_handle(),
-            list_had_keys: false,
+            commit_list: lists::CommitList::new(cx),
             open_with: popups::load_recent("open-with"),
             shell_commands: popups::load_recent("commands"),
             palette_recent: popups::load_recent("palette-recent"),
@@ -905,15 +884,6 @@ impl RepoView {
             drafts: HashMap::new(),
             commit_focus: cx.focus_handle(),
             pending_commit: None,
-            commit_list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
-            commit_rows: RefCell::new(Vec::new()),
-            commit_list_selection: RefCell::new(Vec::new()),
-            commit_list_line: RefCell::new(None),
-            scroll_to_commit: Cell::new(None),
-            thread: None,
-            folds: HashMap::new(),
-            summary_wanted: RefCell::new(Vec::new()),
-            bar_summary_running: false,
             message_scroll: ScrollHandle::new(),
             rewording: None,
             message_selection: None,
@@ -1099,9 +1069,9 @@ impl RepoView {
         let was_refreshing = self.active && self.window_active;
         let was_active = self.active;
         // The list keeps the keys it had when its tab or window was left.
-        let list = self.commit_list_focus.is_focused(window);
+        let list = self.commit_list.focus.is_focused(window);
         if !active {
-            self.list_had_keys = list;
+            self.commit_list.had_keys = list;
         }
         self.active = active;
         self.window_active = window.is_window_active();
@@ -1113,8 +1083,8 @@ impl RepoView {
             // The terminal goes on from here: what ran while away is not
             // printed.
             self.log_seq = wtf_core::log_seq();
-            match list || (!was_active && self.list_had_keys) {
-                true => self.commit_list_focus.focus(window),
+            match list || (!was_active && self.commit_list.had_keys) {
+                true => self.commit_list.focus.focus(window),
                 false => self.focus.focus(window),
             }
             self.menus_for = None;
@@ -2715,7 +2685,7 @@ impl RepoView {
         };
         self.narrowed = vec![index];
         self.commit_anchor = Some(index);
-        self.scroll_to_commit.set(Some(index));
+        self.commit_list.scroll_to.set(Some(index));
         self.reload_files(cx);
     }
 
@@ -4055,7 +4025,7 @@ impl Render for RepoView {
                 let vertical = matches!(keystroke.key.as_str(), "up" | "down");
                 if vertical
                     && this.overlays.context_menu.is_none()
-                    && ((this.commit_list_focus.is_focused(window) && !modifiers.modified())
+                    && ((this.commit_list.focus.is_focused(window) && !modifiers.modified())
                         || (alt && !modifiers.shift && this.focus.is_focused(window)))
                 {
                     this.step_list(keystroke.key == "down", cx);
@@ -4067,7 +4037,7 @@ impl Render for RepoView {
                 if keystroke.key == "left"
                     && !modifiers.modified()
                     && this.overlays.context_menu.is_none()
-                    && this.commit_list_focus.is_focused(window)
+                    && this.commit_list.focus.is_focused(window)
                 {
                     this.focus.focus(window);
                     if let Some(&node) = this.selected_nodes.last() {
@@ -4169,7 +4139,7 @@ impl Render for RepoView {
                                         .min_h_0()
                                         .child(
                                             column(self.panel_sizes.commits)
-                                                .child(self.commit_list(cx)),
+                                                .child(self.commit_list_view(cx)),
                                         )
                                         .child(self.column_handle(
                                             "commits-border",
