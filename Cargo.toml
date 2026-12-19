@@ -4,4 +4,4 @@ resolver = "3"
 
 # The app and its core are released together, under one version.
 [workspace.package]
-version = "0.0.13"
+version = "0.0.14"
