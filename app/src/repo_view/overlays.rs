@@ -478,61 +478,45 @@ impl RepoView {
             Target::Group { .. } | Target::File { .. } | Target::Facts { .. } => return,
             Target::Commits { .. } | Target::PickBranches { .. } => (None, None, String::new()),
         };
-        let copy = |text: String, cx: &mut Context<Self>| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text))
-        };
         match command {
-            Command::CopyName => copy(name.unwrap_or_default(), cx),
-            Command::CopyHash => copy(commit, cx),
-            Command::CopyShortHash => copy(popups::short_hash(&commit), cx),
-            Command::CopyMessage => {
-                if let Target::Commit { message, .. } = &target {
-                    copy(message.clone(), cx)
+            Command::CopyName
+            | Command::CopyHash
+            | Command::CopyShortHash
+            | Command::CopyMessage
+            | Command::CopyPath
+            | Command::CopyHashes
+            | Command::CopyMessages => {
+                let text = copy_text(command, &target, name, path, commit, &picks);
+                if let Some(text) = text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            Command::CopyPath => copy(path.unwrap_or_default(), cx),
-            Command::CopyHashes => copy(picks.join("\n"), cx),
-            Command::CopyMessages => {
-                if let Target::Commits { commits, .. } = &target {
-                    let firsts: Vec<&str> = commits
-                        .iter()
-                        .map(|(_, message)| message.lines().next().unwrap_or_default())
-                        .collect();
-                    copy(firsts.join("\n"), cx)
+            Command::DropCommits
+            | Command::Squash
+            | Command::Fixup
+            | Command::Reword
+            | Command::Edit
+            | Command::MoveUp
+            | Command::MoveDown
+            | Command::RebaseHere
+            | Command::CherryPick(_)
+            | Command::CherryPickOnto(_) => self.history_command(command, &target, picks, cx),
+            Command::Delete
+            | Command::DeleteWithCommits
+            | Command::DeleteTag
+            | Command::DeleteRemote
+            | Command::DropStash => self.delete_command(command, &target, &repo, name, window, cx),
+            Command::RemoveWorktreeAndBranch => {
+                if let (Some(path), Some(name)) = (path, name) {
+                    self.remove_worktree(&target, &repo, path, Some(name), window, cx);
+                }
+            }
+            Command::RemoveWorktree => {
+                if let Some(path) = path {
+                    self.remove_worktree(&target, &repo, path, None, window, cx);
                 }
             }
             Command::Title | Command::Submenu(_) => {}
-            // Changes to history: at once when clean, else into the plan.
-            Command::DropCommits => self.history_action(HistoryAction::Drop(picks), cx),
-            Command::Squash => self.history_action(HistoryAction::Squash(picks), cx),
-            Command::Fixup => self.history_action(HistoryAction::Fixup(picks), cx),
-            Command::Reword | Command::Edit | Command::MoveUp | Command::MoveDown => {
-                if let Some(commit) = picks.first().cloned() {
-                    let action = match command {
-                        Command::Reword => HistoryAction::Reword(commit),
-                        Command::Edit => HistoryAction::Edit(commit),
-                        Command::MoveUp => HistoryAction::MoveUp(commit),
-                        _ => HistoryAction::MoveDown(commit),
-                    };
-                    self.history_action(action, cx);
-                }
-            }
-            // The current worktree's branch, onto the commit or branch
-            // right-clicked.
-            Command::RebaseHere => {
-                let path = self
-                    .current_worktree_path()
-                    .or(self.repo_path.as_deref())
-                    .map(str::to_string);
-                let base = match &target {
-                    Target::Branch { name, .. } => Some(name.clone()),
-                    _ => picks.first().cloned(),
-                };
-                if let (Some(path), Some(base)) = (path, base) {
-                    let onto = wtf_core::plan::Onto::Worktree(path);
-                    self.history_action(HistoryAction::Rebase { onto, base }, cx);
-                }
-            }
             Command::MergeHere => {
                 let path = self
                     .current_worktree_path()
@@ -559,29 +543,9 @@ impl RepoView {
                     None => self.merge_into_branch(into, from, cx),
                 }
             }
-            // Worked out in the Rewrite tab first; nothing changes until Apply.
-            Command::CherryPick(k) => {
-                if let Some(path) = self.pick_places.get(k).and_then(|pick| pick.path.clone()) {
-                    let action = HistoryAction::Pick {
-                        onto: wtf_core::plan::Onto::Worktree(path),
-                        commits: picks,
-                    };
-                    self.history_action(action, cx);
-                }
-            }
             Command::CherryPickInto => {
                 self.open_pick_branches(target.picked(), position, cx);
                 return;
-            }
-            Command::CherryPickOnto(k) => {
-                if let Some(pick) = self.pick_branches.get(k) {
-                    let branch = pick.place.name.clone();
-                    let action = HistoryAction::Pick {
-                        onto: wtf_core::plan::Onto::Branch(branch),
-                        commits: picks,
-                    };
-                    self.history_action(action, cx);
-                }
             }
             // Files only, handled above.
             Command::CopyRelativePath
@@ -622,31 +586,6 @@ impl RepoView {
             Command::Rename => {
                 if let Some(name) = name {
                     self.show_prompt(PromptKind::Rename(name.clone()), name, window);
-                }
-            }
-            Command::Delete => {
-                if let Some(name) = name {
-                    let (question, detail, command) = match self.lost_worktree(&name) {
-                        Some(path) => (
-                            format!("Delete branch {name} and its worktree?"),
-                            format!(
-                                "Its worktree's folder, {path}, is gone, but git keeps the \
-                                 branch for it until the worktree is removed too. git \
-                                 refuses to delete a branch that is not merged."
-                            ),
-                            popups::forget_worktree_then(
-                                &repo,
-                                path,
-                                popups::delete_branch(&repo, &name),
-                            ),
-                        ),
-                        None => (
-                            format!("Delete branch {name}?"),
-                            "git refuses to delete a branch that is not merged.".to_string(),
-                            popups::delete_branch(&repo, &name),
-                        ),
-                    };
-                    self.confirm(question, &detail, "Delete", command, window, cx);
                 }
             }
             Command::NewWorktree => match &target {
@@ -703,18 +642,6 @@ impl RepoView {
                     self.open_stash_picker(path.clone(), window, cx);
                 }
             }
-            Command::DropStash => {
-                if let Some(name) = name {
-                    self.confirm(
-                        format!("Drop {name}?"),
-                        "Its changes are gone once dropped.",
-                        "Drop",
-                        popups::stash_drop(&repo, &name),
-                        window,
-                        cx,
-                    );
-                }
-            }
             Command::SelectWorktree(k) => {
                 let Some((path, _)) = self.checkout_worktrees(&target).get(k).cloned() else {
                     return;
@@ -731,56 +658,6 @@ impl RepoView {
             Command::CheckoutIn(k) => {
                 if let Some((path, _)) = self.checkout_worktrees(&target).get(k).cloned() {
                     self.check_out(&target, &path, cx);
-                }
-            }
-            Command::DeleteWithCommits => {
-                if let Some(name) = name {
-                    let detail = "Nothing else grows from it and the main branch has not \
-                                  merged it; its commits are lost unless they were pushed.";
-                    let (question, detail, command) = match self.lost_worktree(&name) {
-                        Some(path) => (
-                            format!("Delete branch {name}, its commits and its worktree?"),
-                            format!(
-                                "{detail} Its worktree's folder, {path}, is gone; the \
-                                 worktree is removed with it."
-                            ),
-                            popups::forget_worktree_then(
-                                &repo,
-                                path,
-                                popups::delete_branch_with_commits(&repo, &name),
-                            ),
-                        ),
-                        None => (
-                            format!("Delete branch {name} and its commits?"),
-                            detail.to_string(),
-                            popups::delete_branch_with_commits(&repo, &name),
-                        ),
-                    };
-                    self.confirm(question, &detail, "Delete", command, window, cx);
-                }
-            }
-            Command::DeleteTag => {
-                if let Some(name) = name {
-                    self.confirm(
-                        format!("Delete tag {name}?"),
-                        "Only this repository's tag goes; a pushed tag stays on its remote.",
-                        "Delete",
-                        popups::delete_tag(&repo, &name),
-                        window,
-                        cx,
-                    );
-                }
-            }
-            Command::DeleteRemote => {
-                if let Target::Remote { remote, branch, .. } = &target {
-                    self.confirm(
-                        format!("Delete {branch} on {remote}?"),
-                        "This pushes the deletion: the branch goes from the shared repository for everyone.",
-                        "Delete on Remote",
-                        popups::delete_remote_branch(&repo, remote, branch),
-                        window,
-                        cx,
-                    );
                 }
             }
             Command::Hide => self.hide_branch(&popups::attention_name(&target), cx),
@@ -805,103 +682,250 @@ impl RepoView {
                     cx,
                 );
             }
-            Command::RemoveWorktreeAndBranch => {
-                let merged = matches!(
-                    target,
-                    Target::Worktree {
-                        leaf: Some(true),
-                        ..
-                    }
-                );
-                let gone = matches!(
-                    target,
-                    Target::Worktree {
-                        stale: true,
-                        leaf: None | Some(false),
-                        ..
-                    }
-                );
-                if let (Some(path), Some(name)) = (path, name) {
-                    let detail = match merged {
-                        false if gone => {
-                            "Its remote branch is gone, as after a pull request is merged. \
-                             Commits kept only here are lost: a squashed or rebased merge \
-                             has them in another form."
-                        }
-                        true => {
-                            "The main branch has merged it, so no work is lost. git refuses to \
-                             remove a worktree with uncommitted changes."
-                        }
-                        false => {
-                            "Nothing else grows from this branch; its commits are lost unless \
-                             they were pushed. git refuses to remove a worktree with uncommitted \
-                             changes."
-                        }
-                    };
-                    let question = format!("Remove worktree {path} and delete branch {name}?");
-                    let job = |force: bool| RemovalJob {
-                        repo: repo.clone(),
-                        path: path.clone(),
-                        force,
-                        branch: Some((name.clone(), merged)),
-                    };
-                    match wtf_core::force_removal_losses(&path) {
-                        Some(losses) if !losses.is_empty() => self.confirm_losses(
-                            format!(
-                                "Remove worktree {} and delete branch {name}?",
-                                folder(&path)
-                            ),
-                            &path,
-                            losses,
-                            job(true),
-                            window,
-                            cx,
-                        ),
-                        losses => self.confirm_removal(
-                            question,
-                            detail,
-                            "Remove Both",
-                            job(losses.is_some()),
-                            window,
-                            cx,
-                        ),
-                    }
-                }
-            }
-            Command::RemoveWorktree => {
-                if let Some(path) = path {
-                    let question = format!("Remove worktree {path}?");
-                    let detail = "git refuses to remove a worktree with uncommitted changes.";
-                    let job = |force: bool| RemovalJob {
-                        repo: repo.clone(),
-                        path: path.clone(),
-                        force,
-                        branch: None,
-                    };
-                    match wtf_core::force_removal_losses(&path) {
-                        Some(losses) if !losses.is_empty() => self.confirm_losses(
-                            format!("Remove worktree {}?", folder(&path)),
-                            &path,
-                            losses,
-                            job(true),
-                            window,
-                            cx,
-                        ),
-                        // With submodules and nothing to lose, forced, as
-                        // git asks; without, git says why it stays.
-                        losses => self.confirm_removal(
-                            question,
-                            detail,
-                            "Remove",
-                            job(losses.is_some()),
-                            window,
-                            cx,
-                        ),
-                    }
-                }
-            }
         }
         cx.notify();
+    }
+
+    /// History changes from the context menu: at once when clean, else
+    /// into the plan.
+    fn history_command(
+        &mut self,
+        command: Command,
+        target: &Target,
+        picks: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Command::DropCommits => self.history_action(HistoryAction::Drop(picks), cx),
+            Command::Squash => self.history_action(HistoryAction::Squash(picks), cx),
+            Command::Fixup => self.history_action(HistoryAction::Fixup(picks), cx),
+            Command::Reword | Command::Edit | Command::MoveUp | Command::MoveDown => {
+                if let Some(commit) = picks.first().cloned() {
+                    let action = match command {
+                        Command::Reword => HistoryAction::Reword(commit),
+                        Command::Edit => HistoryAction::Edit(commit),
+                        Command::MoveUp => HistoryAction::MoveUp(commit),
+                        _ => HistoryAction::MoveDown(commit),
+                    };
+                    self.history_action(action, cx);
+                }
+            }
+            // The current worktree's branch, onto the commit or branch
+            // right-clicked.
+            Command::RebaseHere => {
+                let path = self
+                    .current_worktree_path()
+                    .or(self.repo_path.as_deref())
+                    .map(str::to_string);
+                let base = match &target {
+                    Target::Branch { name, .. } => Some(name.clone()),
+                    _ => picks.first().cloned(),
+                };
+                if let (Some(path), Some(base)) = (path, base) {
+                    let onto = wtf_core::plan::Onto::Worktree(path);
+                    self.history_action(HistoryAction::Rebase { onto, base }, cx);
+                }
+            }
+            // Worked out in the Rewrite tab first; nothing changes until Apply.
+            Command::CherryPick(k) => {
+                if let Some(path) = self.pick_places.get(k).and_then(|pick| pick.path.clone()) {
+                    let action = HistoryAction::Pick {
+                        onto: wtf_core::plan::Onto::Worktree(path),
+                        commits: picks,
+                    };
+                    self.history_action(action, cx);
+                }
+            }
+            Command::CherryPickOnto(k) => {
+                if let Some(pick) = self.pick_branches.get(k) {
+                    let branch = pick.place.name.clone();
+                    let action = HistoryAction::Pick {
+                        onto: wtf_core::plan::Onto::Branch(branch),
+                        commits: picks,
+                    };
+                    self.history_action(action, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Deletes from the context menu, each asked about first.
+    fn delete_command(
+        &mut self,
+        command: Command,
+        target: &Target,
+        repo: &str,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Command::Delete => {
+                if let Some(name) = name {
+                    let (question, detail, command) = match self.lost_worktree(&name) {
+                        Some(path) => (
+                            format!("Delete branch {name} and its worktree?"),
+                            format!(
+                                "Its worktree's folder, {path}, is gone, but git keeps the \
+                                 branch for it until the worktree is removed too. git \
+                                 refuses to delete a branch that is not merged."
+                            ),
+                            popups::forget_worktree_then(
+                                repo,
+                                path,
+                                popups::delete_branch(repo, &name),
+                            ),
+                        ),
+                        None => (
+                            format!("Delete branch {name}?"),
+                            "git refuses to delete a branch that is not merged.".to_string(),
+                            popups::delete_branch(repo, &name),
+                        ),
+                    };
+                    self.confirm(question, &detail, "Delete", command, window, cx);
+                }
+            }
+            Command::DropStash => {
+                if let Some(name) = name {
+                    self.confirm(
+                        format!("Drop {name}?"),
+                        "Its changes are gone once dropped.",
+                        "Drop",
+                        popups::stash_drop(repo, &name),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Command::DeleteWithCommits => {
+                if let Some(name) = name {
+                    let detail = "Nothing else grows from it and the main branch has not \
+                                  merged it; its commits are lost unless they were pushed.";
+                    let (question, detail, command) = match self.lost_worktree(&name) {
+                        Some(path) => (
+                            format!("Delete branch {name}, its commits and its worktree?"),
+                            format!(
+                                "{detail} Its worktree's folder, {path}, is gone; the \
+                                 worktree is removed with it."
+                            ),
+                            popups::forget_worktree_then(
+                                repo,
+                                path,
+                                popups::delete_branch_with_commits(repo, &name),
+                            ),
+                        ),
+                        None => (
+                            format!("Delete branch {name} and its commits?"),
+                            detail.to_string(),
+                            popups::delete_branch_with_commits(repo, &name),
+                        ),
+                    };
+                    self.confirm(question, &detail, "Delete", command, window, cx);
+                }
+            }
+            Command::DeleteTag => {
+                if let Some(name) = name {
+                    self.confirm(
+                        format!("Delete tag {name}?"),
+                        "Only this repository's tag goes; a pushed tag stays on its remote.",
+                        "Delete",
+                        popups::delete_tag(repo, &name),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Command::DeleteRemote => {
+                if let Target::Remote { remote, branch, .. } = &target {
+                    self.confirm(
+                        format!("Delete {branch} on {remote}?"),
+                        "This pushes the deletion: the branch goes from the shared repository for everyone.",
+                        "Delete on Remote",
+                        popups::delete_remote_branch(repo, remote, branch),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Removes the worktree at `path`, deleting its `branch` too when one
+    /// is given; asks first, and says what would be lost.
+    fn remove_worktree(
+        &mut self,
+        target: &Target,
+        repo: &str,
+        path: String,
+        branch: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let merged = matches!(
+            target,
+            Target::Worktree {
+                leaf: Some(true),
+                ..
+            }
+        );
+        let gone = matches!(
+            target,
+            Target::Worktree {
+                stale: true,
+                leaf: None | Some(false),
+                ..
+            }
+        );
+        let (question, title, detail, action) = match &branch {
+            Some(name) => (
+                format!("Remove worktree {path} and delete branch {name}?"),
+                format!(
+                    "Remove worktree {} and delete branch {name}?",
+                    folder(&path)
+                ),
+                match merged {
+                    false if gone => {
+                        "Its remote branch is gone, as after a pull request is merged. \
+                         Commits kept only here are lost: a squashed or rebased merge \
+                         has them in another form."
+                    }
+                    true => {
+                        "The main branch has merged it, so no work is lost. git refuses to \
+                         remove a worktree with uncommitted changes."
+                    }
+                    false => {
+                        "Nothing else grows from this branch; its commits are lost unless \
+                         they were pushed. git refuses to remove a worktree with uncommitted \
+                         changes."
+                    }
+                },
+                "Remove Both",
+            ),
+            None => (
+                format!("Remove worktree {path}?"),
+                format!("Remove worktree {}?", folder(&path)),
+                "git refuses to remove a worktree with uncommitted changes.",
+                "Remove",
+            ),
+        };
+        let job = |force: bool| RemovalJob {
+            repo: repo.to_string(),
+            path: path.clone(),
+            force,
+            branch: branch.clone().map(|name| (name, merged)),
+        };
+        match wtf_core::force_removal_losses(&path) {
+            Some(losses) if !losses.is_empty() => {
+                self.confirm_losses(title, &path, losses, job(true), window, cx)
+            }
+            // With submodules and nothing to lose, forced, as git asks;
+            // without, git says why it stays.
+            losses => {
+                self.confirm_removal(question, detail, action, job(losses.is_some()), window, cx)
+            }
+        }
     }
 
     /// Asks before running a command that changes the repository.
@@ -3616,6 +3640,39 @@ impl RepoView {
     }
 }
 
+/// The text a Copy command of the context menu puts on the clipboard.
+fn copy_text(
+    command: Command,
+    target: &Target,
+    name: Option<String>,
+    path: Option<String>,
+    commit: String,
+    picks: &[String],
+) -> Option<String> {
+    match command {
+        Command::CopyName => Some(name.unwrap_or_default()),
+        Command::CopyHash => Some(commit),
+        Command::CopyShortHash => Some(popups::short_hash(&commit)),
+        Command::CopyMessage => match target {
+            Target::Commit { message, .. } => Some(message.clone()),
+            _ => None,
+        },
+        Command::CopyPath => Some(path.unwrap_or_default()),
+        Command::CopyHashes => Some(picks.join("\n")),
+        Command::CopyMessages => match target {
+            Target::Commits { commits, .. } => {
+                let firsts: Vec<&str> = commits
+                    .iter()
+                    .map(|(_, message)| message.lines().next().unwrap_or_default())
+                    .collect();
+                Some(firsts.join("\n"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A dialog's chrome: a rounded, shadowed column `width` wide, or as wide
 /// as the window allows.
 fn dialog_chrome<E: Styled>(panel: E, width: f32, theme: &Theme, window: &Window) -> E {
@@ -3978,8 +4035,28 @@ fn stash_index(name: &str) -> usize {
 }
 
 #[cfg(test)]
-mod prune_tests {
-    use super::{human_size, stash_words};
+mod tests {
+    use super::{Command, Target, copy_text, human_size, stash_words};
+
+    #[test]
+    fn copying_messages_takes_each_commit_s_first_line() {
+        let target = Target::Commits {
+            commits: vec![
+                ("a1".into(), "Fix the graph\n\nWhy it broke.".into()),
+                ("b2".into(), "Add a test".into()),
+            ],
+            title: String::new(),
+            section: false,
+        };
+        let copy = |command| copy_text(command, &target, None, None, String::new(), &[]);
+        assert_eq!(
+            copy(Command::CopyMessages).as_deref(),
+            Some("Fix the graph\nAdd a test")
+        );
+        // Not a single commit: no one message to copy.
+        assert_eq!(copy(Command::CopyMessage), None);
+        assert_eq!(copy(Command::CopyName).as_deref(), Some(""));
+    }
 
     #[test]
     fn sizes_read_as_people_say_them() {
