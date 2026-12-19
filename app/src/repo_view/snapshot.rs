@@ -19,6 +19,26 @@ pub(super) struct HistoryKey {
 /// every file, and the one open.
 #[derive(Default)]
 pub(super) struct Snapshot {
+    /// Snapshot mode: the review shows whole files as they are after the
+    /// selection, the Files panel the whole tree.
+    pub(super) mode: bool,
+    /// Its reads under way.
+    pub(super) tasks: SnapshotTasks,
+    pub(super) scroll: UniformListScrollHandle,
+    /// The open file's rows as drawn: each a line's bytes, many to a line
+    /// that wraps.
+    pub(super) rows: RefCell<Rc<Vec<SnapshotRow>>>,
+    /// How far the open file's code is scrolled sideways, and how far it
+    /// can go, while its lines run on.
+    pub(super) x: Cell<f32>,
+    pub(super) max_x: Cell<f32>,
+    /// A line to scroll the open file to once its rows are laid out: to
+    /// the top, so far into it, or to the middle.
+    pub(super) goto: Cell<Option<(usize, Option<f32>)>>,
+    /// Text selected in the open file: which file, from where to where;
+    /// and whether a drag is selecting it.
+    pub(super) selection: Option<(String, text_select::TextAt, text_select::TextAt)>,
+    pub(super) selecting: bool,
     /// The state listed, its files, sorted, and a state being listed.
     pub(super) revision: Option<Revision>,
     pub(super) files: Vec<String>,
@@ -113,7 +133,7 @@ impl RepoView {
             self.side_panel = Some(SidePanel::Files);
             self.update_menus(cx);
         }
-        self.snapshot_mode = on;
+        self.snapshot.mode = on;
         if on && self.snapshot.path.is_none() {
             let first = self
                 .selected_file
@@ -147,7 +167,7 @@ impl RepoView {
     /// or the file changed, or a worktree's files did. What was read last
     /// stays in view meanwhile.
     pub(super) fn sync_snapshot(&mut self, cx: &mut Context<Self>) {
-        if !self.snapshot_mode {
+        if !self.snapshot.mode {
             return;
         }
         let (Some(repo), Some(revision)) = (self.repo_path.clone(), self.snapshot_revision())
@@ -164,7 +184,7 @@ impl RepoView {
                 let files = wtf_core::snapshot_files(&repo, &wanted);
                 (files, wtf_core::snapshot_submodules(&repo, &wanted))
             });
-            self.snapshot_tasks.files = Some(cx.spawn(async move |this, cx| {
+            self.snapshot.tasks.files = Some(cx.spawn(async move |this, cx| {
                 let (files, submodules) = load.await;
                 this.update(cx, |this, cx| {
                     if this.snapshot.loading.as_ref() == Some(&listing) {
@@ -203,7 +223,7 @@ impl RepoView {
         let load = cx
             .background_executor()
             .spawn(async move { wtf_core::snapshot_file(&repo, &revision, &path) });
-        self.snapshot_tasks.text = Some(cx.spawn(async move |this, cx| {
+        self.snapshot.tasks.text = Some(cx.spawn(async move |this, cx| {
             let text = load.await.map_err(message);
             this.update(cx, |this, cx| {
                 if this.snapshot.text_loading.as_ref() == Some(&wanted) {
@@ -298,7 +318,7 @@ impl RepoView {
         let load = cx.background_executor().spawn(async move {
             wtf_core::file_history(&wanted.dir, &wanted.tip, &wanted.at, &wanted.file)
         });
-        self.snapshot_tasks.history = Some(cx.spawn(async move |this, cx| {
+        self.snapshot.tasks.history = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
                 if this.snapshot.history_loading.as_ref() == Some(&key) {
@@ -466,19 +486,20 @@ impl RepoView {
         if shown != path || old == new {
             return;
         }
-        let offset = self.snapshot_scroll.0.borrow().base_handle.offset();
+        let offset = self.snapshot.scroll.0.borrow().base_handle.offset();
         let row = diff_view::row_height();
         let scrolled = f32::from(-offset.y).max(0.);
         let top = (scrolled / row) as usize;
         let within = scrolled - top as f32 * row;
         // Rows are lines, or parts of them where lines wrap.
         let line = self
-            .snapshot_rows
+            .snapshot
+            .rows
             .borrow()
             .get(top)
             .map_or(top, |row| row.line);
         let carried = wtf_core::carry_line(old, new, line);
-        self.snapshot_goto.set(Some((carried, Some(within))));
+        self.snapshot.goto.set(Some((carried, Some(within))));
     }
 
     /// Opens a file in the snapshot, with the folders on the way to it.
@@ -677,7 +698,7 @@ impl RepoView {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_snapshot_file(path.clone());
-                                        this.snapshot_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                        this.snapshot.scroll.scroll_to_item(0, ScrollStrategy::Top);
                                         // Its changes load too, for its tints.
                                         let index =
                                             this.files.iter().position(|file| file.path() == path);
@@ -942,7 +963,8 @@ impl RepoView {
             (false, _) => Rc::new(HashSet::new()),
         };
         let selected = self
-            .snapshot_selection
+            .snapshot
+            .selection
             .as_ref()
             .filter(|(shown, _, _)| *shown == path)
             .map(|&(_, anchor, head)| (anchor.min(head), anchor.max(head)));
@@ -953,7 +975,8 @@ impl RepoView {
             WrapMode::Auto => self.wrap_rule.takes(&path, 0),
         };
         let width = f32::from(
-            self.snapshot_scroll
+            self.snapshot
+                .scroll
                 .0
                 .borrow()
                 .base_handle
@@ -999,7 +1022,7 @@ impl RepoView {
         }
         let cols = (wraps && room > 0.).then(|| ((room / char_width).floor() as usize).max(1));
         let rows: Rc<Vec<SnapshotRow>> = Rc::new(snapshot_rows(&lines, cols));
-        self.snapshot_rows.replace(rows.clone());
+        self.snapshot.rows.replace(rows.clone());
         let widest = match cols {
             Some(_) => 0,
             None => lines
@@ -1009,31 +1032,32 @@ impl RepoView {
                 .unwrap_or(0),
         };
         let max_x = (widest as f32 * char_width - room + 8.).max(0.);
-        self.snapshot_max_x.set(max_x);
+        self.snapshot.max_x.set(max_x);
         if let Some(hit) = self.find_reveal() {
-            self.snapshot_goto.set(Some((hit.row, None)));
+            self.snapshot.goto.set(Some((hit.row, None)));
             if let (None, Some(text)) = (cols, lines.get(hit.row)) {
-                let x = self.snapshot_x.get();
+                let x = self.snapshot.x.get();
                 let x = Self::reveal_sideways(text, &hit.range, x, room, char_width, max_x);
-                self.snapshot_x.set(x);
+                self.snapshot.x.set(x);
             }
         }
         let hits = self.find_hits();
         let current = self.find.current();
         let (found, found_current) = (theme.found, theme.found_current);
-        let x = self.snapshot_x.get().min(max_x);
-        self.snapshot_x.set(x);
-        if let Some((line, within)) = self.snapshot_goto.take() {
+        let x = self.snapshot.x.get().min(max_x);
+        self.snapshot.x.set(x);
+        if let Some((line, within)) = self.snapshot.goto.take() {
             let at = rows.partition_point(|row| row.line < line);
             match within {
                 Some(within) => {
-                    let handle = &self.snapshot_scroll.0.borrow().base_handle;
+                    let handle = &self.snapshot.scroll.0.borrow().base_handle;
                     let offset = handle.offset();
                     let y = at as f32 * diff_view::row_height() + within;
                     handle.set_offset(point(offset.x, px(-y)));
                 }
                 None => self
-                    .snapshot_scroll
+                    .snapshot
+                    .scroll
                     .scroll_to_item(at, ScrollStrategy::Center),
             }
         }
@@ -1140,7 +1164,7 @@ impl RepoView {
                     .collect()
             }),
         )
-        .track_scroll(self.snapshot_scroll.clone())
+        .track_scroll(self.snapshot.scroll.clone())
         .size_full()
         .on_scroll_wheel(cx.listener(Self::scroll_snapshot_sideways))
         .font_family(preferences::code_font())

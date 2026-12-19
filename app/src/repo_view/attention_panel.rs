@@ -782,8 +782,8 @@ impl RepoView {
             Dropdown::Modes(room) => {
                 let shown = &room.pairs;
                 let checks = [
-                    !self.snapshot_mode,
-                    self.snapshot_mode,
+                    !self.snapshot.mode,
+                    self.snapshot.mode,
                     !self.diff_pane.one_column.get(),
                     self.diff_pane.one_column.get(),
                     self.diff_pane.mode == DiffMode::Structural,

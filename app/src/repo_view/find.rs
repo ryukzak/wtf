@@ -253,7 +253,7 @@ impl RepoView {
 
     /// What the review shows, as `detail` picks it.
     fn find_view(&self) -> FindView<'_> {
-        if self.snapshot_mode {
+        if self.snapshot.mode {
             return match (&self.snapshot.path, &self.snapshot.text) {
                 (Some(path), Some((_, shown, Ok(text)))) if shown == path => {
                     FindView::Snapshot(text)

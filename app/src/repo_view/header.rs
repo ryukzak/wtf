@@ -409,7 +409,7 @@ impl RepoView {
         let node = self.graph.nodes.get(index)?;
         (self.narrowed.is_empty()
             && self.pending_commit.is_none()
-            && !self.snapshot_mode
+            && !self.snapshot.mode
             && node.kind != wtf_core::NodeKind::Uncommitted
             && node.commits.len() >= 2)
             .then_some(node)
@@ -428,7 +428,7 @@ impl RepoView {
     fn header_commits(&self) -> Vec<Commit> {
         // A snapshot keeps the last header while the next commits load or a
         // step waits to narrow to its commit, so the message changes once.
-        if self.snapshot_mode && (self.commits_task.is_some() || self.pending_commit.is_some()) {
+        if self.snapshot.mode && (self.commits_task.is_some() || self.pending_commit.is_some()) {
             return self.snapshot.header.borrow().clone();
         }
         // A commit stepped to heads the diff at once, from the graph, before
@@ -454,7 +454,7 @@ impl RepoView {
                 .collect(),
             _ => self.commits.clone(),
         };
-        if self.snapshot_mode {
+        if self.snapshot.mode {
             self.snapshot.header.replace(commits.clone());
         }
         commits
@@ -488,10 +488,10 @@ impl RepoView {
         let pairs: [AnyElement; 4] = [
             // Changes or a snapshot: what the review shows, first.
             group()
-                .child(option("Diff", !self.snapshot_mode).on_click(
+                .child(option("Diff", !self.snapshot.mode).on_click(
                     cx.listener(|this, _, window, cx| this.set_snapshot_mode(false, window, cx)),
                 ))
-                .child(option("Tree", self.snapshot_mode).on_click(
+                .child(option("Tree", self.snapshot.mode).on_click(
                     cx.listener(|this, _, window, cx| this.set_snapshot_mode(true, window, cx)),
                 ))
                 .into_any_element(),

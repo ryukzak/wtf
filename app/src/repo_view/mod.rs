@@ -52,7 +52,7 @@ mod time;
 mod trees;
 mod widgets;
 
-use snapshot::{Snapshot, SnapshotRow, SnapshotTasks};
+use snapshot::{Snapshot, SnapshotRow};
 
 use attention_panel::*;
 use header::*;
@@ -522,22 +522,8 @@ pub struct RepoView {
     stash_flags: [bool; popups::STASH_FLAGS.len()],
     stash_focus: FocusHandle,
     goto_focus: FocusHandle,
-    /// Snapshot mode: the review shows whole files as they are after the
-    /// selection, the Files panel the whole tree.
-    snapshot_mode: bool,
+    /// Snapshot mode and all it shows.
     snapshot: Snapshot,
-    snapshot_tasks: SnapshotTasks,
-    snapshot_scroll: UniformListScrollHandle,
-    /// The Snapshot file's rows as drawn: each a line's bytes, many to a
-    /// line that wraps.
-    snapshot_rows: RefCell<Rc<Vec<SnapshotRow>>>,
-    /// How far the Snapshot file's code is scrolled sideways, and how far
-    /// it can go, while its lines run on.
-    snapshot_x: Cell<f32>,
-    snapshot_max_x: Cell<f32>,
-    /// A line to scroll the Snapshot file to once its rows are laid out:
-    /// to the top, so far into it, or to the middle.
-    snapshot_goto: Cell<Option<(usize, Option<f32>)>>,
     /// The Settings' files that wrap on Auto, as last read.
     wrap_rule: wtf_core::TextDiff,
     snapshot_search_focus: FocusHandle,
@@ -653,9 +639,6 @@ pub struct RepoView {
     /// Code selected as text, to copy, and whether a drag is selecting it.
     text_selection: Option<text_select::TextSelection>,
     selecting_text: bool,
-    /// Text selected in the Snapshot file: which file, from where to where.
-    snapshot_selection: Option<(String, text_select::TextAt, text_select::TextAt)>,
-    selecting_snapshot: bool,
     /// The next changes to load keep the diff's scroll: the selection only
     /// grew under the reader.
     keep_place: bool,
@@ -884,14 +867,7 @@ impl RepoView {
             stash_flags: [true, false, false],
             stash_focus: cx.focus_handle(),
             goto_focus: cx.focus_handle(),
-            snapshot_mode: false,
             snapshot: Snapshot::default(),
-            snapshot_tasks: SnapshotTasks::default(),
-            snapshot_scroll: UniformListScrollHandle::new(),
-            snapshot_rows: RefCell::new(Rc::new(Vec::new())),
-            snapshot_x: Cell::new(0.),
-            snapshot_max_x: Cell::new(0.),
-            snapshot_goto: Cell::new(None),
             wrap_rule: wtf_core::TextDiff::default(),
             snapshot_search_focus: cx.focus_handle(),
             find: Default::default(),
@@ -953,8 +929,6 @@ impl RepoView {
             line_drag: None,
             text_selection: None,
             selecting_text: false,
-            snapshot_selection: None,
-            selecting_snapshot: false,
             keep_place: false,
             fallback: false,
             notice: None,
@@ -2499,7 +2473,7 @@ impl RepoView {
         let is_file = !rel.is_empty() && !std::path::Path::new(&path).is_dir();
         if !is_file {
             self.pending_file = None;
-        } else if self.snapshot_mode {
+        } else if self.snapshot.mode {
             self.pending_file = None;
             self.open_found(rel, None, cx);
         } else if moved || self.files_task.is_some() {
@@ -2517,7 +2491,7 @@ impl RepoView {
     /// Opens a file in the snapshot, switching to it, as one not changed
     /// has nothing to show among the changes.
     fn open_in_tree(&mut self, path: String, cx: &mut Context<Self>) {
-        self.snapshot_mode = true;
+        self.snapshot.mode = true;
         self.side_panel = Some(SidePanel::Files);
         self.update_menus(cx);
         self.open_found(path, None, cx);
@@ -2615,7 +2589,7 @@ impl RepoView {
         self.follow_thread();
         // A snapshot keeps the last commits and files in view until the new
         // ones come, so stepping through versions does not flash.
-        if !self.snapshot_mode {
+        if !self.snapshot.mode {
             self.commits.clear();
             self.files.clear();
         }
@@ -2786,7 +2760,7 @@ impl RepoView {
     }
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
-        if !self.snapshot_mode {
+        if !self.snapshot.mode {
             self.files.clear();
         }
         self.select_file(None, cx);
@@ -2828,7 +2802,7 @@ impl RepoView {
 
     fn load_files(&mut self, keep: Option<String>, cx: &mut Context<Self>) {
         // A snapshot's open file is the one whose changes load, for its tints.
-        let keep = match self.snapshot_mode {
+        let keep = match self.snapshot.mode {
             true => self.snapshot.path.clone().or(keep),
             false => keep,
         };
@@ -3090,7 +3064,7 @@ impl RepoView {
             SidePanel::Plan => None,
         });
         let console = self.console_open(cx).then_some("console");
-        let snapshot = self.snapshot_mode.then_some("snapshot");
+        let snapshot = self.snapshot.mode.then_some("snapshot");
         let structural = (self.diff_pane.mode == DiffMode::Structural).then_some("structural");
         let wrap = match self.diff_pane.wrap {
             WrapMode::Wrap => Some("wrap"),
@@ -3125,7 +3099,7 @@ impl RepoView {
                 "files" => self.side_panel = Some(SidePanel::Files),
                 "console" => self.terminal.update(cx, |terminal, _| terminal.open = true),
                 "snapshot" => {
-                    self.snapshot_mode = true;
+                    self.snapshot.mode = true;
                     self.side_panel = Some(SidePanel::Files);
                 }
                 "structural" => self.diff_pane.mode = DiffMode::Structural,
@@ -3391,7 +3365,7 @@ impl RepoView {
         if let Some(step) = self.plan_middle_view(theme, window, cx) {
             return step;
         }
-        if self.snapshot_mode {
+        if self.snapshot.mode {
             let view = self.snapshot_view(theme, window, cx);
             // The message keeps one height, four lines unless dragged, so
             // the file under it stays put from version to version.
@@ -3760,7 +3734,7 @@ impl RepoView {
                     .h_full()
                     .bg(theme.background)
                     .text_sm()
-                    .map(|panel| match self.snapshot_mode {
+                    .map(|panel| match self.snapshot.mode {
                         true => panel.child(self.snapshot_list(theme, window, cx)),
                         false => panel.child(self.file_list(cx)),
                     })
@@ -3983,7 +3957,7 @@ impl Render for RepoView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSnapshot, window, cx| {
-                let on = !this.snapshot_mode;
+                let on = !this.snapshot.mode;
                 this.set_snapshot_mode(on, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenWorktreeWith, window, cx| {
@@ -4095,7 +4069,7 @@ impl Render for RepoView {
                     && keystroke.modifiers.platform
                     && !keystroke.modifiers.shift
                     && !editing
-                    && ((this.snapshot_mode && this.copy_snapshot_text(cx))
+                    && ((this.snapshot.mode && this.copy_snapshot_text(cx))
                         || this.copy_selected_text(cx)
                         || this.copy_picked_lines(cx))
                 {
