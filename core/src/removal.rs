@@ -21,14 +21,26 @@ pub fn remove_worktree(
     args.push(path);
     git::run(repo, &args)?;
     if let Some((name, merged)) = branch {
-        git::run(repo, &["branch", if merged { "-d" } else { "-D" }, name])?;
+        delete_branch(repo, name, merged)?;
     }
     Ok(())
 }
 
-/// Deletes a branch: a merged one as git checks it, else with its commits.
+/// Deletes a branch: a merged one only once it is checked to be, else with
+/// its commits. git checks a merged one against its upstream or `HEAD`; one
+/// it refuses goes still when the main branch or a channel holds it, which
+/// is how the prune dialog called it merged, without leaving `HEAD`.
 pub fn delete_branch(repo: &str, name: &str, merged: bool) -> Result<(), CoreError> {
-    git::run(repo, &["branch", if merged { "-d" } else { "-D" }, name]).map(|_| ())
+    if !merged {
+        return git::run(repo, &["branch", "-D", name]).map(|_| ());
+    }
+    match git::run(repo, &["branch", "-d", name]) {
+        Ok(_) => Ok(()),
+        Err(error) => match crate::workflow::merged_into_a_channel(repo, name) {
+            Ok(true) => git::run(repo, &["branch", "-D", name]).map(|_| ()),
+            _ => Err(error),
+        },
+    }
 }
 
 /// Drops a stash, by its name as `stash@{2}`.
@@ -111,6 +123,32 @@ fn count(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_repo::TestRepo;
+
+    #[test]
+    fn a_branch_merged_into_a_channel_alone_goes_as_merged() {
+        // The fix is on the remote's release branch; master, checked out,
+        // lacks it, so `git branch -d` alone refuses it.
+        let repo = TestRepo::new("master");
+        let path = repo.path();
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        repo.git(&["switch", "-q", "-c", "fix"]);
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "fix"]);
+        repo.git(&["branch", "v2410"]);
+        repo.git(&["switch", "-q", "-c", "unmerged"]);
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "work"]);
+        repo.git(&["switch", "-q", "master"]);
+        repo.git(&["remote", "add", "origin", path]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["branch", "-q", "-D", "v2410"]);
+
+        assert!(delete_branch(path, "fix", true).is_err(), "no channel yet");
+        crate::add_channel(path, "v[0-9][0-9][0-9][0-9]").unwrap();
+        delete_branch(path, "fix", true).unwrap();
+        assert!(delete_branch(path, "unmerged", true).is_err(), "work kept");
+        let left = repo.git(&["branch", "--format=%(refname:short)"]);
+        assert_eq!(left.lines().collect::<Vec<_>>(), ["master", "unmerged"]);
+    }
 
     #[test]
     fn tells_how_much_of_a_folder_is_gone() {

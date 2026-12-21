@@ -994,22 +994,12 @@ fn mark_stale(
     for branch in branches.iter_mut() {
         branch.channel = crate::channels::is_channel(channels, main, &branch.name, branch.remote);
     }
-    // Merged into any channel at all, in one go: git lists a branch once
-    // any of the `--merged` commits holds it.
-    let mut args = vec![
-        "for-each-ref".to_string(),
-        "--format=%(refname:short)".to_string(),
-        format!("--merged={main}"),
-    ];
-    args.extend(
-        branches
-            .iter()
-            .filter(|branch| branch.channel && branch.remote)
-            .map(|branch| format!("--merged=refs/remotes/{}", branch.name)),
-    );
-    args.push("refs/heads".to_string());
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let merged = git::run(repo_path, &args)?;
+    let remote_channels: Vec<&str> = branches
+        .iter()
+        .filter(|branch| branch.channel && branch.remote)
+        .map(|branch| branch.name.as_str())
+        .collect();
+    let merged = merged_into_channels(repo_path, main, &remote_channels, "refs/heads")?;
     let merged: HashSet<&str> = merged.lines().collect();
     let tracks = git::run(
         repo_path,
@@ -1050,6 +1040,50 @@ fn mark_stale(
         }
     }
     Ok(())
+}
+
+/// The local branches under `refs`, one a line, that the main branch or
+/// any of `remote_channels`, such as `origin/v2410`, holds: merged into any
+/// channel at all, in one go, as git lists a branch once any of the
+/// `--merged` commits holds it.
+fn merged_into_channels(
+    repo_path: &str,
+    main: &str,
+    remote_channels: &[&str],
+    refs: &str,
+) -> Result<String, CoreError> {
+    let mut args = vec![
+        "for-each-ref".to_string(),
+        "--format=%(refname:short)".to_string(),
+        format!("--merged={main}"),
+    ];
+    args.extend(
+        remote_channels
+            .iter()
+            .map(|name| format!("--merged=refs/remotes/{name}")),
+    );
+    args.push(refs.to_string());
+    git::run(repo_path, &args)
+}
+
+/// Whether the local branch `name` is merged as the prune dialog tells it:
+/// into the main branch or into a channel's remote branch. `git branch -d`
+/// asks only its upstream or `HEAD`, so a fix merged into `origin/v2410`
+/// alone passes here and not there.
+pub(crate) fn merged_into_a_channel(repo_path: &str, name: &str) -> Result<bool, CoreError> {
+    let main = main_branch(repo_path);
+    let channels = crate::channels::channel_patterns(repo_path);
+    let remotes = git::run(
+        repo_path,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+    )?;
+    let remote_channels: Vec<&str> = remotes
+        .lines()
+        .filter(|remote| crate::channels::is_channel(&channels, &main, remote, true))
+        .collect();
+    let reference = format!("refs/heads/{name}");
+    let merged = merged_into_channels(repo_path, &main, &remote_channels, &reference)?;
+    Ok(merged.lines().any(|line| line == name))
 }
 
 /// How `branch` and `upstream` differ, each having commits the other
