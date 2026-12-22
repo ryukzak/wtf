@@ -15,6 +15,20 @@ Sources of ideas:
 - [Difftastic](https://github.com/wilfred/difftastic) (Structured diff)
 - Original (working with worktrees from above)
 
+## Screenshots
+
+Worktrees and branches as a flow of work: a merged pull request picked in the graph, its commits, and a structural diff of one of them ([wrench](https://github.com/ryukzak/wrench)).
+
+![Workflow graph with a pull request selected and its structural diff](docs/screenshots/graph-and-review.png)
+
+An agent's worktree with staged changes, ready to commit; Attention lists worktrees, branches, tags and stashes, and chooses what the graph shows.
+
+![A worktree's commit panel beside the Attention panel](docs/screenshots/worktree-and-attention.png)
+
+Structural diff with difftastic: only the tokens that changed are marked (wtf itself).
+
+![Release tags on the graph and a structural Rust diff](docs/screenshots/structural-diff.png)
+
 ## What it does
 
 - **Workflow graph**: branches as lanes, runs of commits as nodes, with worktrees, stashes and tags drawn on it.
