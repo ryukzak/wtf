@@ -60,6 +60,13 @@ fn worktree_target(graph: &WorkflowGraph, index: usize) -> Target {
         commit: node.base.clone().unwrap_or_default(),
         leaf: leaf(graph, index),
         stale: stale_worktree(graph, index),
+        upstream: node.branch.as_ref().and_then(|name| {
+            let branch = graph
+                .branches
+                .iter()
+                .find(|branch| &branch.name == name && !branch.remote)?;
+            Some((branch.upstream.clone()?, branch.behind))
+        }),
     }
 }
 

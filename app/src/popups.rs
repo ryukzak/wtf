@@ -23,6 +23,9 @@ pub enum Target {
         leaf: Option<bool>,
         /// Done with: clean, its branch merged or gone from the remote.
         stale: bool,
+        /// The remote branch its branch tracks, such as `origin/main`, and
+        /// how many commits that has it lacks.
+        upstream: Option<(String, u32)>,
     },
     /// A commit in the commit list.
     Commit {
@@ -682,9 +685,18 @@ pub fn commands(
             commit,
             leaf,
             stale,
+            upstream,
         } => {
             let rename = branch.as_deref().filter(|branch| *branch != main);
-            let mut actions = vec![text(Command::StashChanges, "Stash…")];
+            let mut actions = Vec::new();
+            // Behind where it tracks, it pulls there as the Pull button does.
+            if let Some((upstream, behind @ 1..)) = upstream {
+                actions.push(text(
+                    Command::PullBranch,
+                    format!("Pull {behind} from {upstream}"),
+                ));
+            }
+            actions.push(text(Command::StashChanges, "Stash…"));
             if let Some(branch) = branch {
                 actions.extend(merge_here(branch));
                 actions.extend(merge_into(branch));
@@ -1065,6 +1077,7 @@ mod tests {
             commit: "abc".to_string(),
             leaf: None,
             stale: false,
+            upstream: None,
         };
         assert!(!has(&labels(&main_worktree), "Remove"));
         // The main worktree is known by its folder, whatever it has checked out.
@@ -1074,6 +1087,7 @@ mod tests {
             commit: "abc".to_string(),
             leaf: None,
             stale: false,
+            upstream: None,
         };
         assert!(!has(&labels(&main_on_feature), "Remove"));
         assert!(has(&labels(&main_on_feature), "Rename Branch…"));
@@ -1083,6 +1097,7 @@ mod tests {
             commit: "abc".to_string(),
             leaf: Some(true),
             stale: false,
+            upstream: None,
         };
         let linked = labels(&linked_on_master);
         assert!(has(&linked, "Remove…"));
@@ -1094,10 +1109,25 @@ mod tests {
             commit: "abc".to_string(),
             leaf: Some(true),
             stale: false,
+            upstream: None,
         };
         let leaf_labels = labels(&leaf);
         assert!(has(&leaf_labels, "Remove…"));
         assert!(has(&leaf_labels, "Remove with Branch…"));
+    }
+
+    #[test]
+    fn a_worktree_behind_its_upstream_offers_to_pull() {
+        let behind = |count| Target::Worktree {
+            path: "/repo".to_string(),
+            branch: Some("master".to_string()),
+            commit: "abc".to_string(),
+            leaf: None,
+            stale: false,
+            upstream: Some(("origin/master".to_string(), count)),
+        };
+        assert_eq!(labels(&behind(3))[0], "Pull 3 from origin/master");
+        assert!(!has(&labels(&behind(0)), "Pull"));
     }
 
     #[test]
@@ -1108,6 +1138,7 @@ mod tests {
             commit: "abc".to_string(),
             leaf: None,
             stale: true,
+            upstream: None,
         };
         let labels = labels(&stale);
         assert_eq!(labels[..3], ["Remove with Branch…", "Remove…", "—"]);
@@ -1121,6 +1152,7 @@ mod tests {
             commit: "abc".to_string(),
             leaf: Some(false),
             stale: false,
+            upstream: None,
         };
         let labels = labels(&detached);
         assert!(!has(&labels, "Rename Branch"));
@@ -1168,6 +1200,7 @@ mod tests {
             commit: "abc".to_string(),
             leaf: None,
             stale: false,
+            upstream: None,
         };
         assert!(
             commands(&worktree, "master", None, &[], true, false, &places, &[])
@@ -1333,6 +1366,7 @@ mod tests {
             commit: String::new(),
             leaf: None,
             stale: false,
+            upstream: None,
         };
         let labels: Vec<String> =
             commands(&worktree, "master", None, &recent, true, false, &[], &[])

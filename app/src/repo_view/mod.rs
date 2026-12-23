@@ -626,8 +626,9 @@ pub struct RepoView {
     notice: Option<(String, overlays::Anchor)>,
     notice_task: Option<Task<()>>,
     /// A pull git refused, the branch and its remote having diverged: the
-    /// card beside Pull asks whether to rebase or merge.
-    pull_question: bool,
+    /// card beside Pull asks whether to rebase or merge. The worktree it
+    /// was pulled in.
+    pull_question: Option<String>,
     /// The commit box: what is typed in it and the model's part in it.
     draft: CommitDraft,
     /// The drafts of worktrees not selected, kept for their return.
@@ -862,7 +863,7 @@ impl RepoView {
             fallback: false,
             notice: None,
             notice_task: None,
-            pull_question: false,
+            pull_question: None,
             draft: CommitDraft::default(),
             drafts: HashMap::new(),
             commit_focus: cx.focus_handle(),
@@ -1302,28 +1303,39 @@ impl RepoView {
     /// Runs a Pull or Push option in the worktree commands run in, then
     /// rebuilds the graph to show what moved.
     pub fn sync(&mut self, push: bool, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(option) = crate::sync::options(push).get(option) {
-            self.run_sync(push, option.args, window, cx);
+        if let (Some(option), Some(path)) =
+            (crate::sync::options(push).get(option), self.command_path())
+        {
+            self.run_sync(push, option.args, path, window, cx);
         }
     }
 
-    /// Runs `git` with `args` for a pull, or `git push` with them. A pull
+    /// Runs the Pull option the project chose in the worktree at `path`.
+    pub(super) fn pull_in(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = self.repo_path.as_deref().unwrap_or_default();
+        let option = preferences::sync_option(false, repo);
+        if let Some(option) = crate::sync::options(false).get(option) {
+            self.run_sync(false, option.args, path, window, cx);
+        }
+    }
+
+    /// Runs `git` with `args` for a pull, or `git push` with them, in the
+    /// worktree at `path`. A pull
     /// that stops as the branch and its remote have diverged asks whether
     /// to rebase or merge, and pulls again so.
     fn run_sync(
         &mut self,
         push: bool,
         args: &'static [&'static str],
+        path: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.command_path() else {
-            return;
-        };
         if self.remotes.sync_task.is_some() {
             return;
         }
-        self.pull_question = false;
+        self.pull_question = None;
+        let at = path.clone();
         let to = self.remotes.push_remote.clone();
         let started = std::time::Instant::now();
         let run = cx.background_executor().spawn(async move {
@@ -1375,7 +1387,7 @@ impl RepoView {
                     this.remotes.fetched_at = Some(now_seconds());
                 }
                 match result.map_err(message) {
-                    Err(error) if !push && diverged(&error) => this.pull_question = true,
+                    Err(error) if !push && diverged(&error) => this.pull_question = Some(at),
                     // The user asked for it, so a failure shows in the review
                     // area, as Git said it.
                     Err(error) => this.error_message = Some(error),
@@ -1740,7 +1752,11 @@ impl RepoView {
 
     /// The branch checked out where commands run.
     fn sync_branch(&self) -> Option<&wtf_core::Branch> {
-        let path = self.command_path();
+        self.branch_at(self.command_path())
+    }
+
+    /// The branch checked out in the worktree at `path`.
+    fn branch_at(&self, path: Option<String>) -> Option<&wtf_core::Branch> {
         self.graph
             .nodes
             .iter()
@@ -1757,6 +1773,12 @@ impl RepoView {
     /// How far the branch commands run on is ahead of and behind its upstream.
     pub fn sync_counts(&self) -> (u32, u32) {
         self.sync_branch()
+            .map_or((0, 0), |branch| (branch.ahead, branch.behind))
+    }
+
+    /// How far the branch in the worktree at `path` is ahead and behind.
+    pub(super) fn counts_at(&self, path: &str) -> (u32, u32) {
+        self.branch_at(Some(path.to_string()))
             .map_or((0, 0), |branch| (branch.ahead, branch.behind))
     }
 

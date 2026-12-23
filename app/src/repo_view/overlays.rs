@@ -573,16 +573,16 @@ impl RepoView {
                     self.show_prompt(PromptKind::OpenWith(path), last, window);
                 }
             }
-            Command::PullBranch => {
-                if let Target::Branch {
+            Command::PullBranch => match &target {
+                Target::Branch {
                     name,
                     upstream: Some((upstream, _)),
                     ..
-                } = &target
-                {
-                    self.pull_branch(name.clone(), upstream.clone(), cx);
-                }
-            }
+                } => self.pull_branch(name.clone(), upstream.clone(), cx),
+                // Checked out, it pulls in its worktree.
+                Target::Worktree { path, .. } => self.pull_in(path.clone(), window, cx),
+                _ => {}
+            },
             Command::Rename => {
                 if let Some(name) = name {
                     self.show_prompt(PromptKind::Rename(name.clone()), name, window);
@@ -1239,7 +1239,7 @@ impl RepoView {
     /// from it runs, or how its last one ended is still said.
     pub(super) fn card_shown(&self, anchor: Anchor) -> bool {
         self.notice.as_ref().is_some_and(|(_, at)| *at == anchor)
-            || (anchor == Anchor::Pull && self.pull_question)
+            || (anchor == Anchor::Pull && self.pull_question.is_some())
             || self.activity_rows().iter().any(|row| row.anchor == anchor)
     }
 
@@ -1347,13 +1347,18 @@ impl RepoView {
             });
         // A pull git refused as the branch and its remote diverged: how to
         // pull it instead, asked here until answered.
-        let question = (anchor == Anchor::Pull && self.pull_question).then(|| {
-            let (ahead, behind) = self.sync_counts();
+        let question = self
+            .pull_question
+            .clone()
+            .filter(|_| anchor == Anchor::Pull);
+        let question = question.map(|path| {
+            let (ahead, behind) = self.counts_at(&path);
             let pull = |id: &'static str, label: &'static str, args: &'static [&'static str]| {
+                let path = path.clone();
                 crate::button::button(id, crate::button::Kind::Normal, theme)
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_sync(false, args, window, cx);
+                        this.run_sync(false, args, path.clone(), window, cx);
                     }))
             };
             div()
@@ -1380,7 +1385,7 @@ impl RepoView {
                                 .text_color(theme.secondary)
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pull_question = false;
+                                    this.pull_question = None;
                                     cx.notify();
                                 }))
                                 .child("×"),
