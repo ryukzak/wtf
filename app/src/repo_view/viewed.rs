@@ -15,7 +15,8 @@ impl RepoView {
             .is_some_and(|(path, old, new)| self.viewed.is_viewed(path, old, new))
     }
 
-    /// Marks file `index` viewed, or takes the mark away; then saves them.
+    /// Marks file `index` viewed and folds it, or takes the mark away and
+    /// opens it; then saves the marks.
     pub(super) fn toggle_viewed(&mut self, index: usize, cx: &mut Context<Self>) {
         let listed = self.files.get(index).map(ChangedFile::path);
         let Some((path, old, new)) = self
@@ -26,10 +27,14 @@ impl RepoView {
         else {
             return;
         };
-        match self.viewed.is_viewed(&path, &old, &new) {
-            true => self.viewed.unmark(&path, &old, &new),
-            false => self.viewed.mark(&path, &old, &new),
+        // Viewed, it folds away; unmarked, it opens again.
+        let viewed = !self.viewed.is_viewed(&path, &old, &new);
+        match viewed {
+            true => self.viewed.mark(&path, &old, &new),
+            false => self.viewed.unmark(&path, &old, &new),
         }
+        self.set_folded(path.clone(), viewed);
+        self.after_fold(cx);
         if let Some(repo) = &self.repo_path
             && let Err(error) = self.viewed.save(repo)
         {
