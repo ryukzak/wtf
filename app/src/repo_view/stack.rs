@@ -1081,6 +1081,7 @@ impl RepoView {
                             )
                         },
                     )
+                    .when(staged.is_none(), |header| header.child(div().flex_1()))
                     .children(staged.map(|staged| {
                         // The header says what: the buttons just what they do.
                         let label = if staged { "Unstage" } else { "Stage" };
@@ -1152,6 +1153,15 @@ impl RepoView {
                                     })),
                             )
                     }))
+                    // Marked viewed in review, as on a pull request.
+                    .child(self.viewed_box(
+                        ("viewed", index),
+                        index,
+                        (preferences::code_size() * 0.95).round(),
+                        true,
+                        theme,
+                        cx,
+                    ))
                     .into_any_element()
             }
             &StackItem::Row {

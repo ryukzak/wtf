@@ -50,6 +50,7 @@ mod sync_strip;
 mod text_select;
 mod time;
 mod trees;
+mod viewed;
 mod widgets;
 
 use snapshot::{Snapshot, SnapshotRow};
@@ -559,6 +560,10 @@ pub struct RepoView {
     /// Where Shift-click ranges in the commit list start.
     commit_anchor: Option<usize>,
     files: Vec<ChangedFile>,
+    /// What each listed file's viewed mark is kept by.
+    viewed_keys: Vec<(String, String, String)>,
+    /// The repository's files marked viewed in review.
+    viewed: wtf_core::Viewed,
     selected_file: Option<usize>,
     diff_pane: DiffPane,
     /// Markdown files show as they read, not as their source.
@@ -831,6 +836,8 @@ impl RepoView {
             narrowed: Vec::new(),
             commit_anchor: None,
             files: Vec::new(),
+            viewed_keys: Vec::new(),
+            viewed: wtf_core::Viewed::default(),
             selected_file: None,
             diff_pane: DiffPane::default(),
             previewed: HashMap::new(),
@@ -1102,6 +1109,7 @@ impl RepoView {
         self.files.clear();
         self.select_file(None, cx);
         self.attention = Attention::load(&path);
+        self.viewed = wtf_core::Viewed::load(&path);
         let saved = recent::repo_fields(SELECTIONS, &path);
         self.restore_worktree = saved
             .iter()
@@ -2757,8 +2765,23 @@ impl RepoView {
         let worktree = self.staging_worktree();
         let stash = self.stash_view.clone();
         let load = cx.background_executor().spawn(async move {
+            let files = load_files(&repo_path, stash, worktree, base, tip)?;
+            // A worktree's files are read from disk for their marks' keys.
+            let keys = files.0.iter().map(wtf_core::viewed_key).collect::<Vec<_>>();
+            Ok::<_, CoreError>((files, keys))
+        });
+        /// The files the diff lists: a stash's, a worktree's split for
+        /// staging, or those from `base` to `tip`.
+        #[allow(clippy::type_complexity)]
+        fn load_files(
+            repo_path: &str,
+            stash: Option<wtf_core::Stash>,
+            worktree: Option<String>,
+            base: Option<String>,
+            tip: Revision,
+        ) -> Result<(Vec<ChangedFile>, Option<usize>, (Vec<String>, bool)), CoreError> {
             if let Some(stash) = stash {
-                return wtf_core::stash_files(&repo_path, &stash)
+                return wtf_core::stash_files(repo_path, &stash)
                     .map(|(files, split)| (files, Some(split), (Vec::new(), false)));
             }
             match worktree {
@@ -2768,17 +2791,18 @@ impl RepoView {
                     files.extend(status.staged);
                     (files, Some(split), (status.inside, status.picking))
                 }),
-                None => wtf_core::changed_files(&repo_path, base.as_deref(), &tip)
+                None => wtf_core::changed_files(repo_path, base.as_deref(), &tip)
                     .map(|files| (files, None, (Vec::new(), false))),
             }
-        });
+        }
         self.files_task = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
                 this.files_task = None;
                 match result {
-                    Ok((files, split, (inside, picking))) => {
+                    Ok(((files, split, (inside, picking)), keys)) => {
                         this.files = files;
+                        this.viewed_keys = keys;
                         this.note_wrapped_files();
                         this.worktree_split = split;
                         this.submodules_inside = inside;
@@ -3669,7 +3693,24 @@ impl RepoView {
                     .text_sm()
                     .map(|panel| match self.snapshot.mode {
                         true => panel.child(self.snapshot_list(theme, window, cx)),
-                        false => panel.child(self.file_list(cx)),
+                        // How many of the files review has seen, over them.
+                        false => panel
+                            .when(!self.files.is_empty(), |panel| {
+                                panel.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(8.))
+                                        .pt(px(6.))
+                                        .text_xs()
+                                        .text_color(theme.secondary)
+                                        .child(format!(
+                                            "{} / {} viewed",
+                                            self.viewed_count(),
+                                            self.files.len()
+                                        )),
+                                )
+                            })
+                            .child(div().flex_1().min_h_0().child(self.file_list(cx))),
                     })
                     .into_any_element(),
             ),

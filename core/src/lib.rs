@@ -15,6 +15,7 @@ mod summary;
 mod test_repo;
 mod text;
 mod tools;
+mod viewed;
 
 pub use text::carry_line;
 pub use text::diff as text_diff;
@@ -46,6 +47,7 @@ pub use submodule::{
     update_submodules, update_submodules_to_tips,
 };
 pub use tools::{ToolCheck, check_tools};
+pub use viewed::{Viewed, viewed_key};
 pub use workflow::{Branch, Divergence, GraphNode, NodeKind, WorkflowGraph};
 
 #[derive(Debug, thiserror::Error)]

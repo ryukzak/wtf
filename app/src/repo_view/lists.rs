@@ -1592,6 +1592,18 @@ impl RepoView {
                                             )
                                         },
                                     )
+                                    // Its viewed mark, as on its header.
+                                    .child(
+                                        this.viewed_box(
+                                            ("tree-viewed", index),
+                                            index,
+                                            11.,
+                                            false,
+                                            &theme,
+                                            cx,
+                                        )
+                                        .ml_auto(),
+                                    )
                             }
                         }
                     })
