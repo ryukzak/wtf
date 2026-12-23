@@ -3432,6 +3432,18 @@ impl RepoView {
             // Rows have one height, so the offset tells the top row. Past the
             // top, the list holds still as it lays out, and so does the header.
             let scroll_y = f32::from(-self.stack.scroll.0.borrow().base_handle.offset().y).max(0.);
+            // The list can move as it lays out, after this: when a fold
+            // makes it shorter, or it scrolls to a file. The pinned header
+            // and the bar then go by where it was, so once it has moved
+            // they are drawn again, by where it is.
+            let view = cx.entity();
+            let scroll = self.stack.scroll.clone();
+            window.on_next_frame(move |_, cx| {
+                let now = f32::from(-scroll.0.borrow().base_handle.offset().y).max(0.);
+                if now != scroll_y {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+            });
             let bar = match self.range.is_some() && scroll_y > 0. {
                 true => summary_bar_height(),
                 false => 0.,
