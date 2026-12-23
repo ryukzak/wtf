@@ -147,6 +147,8 @@ pub enum Command {
     FollowFilters,
     /// Adds the branch's name as a channel, or takes it away.
     ToggleChannel,
+    /// Shows the remote branch a branch tracks in the graph, or hides it.
+    ToggleUpstream,
     /// One of the facts of a `Target::Facts`.
     CopyFact(usize),
     /// Cherry-picks the menu's commits in one of the worktrees.

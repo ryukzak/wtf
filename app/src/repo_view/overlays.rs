@@ -662,6 +662,24 @@ impl RepoView {
             }
             Command::Hide => self.hide_branch(&popups::attention_name(&target), cx),
             Command::FollowFilters => self.follow_filters(&popups::attention_name(&target), cx),
+            Command::ToggleUpstream => {
+                if let Some((name, shown)) = self.upstream_shown(&target) {
+                    match (shown, self.attention.remotes) {
+                        // Shown only as pinned, it goes back to the filters.
+                        (true, false) => self.follow_filters(&name, cx),
+                        (true, true) => self.hide_branch(&name, cx),
+                        (false, _) => self.change_attention(
+                            |attention| {
+                                attention.hidden.retain(|hidden| *hidden != name);
+                                if !attention.pinned.contains(&name) {
+                                    attention.pinned.push(name.clone());
+                                }
+                            },
+                            cx,
+                        ),
+                    }
+                }
+            }
             Command::ToggleChannel => {
                 if let Some(name) = self.channel_name(&target) {
                     match self.graph.channels.contains(&name) {
@@ -3075,6 +3093,21 @@ impl RepoView {
         (*name != self.graph.main).then(|| name.clone())
     }
 
+    /// The remote branch a branch or worktree's branch tracks, and whether
+    /// the graph shows it.
+    fn upstream_shown(&self, target: &Target) -> Option<(String, bool)> {
+        let (Target::Branch { upstream, .. } | Target::Worktree { upstream, .. }) = target else {
+            return None;
+        };
+        let (name, _) = upstream.clone()?;
+        let remote = self
+            .graph
+            .branches
+            .iter()
+            .find(|branch| branch.name == name && branch.remote)?;
+        Some((name, remote.shown))
+    }
+
     /// The menu's channel item for a branch, if it offers one.
     fn channel_label(&self, target: &Target) -> Option<&'static str> {
         let name = self.channel_name(target)?;
@@ -3278,6 +3311,25 @@ impl RepoView {
                 branches: Vec::new(),
             };
             items.insert(at, Some((Command::ToggleChannel, label)));
+        }
+        // The remote branch it tracks shows in the graph or hides, after
+        // Pull when there is one.
+        if let Some((name, shown)) = self.upstream_shown(target) {
+            let at = items
+                .iter()
+                .position(|item| matches!(item, Some((Command::PullBranch, _))))
+                .map_or(0, |at| at + 1);
+            let label = popups::Label {
+                text: match shown {
+                    true => format!("Hide {name}"),
+                    false => format!("Show {name}"),
+                },
+                place: None,
+                danger: false,
+                disabled: false,
+                branches: Vec::new(),
+            };
+            items.insert(at, Some((Command::ToggleUpstream, label)));
         }
         // Long runs into each worktree open beside the menu.
         let (items, runs) = popups::fold_worktrees(items, popups::MENU_WORKTREES);
