@@ -6,7 +6,7 @@ use super::overlays::Anchor;
 use super::*;
 
 impl RepoView {
-    /// Pull, Push and Submodules, dimmed where there are none: each a
+    /// Submodules, dimmed where there are none, Pull and Push: each a
     /// button that runs what it is set to, with how many commits or
     /// submodules wait, and a chevron that opens its options.
     pub fn sync_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -14,9 +14,9 @@ impl RepoView {
         div()
             .flex()
             .items_center()
+            .child(self.submodule_button(theme, cx))
             .child(self.sync_button(false, behind, theme, cx))
             .child(self.sync_button(true, ahead, theme, cx))
-            .child(self.submodule_button(theme, cx))
             .into_any_element()
     }
 
