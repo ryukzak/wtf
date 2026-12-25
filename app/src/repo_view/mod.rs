@@ -196,9 +196,9 @@ struct DiffPane {
     wrap_cols: Option<usize>,
 }
 
-/// Room under a diff's last line once scrolled to the end, in rows, so
-/// it does not sit on the window's edge.
-const BOTTOM_PAD_ROWS: f32 = 4.;
+/// Room under a diff's last line once scrolled to the end, in rows: half
+/// an empty line, so the last one does not sit on the window's edge.
+const BOTTOM_PAD_ROWS: f32 = 0.5;
 
 impl Default for DiffPane {
     fn default() -> Self {
