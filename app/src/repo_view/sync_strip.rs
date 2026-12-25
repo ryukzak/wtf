@@ -6,7 +6,7 @@ use super::overlays::Anchor;
 use super::*;
 
 impl RepoView {
-    /// Pull, Push and, in a repository with submodules, Submodules: each a
+    /// Pull, Push and Submodules, dimmed where there are none: each a
     /// button that runs what it is set to, with how many commits or
     /// submodules wait, and a chevron that opens its options.
     pub fn sync_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -16,10 +16,7 @@ impl RepoView {
             .items_center()
             .child(self.sync_button(false, behind, theme, cx))
             .child(self.sync_button(true, ahead, theme, cx))
-            .children(
-                (!self.remotes.submodule_states.is_empty())
-                    .then(|| self.submodule_button(theme, cx)),
-            )
+            .child(self.submodule_button(theme, cx))
             .into_any_element()
     }
 
@@ -138,8 +135,10 @@ impl RepoView {
             .filter(|submodule| submodule.state != SubmoduleSync::Current)
             .count();
         let total = states.len();
+        let any = total > 0;
         let failed = self.submodule_failure.is_some();
         let tip = match (total, count) {
+            (0, _) => "No submodules".to_string(),
             (1, 0) => {
                 "git submodule update --init --recursive\nThe submodule is checked out as recorded"
                     .to_string()
@@ -151,14 +150,17 @@ impl RepoView {
                 format!("git submodule update --init --recursive\n{n} not checked out as recorded")
             }
         };
-        let open = self.submodule_menu;
+        let open = any && self.submodule_menu;
         let action = div()
             .id("submodules-run")
             .when(failed, |part| part.text_color(theme.error))
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.update_submodules(cx);
-            }))
+            .when(!any, |part| part.text_color(theme.secondary.opacity(0.5)))
+            .when(any, |part| {
+                part.on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.update_submodules(cx);
+                }))
+            })
             .child("⧉")
             .when(count > 0, |part| part.child(count.to_string()))
             .when(!self.card_shown(Anchor::Submodules), |part| {
@@ -168,15 +170,18 @@ impl RepoView {
             });
         let chevron = div()
             .id("submodule-options")
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                let just_closed = this
-                    .submodule_menu_closed
-                    .take()
-                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500));
-                this.submodule_menu = !this.submodule_menu && !just_closed;
-                cx.notify();
-            }));
+            .when(!any, |part| part.opacity(0.5))
+            .when(any, |part| {
+                part.on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    let just_closed = this
+                        .submodule_menu_closed
+                        .take()
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500));
+                    this.submodule_menu = !this.submodule_menu && !just_closed;
+                    cx.notify();
+                }))
+            });
         self.split_button(
             action,
             chevron,
