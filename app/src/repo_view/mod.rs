@@ -196,6 +196,10 @@ struct DiffPane {
     wrap_cols: Option<usize>,
 }
 
+/// Room under a diff's last line once scrolled to the end, in rows, so
+/// it does not sit on the window's edge.
+const BOTTOM_PAD_ROWS: f32 = 4.;
+
 impl Default for DiffPane {
     fn default() -> Self {
         Self {
@@ -3421,6 +3425,7 @@ impl RepoView {
             .track_scroll(self.stack.scroll.clone())
             .flex_1()
             .size_full()
+            .pb(px(BOTTOM_PAD_ROWS * diff_view::row_height()))
             .font_family(preferences::code_font())
             .font_weight(preferences::code_weight())
             .text_size(px(preferences::code_size()))
@@ -3605,6 +3610,7 @@ impl RepoView {
                 ))
                 .track_scroll(self.diff_pane.scroll.clone())
                 .size_full()
+                .pb(px(BOTTOM_PAD_ROWS * diff_view::row_height()))
                 .font_family(preferences::code_font())
                 .font_weight(preferences::code_weight())
                 .text_size(px(preferences::code_size()))
