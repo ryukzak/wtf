@@ -552,14 +552,32 @@ impl Workspace {
         )
         .child(div().flex_1())
         .child({
-            // Centred in the bar, whose tabs sit at its bottom. Pull, Push
-            // and Submodules are in the side strip, by the terminal.
+            // Centred in the bar, whose tabs sit at its bottom: the worktree
+            // first, then Pull, Push and Submodules, which act on it.
+            let tab = self.tabs[self.active].clone();
+            let sync = tab
+                .read(cx)
+                .repo_path()
+                .is_some()
+                .then(|| tab.update(cx, |view, cx| view.sync_bar(theme, cx)));
             div()
                 .h_full()
                 .flex()
                 .items_center()
                 .mr(px(8.))
                 .child(self.tabs_button(theme, window, cx))
+                .children(sync.map(|sync| {
+                    // A press on them is theirs, not a move of the window.
+                    div()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, _| {
+                                this.tab_pressed = true;
+                                set_window_movable(window, false);
+                            }),
+                        )
+                        .child(sync)
+                }))
         })
     }
 

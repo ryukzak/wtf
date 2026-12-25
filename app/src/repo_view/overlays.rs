@@ -1509,21 +1509,27 @@ impl RepoView {
             .children(rows)
             .children(notice)
             .children(question);
-        // Its top beside the button's, or its foot beside Terminal's, so
-        // it never runs off the window's bottom.
-        let (corner, at) = match anchor {
+        // Its foot beside Terminal's in the strip, so it never runs off the
+        // window's bottom; under Pull, Push or Submodules in the corner,
+        // their right edges level.
+        let (corner, at, offset) = match anchor {
             Anchor::Terminal => (
                 gpui::Corner::BottomRight,
                 div().absolute().left_0().bottom_0(),
+                point(px(-8.), px(0.)),
             ),
-            _ => (gpui::Corner::TopRight, div().absolute().left_0().top_0()),
+            _ => (
+                gpui::Corner::TopRight,
+                div().absolute().right_0().bottom_0(),
+                point(px(0.), px(4.)),
+            ),
         };
         Some(
             at.child(
                 deferred(
                     anchored()
                         .anchor(corner)
-                        .offset(point(px(-8.), px(0.)))
+                        .offset(offset)
                         .snap_to_window_with_margin(px(8.))
                         .child(card),
                 )

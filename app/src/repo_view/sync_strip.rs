@@ -1,35 +1,136 @@
-//! Submodules, Push and Pull at the foot of the side strip, above the
-//! terminal's button; what each has under way shows in a card beside it.
+//! Pull, Push and Submodules in the upper right corner, by the button of
+//! the worktree they act on; what each has under way shows in a card
+//! under it, and their menus drop from them.
 
 use super::overlays::Anchor;
 use super::*;
 
-/// How tall the arrow of Push or Pull, or the mark of Submodules, is; and
-/// with a count under it.
-const BUTTON: f32 = 22.;
-const COUNTED: f32 = 34.;
-
-/// How tall a button is with `count` under its mark, none when 0.
-fn button_height(count: usize) -> f32 {
-    if count > 0 { COUNTED } else { BUTTON }
-}
-
-/// How tall the chevron under Push and Pull that opens their options is.
-const CHEVRON: f32 = 18.;
-
-/// How tall the submodule box and the Push and Pull box are at most, with
-/// counts on every button, each with the gap after it, as [`strip_group`]
-/// lays them out: a border, two of padding, and two between its buttons.
-pub(super) const SUBMODULES_HEIGHT: f32 = (COUNTED + CHEVRON + 2. + 6.) + STRIP_GAP;
-pub(super) const PUSH_PULL_HEIGHT: f32 =
-    (2. * COUNTED + 2. * CHEVRON + 1. + 4. * 2. + 6.) + STRIP_GAP;
-
 impl RepoView {
-    /// The submodules' button: ⧉ with how many are not checked out as
-    /// recorded, red while the last job failed; a click updates them all.
-    /// The chevron under it opens the Submodules menu. Shown in every
-    /// repository; without submodules it is dim and does nothing.
-    pub(super) fn submodule_group(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Pull, Push and, in a repository with submodules, Submodules: each a
+    /// button that runs what it is set to, with how many commits or
+    /// submodules wait, and a chevron that opens its options.
+    pub fn sync_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (ahead, behind) = self.sync_counts();
+        div()
+            .flex()
+            .items_center()
+            .child(self.sync_button(false, behind, theme, cx))
+            .child(self.sync_button(true, ahead, theme, cx))
+            .children(
+                (!self.remotes.submodule_states.is_empty())
+                    .then(|| self.submodule_button(theme, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Two buttons in one, as the shared style draws a button: the action,
+    /// a line, then the chevron; `menu` and `card` drop from under it.
+    fn split_button(
+        &self,
+        action: Stateful<gpui::Div>,
+        chevron: Stateful<gpui::Div>,
+        open: bool,
+        menu: Option<AnyElement>,
+        card: Option<AnyElement>,
+        theme: &Theme,
+    ) -> impl IntoElement {
+        let part = |part: Stateful<gpui::Div>| {
+            part.flex()
+                .items_center()
+                .h_full()
+                .cursor_pointer()
+                .hover(|part| part.bg(theme.foreground.opacity(0.08)))
+        };
+        div()
+            .relative()
+            .ml(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(crate::button::HEIGHT))
+                    .rounded(px(4.))
+                    .bg(theme.foreground.opacity(0.1))
+                    .overflow_hidden()
+                    .child(part(action).gap(px(4.)).px(px(8.)))
+                    .child(div().w(px(1.)).h_full().bg(theme.separator))
+                    .child(
+                        part(chevron)
+                            .px(px(5.))
+                            .when(open, |part| part.bg(theme.foreground.opacity(0.08)))
+                            .child(chevron_mark(theme)),
+                    ),
+            )
+            .children(menu)
+            .children(card)
+    }
+
+    /// Pull (`false`) or Push, with how many commits wait: a click runs the
+    /// option chosen for it, the chevron opens the others.
+    fn sync_button(
+        &self,
+        push: bool,
+        count: u32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let repo = self.repo_path.as_deref().unwrap_or_default();
+        let option = preferences::sync_option(push, repo);
+        let label = crate::sync::options(push)
+            .get(option)
+            .map(|option| crate::sync::label(push, option))
+            .unwrap_or_default();
+        let anchor = match push {
+            true => Anchor::Push,
+            false => Anchor::Pull,
+        };
+        let running = matches!(&self.remotes.sync_task, Some((p, ..)) if *p == push);
+        let open = self.sync_menu == Some(push);
+        let action = div()
+            .id(if push { "push-run" } else { "pull-run" })
+            .when(running, |part| part.text_color(theme.secondary))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.sync_menu = None;
+                this.sync(push, option, window, cx);
+            }))
+            .child(if push { "↑" } else { "↓" })
+            .when(count > 0, |part| part.child(count.to_string()))
+            // Its card, when shown, already says what it does.
+            .when(!self.card_shown(anchor), |part| {
+                part.tooltip(move |_, cx| {
+                    cx.new(|_| crate::workspace::TabPreview(format!("git {label}")))
+                        .into()
+                })
+            });
+        let chevron = div()
+            .id(if push { "push-options" } else { "pull-options" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let just_closed = this.sync_menu_closed.take().is_some_and(|(menu, at)| {
+                    menu == push && at.elapsed() < std::time::Duration::from_millis(500)
+                });
+                this.sync_menu = match (this.sync_menu, just_closed) {
+                    (Some(shown), _) if shown == push => None,
+                    (_, true) => None,
+                    _ => Some(push),
+                };
+                cx.notify();
+            }));
+        self.split_button(
+            action,
+            chevron,
+            open,
+            open.then(|| self.sync_menu_view(push, theme, cx)),
+            self.activity_card(anchor, theme, cx),
+            theme,
+        )
+    }
+
+    /// Submodules: ⧉ with how many are not checked out as recorded, red
+    /// while the last job failed; a click updates them all, the chevron
+    /// opens the Submodules menu.
+    fn submodule_button(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         use wtf_core::SubmoduleSync;
         let states = &self.remotes.submodule_states;
         let count = states
@@ -37,10 +138,8 @@ impl RepoView {
             .filter(|submodule| submodule.state != SubmoduleSync::Current)
             .count();
         let total = states.len();
-        let any = total > 0;
         let failed = self.submodule_failure.is_some();
         let tip = match (total, count) {
-            (0, _) => "No submodules".to_string(),
             (1, 0) => {
                 "git submodule update --init --recursive\nThe submodule is checked out as recorded"
                     .to_string()
@@ -52,96 +151,40 @@ impl RepoView {
                 format!("git submodule update --init --recursive\n{n} not checked out as recorded")
             }
         };
-        let mark = match (any, failed) {
-            (false, _) => theme.secondary.opacity(0.5),
-            (true, true) => theme.error,
-            (true, false) => theme.foreground,
-        };
-        strip_group(theme)
-            .relative()
-            .child(
-                div()
-                    .id("strip-submodules")
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .w(px(22.))
-                    .h(px(button_height(count)))
-                    .rounded(px(4.))
-                    .when(any, |button| {
-                        button
-                            .cursor_pointer()
-                            .hover(|button| button.bg(theme.selection.opacity(0.5)))
-                            .on_click(cx.listener(|this, _, _, cx| this.update_submodules(cx)))
-                    })
-                    .text_color(mark)
-                    .child("⧉")
-                    .when(count > 0, |button| {
-                        button.child(
-                            div()
-                                .text_xs()
-                                .text_color(match failed {
-                                    true => theme.error,
-                                    false => theme.secondary,
-                                })
-                                .child(count.to_string()),
-                        )
-                    })
-                    // Its card, when shown, already says what it does.
-                    .when(!self.card_shown(Anchor::Submodules), |button| {
-                        button.tooltip(move |_, cx| {
-                            cx.new(|_| crate::workspace::TabPreview(tip.clone())).into()
-                        })
-                    })
-                    .children(self.activity_card(Anchor::Submodules, theme, cx)),
-            )
-            .child(self.submodule_chevron(any, theme, cx))
-            .into_any_element()
-    }
-
-    /// The chevron under ⧉ that opens the Submodules menu to its left.
-    fn submodule_chevron(
-        &self,
-        any: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
         let open = self.submodule_menu;
-        div()
-            .id("strip-submodule-options")
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(22.))
-            .h(px(CHEVRON))
-            .rounded(px(4.))
-            .when(any, |chevron| {
-                chevron
-                    .cursor_pointer()
-                    .hover(|chevron| chevron.bg(theme.selection.opacity(0.5)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        let just_closed = this
-                            .submodule_menu_closed
-                            .take()
-                            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500));
-                        this.submodule_menu = !this.submodule_menu && !just_closed;
-                        cx.notify();
-                    }))
-            })
-            .when(open, |chevron| chevron.bg(theme.selection))
-            .child(stroke_icon(
-                "M10 3.5 L5.5 8 L10 12.5",
-                match any {
-                    true => theme.secondary,
-                    false => theme.secondary.opacity(0.5),
-                },
-                9.,
-            ))
-            .children(open.then(|| self.submodule_menu_view(theme, cx)))
+        let action = div()
+            .id("submodules-run")
+            .when(failed, |part| part.text_color(theme.error))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.update_submodules(cx);
+            }))
+            .child("⧉")
+            .when(count > 0, |part| part.child(count.to_string()))
+            .when(!self.card_shown(Anchor::Submodules), |part| {
+                part.tooltip(move |_, cx| {
+                    cx.new(|_| crate::workspace::TabPreview(tip.clone())).into()
+                })
+            });
+        let chevron = div()
+            .id("submodule-options")
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                let just_closed = this
+                    .submodule_menu_closed
+                    .take()
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500));
+                this.submodule_menu = !this.submodule_menu && !just_closed;
+                cx.notify();
+            }));
+        self.split_button(
+            action,
+            chevron,
+            open,
+            open.then(|| self.submodule_menu_view(theme, cx)),
+            self.activity_card(Anchor::Submodules, theme, cx),
+            theme,
+        )
     }
 
     /// The Submodules menu: the ways to update them all, then every
@@ -383,21 +426,7 @@ impl RepoView {
             .child(div().h(px(1.)).mx(px(2.)).my(px(4.)).bg(theme.separator))
             .children(loose)
             .children(rows);
-        div()
-            .absolute()
-            .left_0()
-            .bottom_0()
-            .child(
-                deferred(
-                    anchored()
-                        .anchor(gpui::Corner::BottomRight)
-                        .offset(point(px(-8.), px(0.)))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(panel),
-                )
-                .with_priority(3),
-            )
-            .into_any_element()
+        drop_under(panel)
     }
 
     /// The submodule a job failed in, opened up: its row, why in words with
@@ -502,109 +531,6 @@ impl RepoView {
             )
             .child(actions)
             .into_any_element()
-    }
-
-    /// Push above Pull, in one box: each arrow runs the option chosen for
-    /// it, with how many commits wait under it; the chevron under it opens
-    /// its options to the left.
-    pub(super) fn sync_group(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let (ahead, behind) = self.sync_counts();
-        strip_group(theme)
-            .relative()
-            .child(self.sync_arrow(true, ahead, theme, cx))
-            .child(self.sync_chevron(true, theme, cx))
-            .child(div().w(px(16.)).h(px(1.)).bg(theme.separator))
-            .child(self.sync_arrow(false, behind, theme, cx))
-            .child(self.sync_chevron(false, theme, cx))
-            .into_any_element()
-    }
-
-    /// The arrow of Push (`true`) or Pull: a click runs the chosen option.
-    fn sync_arrow(
-        &self,
-        push: bool,
-        count: u32,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let repo = self.repo_path.as_deref().unwrap_or_default();
-        let option = preferences::sync_option(push, repo);
-        let label = crate::sync::options(push)
-            .get(option)
-            .map(|option| crate::sync::label(push, option))
-            .unwrap_or_default();
-        let anchor = match push {
-            true => Anchor::Push,
-            false => Anchor::Pull,
-        };
-        div()
-            .id(if push { "strip-push" } else { "strip-pull" })
-            .relative()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .w(px(22.))
-            .h(px(button_height(count as usize)))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .hover(|button| button.bg(theme.selection.opacity(0.5)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.sync_menu = None;
-                this.sync(push, option, window, cx);
-            }))
-            .child(if push { "↑" } else { "↓" })
-            .when(count > 0, |button| {
-                button.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.secondary)
-                        .child(count.to_string()),
-                )
-            })
-            .when(!self.card_shown(anchor), |button| {
-                button.tooltip(move |_, cx| {
-                    cx.new(|_| crate::workspace::TabPreview(format!("git {label}")))
-                        .into()
-                })
-            })
-            .children(self.activity_card(anchor, theme, cx))
-    }
-
-    /// The chevron under Push (`true`) or Pull that opens its options, the
-    /// menu standing to its left.
-    fn sync_chevron(&self, push: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.sync_menu == Some(push);
-        div()
-            .id(if push {
-                "strip-push-options"
-            } else {
-                "strip-pull-options"
-            })
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(22.))
-            .h(px(CHEVRON))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .hover(|chevron| chevron.bg(theme.selection.opacity(0.5)))
-            .when(open, |chevron| chevron.bg(theme.selection))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                let just_closed = this.sync_menu_closed.take().is_some_and(|(menu, at)| {
-                    menu == push && at.elapsed() < std::time::Duration::from_millis(500)
-                });
-                this.sync_menu = match (this.sync_menu, just_closed) {
-                    (Some(shown), _) if shown == push => None,
-                    (_, true) => None,
-                    _ => Some(push),
-                };
-                cx.notify();
-            }))
-            .child(stroke_icon("M10 3.5 L5.5 8 L10 12.5", theme.secondary, 9.))
-            .children(open.then(|| self.sync_menu_view(push, theme, cx)))
     }
 
     /// The options of the open Pull or Push menu: each runs at once; the one
@@ -712,23 +638,36 @@ impl RepoView {
             }))
             .children(to)
             .children(rows);
-        // Its foot level with the chevron's, rising to the left of the strip.
-        div()
-            .absolute()
-            .left_0()
-            .bottom_0()
-            .child(
-                deferred(
-                    anchored()
-                        .anchor(gpui::Corner::BottomRight)
-                        .offset(point(px(-8.), px(0.)))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(panel),
-                )
-                .with_priority(3),
-            )
-            .into_any_element()
+        drop_under(panel)
     }
+}
+
+/// A menu dropping from under its button, their right edges level.
+fn drop_under(panel: impl IntoElement) -> AnyElement {
+    div()
+        .absolute()
+        .right_0()
+        .bottom_0()
+        .child(
+            deferred(
+                anchored()
+                    .anchor(gpui::Corner::TopRight)
+                    .offset(point(px(0.), px(4.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(panel),
+            )
+            .with_priority(3),
+        )
+        .into_any_element()
+}
+
+/// The chevron of a split button, pointing down to its menu.
+fn chevron_mark(theme: &Theme) -> impl IntoElement {
+    chevron(
+        true,
+        theme.secondary,
+        (preferences::ui_size() * 0.75).round(),
+    )
 }
 
 /// A moved submodule's commits: checked out → recorded.

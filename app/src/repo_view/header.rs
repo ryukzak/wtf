@@ -523,8 +523,7 @@ impl RepoView {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_diff_mode(mode, cx)))
         };
         // As many of the pairs as the strip has room for, in order; the
-        // rest in a menu under "…", with Submodules, Push and Pull when
-        // they do not fit either.
+        // rest in a menu under "…".
         let room = self.strip_room(window);
         let shown = room.pairs;
         let pairs: [AnyElement; 4] = [
@@ -568,11 +567,8 @@ impl RepoView {
                 )
                 .into_any_element(),
         ];
-        // "…" stands under the pairs; with Push and Pull in it too, in the
-        // middle of the strip, where [`Self::strip_more_centered`] puts it.
-        let more = (!self.strip_more_centered(room))
-            .then(|| self.strip_more(room, theme, window, cx))
-            .flatten();
+        // "…" stands under the pairs.
+        let more = self.strip_more(room, window, cx);
         div()
             .flex()
             .flex_col()
@@ -582,75 +578,43 @@ impl RepoView {
             .children(more)
     }
 
-    /// "…" goes in the middle of the strip once Push and Pull are in it.
-    pub(super) fn strip_more_centered(&self, room: StripRoom) -> bool {
-        self.repo_path.is_some() && !room.sync
-    }
-
     /// The strip's "…", when something is in it: a click opens its menu.
     pub(super) fn strip_more(
         &self,
         room: StripRoom,
-        theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !room.folds() {
             return None;
         }
-        // What Submodules, Push and Pull have under way shows beside
-        // "…" while they are folded into it.
-        let folded = [
-            (overlays::Anchor::Push, !room.sync),
-            (overlays::Anchor::Pull, !room.sync),
-            (overlays::Anchor::Submodules, !room.submodules),
-        ];
-        let cards: Vec<AnyElement> = folded
-            .into_iter()
-            .filter(|&(_, folded)| folded)
-            .filter_map(|(anchor, _)| self.activity_card(anchor, theme, cx))
-            .collect();
-        // Red while the last submodule job failed, as its button was.
-        let color = match !room.submodules && self.submodule_failure.is_some() {
-            true => theme.error,
-            false => theme.foreground,
-        };
-        let more = strip_group(theme)
-            .relative()
-            .child(
-                strip_option("strip-more", false, theme)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            let modes = Dropdown::Modes(room);
-                            this.overlays.dropdown = Some((modes, event.position));
-                            cx.notify();
-                        }),
-                    )
-                    .child(vertical_label("…", color, window)),
-            )
-            .children(cards);
+        let theme = Theme::for_appearance(window.appearance());
+        let more = strip_group(&theme).relative().child(
+            strip_option("strip-more", false, &theme)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let modes = Dropdown::Modes(room);
+                        this.overlays.dropdown = Some((modes, event.position));
+                        cx.notify();
+                    }),
+                )
+                .child(vertical_label("…", theme.foreground, window)),
+        );
         Some(more.into_any_element())
     }
 
     /// What the strip has room for: when not everything, "…" holds the rest,
-    /// folding the pairs of modes from the last first, then Submodules, and
-    /// Push and Pull last of all.
+    /// folding the pairs of modes from the last first.
     pub(super) fn strip_room(&self, window: &Window) -> StripRoom {
         let all = StripRoom {
             pairs: STRIP_PAIRS.len(),
-            submodules: true,
-            sync: true,
         };
         let height = self.strip_height.get();
         if height <= 0. {
             return all;
         }
-        let (submodules, sync) = match self.repo_path.is_some() {
-            true => (sync_strip::SUBMODULES_HEIGHT, sync_strip::PUSH_PULL_HEIGHT),
-            false => (0., 0.),
-        };
         let tab = |label: &str| strip_group_height(&[label], 12., window);
         let fixed = STRIP_GAP
             + tab("Attention")
@@ -674,27 +638,16 @@ impl RepoView {
                 })
                 .sum()
         };
-        if fixed + pairs(STRIP_PAIRS.len()) + submodules + sync <= height {
+        if fixed + pairs(STRIP_PAIRS.len()) <= height {
             return all;
         }
         let more = STRIP_GAP + strip_group_height(&["…"], 0., window);
         let room = height - fixed - more;
-        let fit = |below: f32| {
-            (0..=STRIP_PAIRS.len())
+        StripRoom {
+            pairs: (0..=STRIP_PAIRS.len())
                 .rev()
-                .find(|&k| pairs(k) + below <= room)
-        };
-        match fit(submodules + sync) {
-            Some(pairs) => StripRoom {
-                pairs,
-                submodules: true,
-                sync: true,
-            },
-            _ => StripRoom {
-                pairs: 0,
-                submodules: false,
-                sync: sync <= room,
-            },
+                .find(|&k| pairs(k) <= room)
+                .unwrap_or(0),
         }
     }
 
@@ -1515,15 +1468,12 @@ fn who_when(commits: &[Commit], now: i64) -> Option<WhoWhen> {
 pub(super) struct StripRoom {
     /// How many pairs of modes, from the first.
     pub pairs: usize,
-    pub submodules: bool,
-    /// Push and Pull.
-    pub sync: bool,
 }
 
 impl StripRoom {
     /// Something is in "…".
     pub fn folds(&self) -> bool {
-        self.pairs < STRIP_PAIRS.len() || !self.submodules || !self.sync
+        self.pairs < STRIP_PAIRS.len()
     }
 }
 
