@@ -131,6 +131,8 @@ struct ActivityRow {
     command: Option<String>,
     started: std::time::Instant,
     gone: Option<f32>,
+    /// The removal's key, when it has steps left that it can stop before.
+    cancel: Option<String>,
 }
 
 /// How wide a removal's progress bar is.
@@ -209,6 +211,9 @@ struct JobProgress {
     done: usize,
     current: String,
     census: Option<std::sync::Arc<wtf_core::Census>>,
+    /// Asked to stop: it does, once the step under way is done, so no
+    /// worktree is left half removed.
+    cancelled: bool,
 }
 
 /// A background job deleting worktrees, branches or stashes: a removal
@@ -1079,6 +1084,13 @@ impl RepoView {
                 };
                 let mut errors = Vec::new();
                 for (k, step) in steps.iter().enumerate() {
+                    let cancelled = progress
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .cancelled;
+                    if cancelled {
+                        return (errors, Some(k));
+                    }
                     set(&|progress| {
                         progress.done = k;
                         progress.current = step.name();
@@ -1103,7 +1115,7 @@ impl RepoView {
                         errors.push(message(error));
                     }
                 }
-                errors
+                (errors, None)
             }
         });
         // Reads how far it has got until it is done.
@@ -1144,7 +1156,7 @@ impl RepoView {
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
-                let errors = run.await;
+                let (errors, stopped) = run.await;
                 this.update(cx, |this, cx| {
                     let removal = this.removals.iter().position(|removal| removal.key == key);
                     if let Some(at) = removal {
@@ -1159,7 +1171,20 @@ impl RepoView {
                             .filter(|(path, _)| !std::path::Path::new(path).exists())
                             .map(|(_, size)| *size)
                             .collect();
+                        let stopped = stopped.map(|done| {
+                            format!("Prune stopped after {done} of {}", removal.total)
+                        });
                         let text = match (removal.prune, freed.len()) {
+                            _ if stopped.is_some() => match freed.len() {
+                                0 => stopped.map(|text| format!("{text}{took}")),
+                                n => stopped.map(|text| {
+                                    format!(
+                                        "{text}, freed {} ({n} worktree{}){took}",
+                                        human_size(freed.iter().sum()),
+                                        if n == 1 { "" } else { "s" }
+                                    )
+                                }),
+                            },
                             (false, _) if errors.is_empty() => {
                                 Some(format!("Removed {}{took}", folder(&key)))
                             }
@@ -1204,6 +1229,18 @@ impl RepoView {
             _tasks: [task, ticker],
         });
         cx.notify();
+    }
+
+    /// Stops the removal or prune `key` once the step under way is done.
+    fn cancel_job(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(removal) = self.removals.iter().find(|removal| removal.key == key) {
+            removal
+                .progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .cancelled = true;
+            cx.notify();
+        }
     }
 
     /// Says in the terminal, when it is open, that a job started or how it
@@ -1277,6 +1314,7 @@ impl RepoView {
                 command: running_in(worktree.as_deref(), subcommands),
                 started: *started,
                 gone: None,
+                cancel: None,
             });
         }
         if let Some((name, started, _)) = &self.branch_pull {
@@ -1286,6 +1324,7 @@ impl RepoView {
                 command: running_in(self.repo_path.as_deref(), &["fetch"]),
                 started: *started,
                 gone: None,
+                cancel: None,
             });
         }
         if let Some((job, started, _)) = &self.remotes.submodule_task {
@@ -1295,19 +1334,21 @@ impl RepoView {
                 command: running_in(worktree.as_deref(), &["submodule"]),
                 started: *started,
                 gone: None,
+                cancel: None,
             });
         }
         for removal in &self.removals {
-            let (done, current) = {
+            let (done, current, cancelled) = {
                 let progress = removal
                     .progress
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                (progress.done, progress.current.clone())
+                (progress.done, progress.current.clone(), progress.cancelled)
             };
             rows.push(ActivityRow {
                 anchor: Anchor::Terminal,
                 what: match removal.prune {
+                    _ if cancelled => format!("Stopping after {current}"),
                     false => format!("Removing {current}"),
                     true => format!(
                         "Pruning {} of {} · {current}",
@@ -1318,6 +1359,7 @@ impl RepoView {
                 command: None,
                 started: removal.started,
                 gone: Some(removal.gone.unwrap_or(0.)),
+                cancel: (!cancelled && done + 1 < removal.total).then(|| removal.key.clone()),
             });
         }
         rows
@@ -1480,7 +1522,20 @@ impl RepoView {
                                 .text_xs()
                                 .text_color(theme.secondary)
                                 .child(status),
-                        ),
+                        )
+                        .children(row.cancel.map(|key| {
+                            div()
+                                .id(SharedString::from(format!("cancel-{anchor:?}-{k}")))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.secondary)
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(theme.foreground))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_job(&key, cx);
+                                }))
+                                .child("Cancel")
+                        })),
                 )
                 .children(row.command.map(|command| {
                     div()
