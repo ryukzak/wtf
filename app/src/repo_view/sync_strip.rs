@@ -1,6 +1,7 @@
 //! Pull, Push and Submodules in the upper right corner, by the button of
-//! the worktree they act on; what each has under way shows in a card
-//! under it, and their menus drop from them.
+//! the worktree they act on; their menus drop from them, and what each,
+//! or a removal or prune, has under way shows in cards stacked under
+//! them.
 
 use super::overlays::Anchor;
 use super::*;
@@ -11,24 +12,48 @@ impl RepoView {
     /// submodules wait, and a chevron that opens its options.
     pub fn sync_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let (ahead, behind) = self.sync_counts();
+        let cards: Vec<AnyElement> = [
+            Anchor::Submodules,
+            Anchor::Pull,
+            Anchor::Push,
+            Anchor::Removal,
+        ]
+        .into_iter()
+        .filter_map(|anchor| self.activity_card(anchor, theme, cx))
+        .collect();
+        // Under the buttons, their right edges level, kept inside the
+        // window.
+        let cards = (!cards.is_empty()).then(|| {
+            div().absolute().right_0().bottom_0().child(
+                deferred(
+                    anchored()
+                        .anchor(gpui::Corner::TopRight)
+                        .offset(point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(div().flex().flex_col().items_end().gap(px(6.)).children(cards)),
+                )
+                .with_priority(1),
+            )
+        });
         div()
+            .relative()
             .flex()
             .items_center()
             .child(self.submodule_button(theme, cx))
             .child(self.sync_button(false, behind, theme, cx))
             .child(self.sync_button(true, ahead, theme, cx))
+            .children(cards)
             .into_any_element()
     }
 
     /// Two buttons in one, as the shared style draws a button: the action,
-    /// a line, then the chevron; `menu` and `card` drop from under it.
+    /// a line, then the chevron; `menu` drops from under it.
     fn split_button(
         &self,
         action: Stateful<gpui::Div>,
         chevron: Stateful<gpui::Div>,
         open: bool,
         menu: Option<AnyElement>,
-        card: Option<AnyElement>,
         theme: &Theme,
     ) -> impl IntoElement {
         let part = |part: Stateful<gpui::Div>| {
@@ -59,7 +84,6 @@ impl RepoView {
                     ),
             )
             .children(menu)
-            .children(card)
     }
 
     /// Pull (`false`) or Push, with how many commits wait: a click runs the
@@ -119,7 +143,6 @@ impl RepoView {
             chevron,
             open,
             open.then(|| self.sync_menu_view(push, theme, cx)),
-            self.activity_card(anchor, theme, cx),
             theme,
         )
     }
@@ -187,7 +210,6 @@ impl RepoView {
             chevron,
             open,
             open.then(|| self.submodule_menu_view(theme, cx)),
-            self.activity_card(Anchor::Submodules, theme, cx),
             theme,
         )
     }

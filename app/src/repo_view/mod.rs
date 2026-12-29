@@ -3798,7 +3798,6 @@ impl RepoView {
                 strip_group(theme)
                     .mb(px(STRIP_GAP))
                     .relative()
-                    .children(self.activity_card(overlays::Anchor::Terminal, theme, cx))
                     .child(
                         strip_option("Terminal", self.console_open(cx), theme)
                             .gap(px(2.))

@@ -113,14 +113,14 @@ fn running_in(dir: Option<&str>, subcommands: &[&str]) -> Option<String> {
         .map(|command| command.command)
 }
 
-/// The strip button a job's card stands beside: the one that started
-/// it, or Terminal for removals and prunes.
+/// What a card in the upper right corner tells of: the button that
+/// started its job, or removals and prunes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Anchor {
     Push,
     Pull,
     Submodules,
-    Terminal,
+    Removal,
 }
 
 /// A row of an activity card: what runs, the git command under way,
@@ -1205,7 +1205,7 @@ impl RepoView {
                             ),
                         }
                         if let Some(text) = text {
-                            this.show_notice(text, Anchor::Terminal, cx);
+                            this.show_notice(text, Anchor::Removal, cx);
                         }
                     }
                     // Asked for, a failure shows in the review area, as Git
@@ -1290,7 +1290,7 @@ impl RepoView {
         }));
     }
 
-    /// Whether the card beside the strip's button `anchor` shows: a job
+    /// Whether the card of `anchor` shows: a job
     /// from it runs, or how its last one ended is still said.
     pub(super) fn card_shown(&self, anchor: Anchor) -> bool {
         self.notice.as_ref().is_some_and(|(_, at)| *at == anchor)
@@ -1346,7 +1346,7 @@ impl RepoView {
                 (progress.done, progress.current.clone(), progress.cancelled)
             };
             rows.push(ActivityRow {
-                anchor: Anchor::Terminal,
+                anchor: Anchor::Removal,
                 what: match removal.prune {
                     _ if cancelled => format!("Stopping after {current}"),
                     false => format!("Removing {current}"),
@@ -1365,10 +1365,9 @@ impl RepoView {
         rows
     }
 
-    /// The jobs started from the strip's button `anchor`, each with what
-    /// it runs, its time and a bar: filling as a removal goes, or moving
-    /// while a job that cannot tell how far it has got runs. It stands to
-    /// the left of the button, over the terminal when that is open.
+    /// The jobs of `anchor`, each with what it runs, its time and a bar:
+    /// filling as a removal goes, or moving while a job that cannot tell
+    /// how far it has got runs. The corner stacks it under its buttons.
     pub(super) fn activity_card(
         &self,
         anchor: Anchor,
@@ -1564,34 +1563,7 @@ impl RepoView {
             .children(rows)
             .children(notice)
             .children(question);
-        // Its foot beside Terminal's in the strip, so it never runs off the
-        // window's bottom; under Pull, Push or Submodules in the corner,
-        // their right edges level.
-        let (corner, at, offset) = match anchor {
-            Anchor::Terminal => (
-                gpui::Corner::BottomRight,
-                div().absolute().left_0().bottom_0(),
-                point(px(-8.), px(0.)),
-            ),
-            _ => (
-                gpui::Corner::TopRight,
-                div().absolute().right_0().bottom_0(),
-                point(px(0.), px(4.)),
-            ),
-        };
-        Some(
-            at.child(
-                deferred(
-                    anchored()
-                        .anchor(corner)
-                        .offset(offset)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(card),
-                )
-                .with_priority(1),
-            )
-            .into_any_element(),
-        )
+        Some(card.into_any_element())
     }
 
     fn force_removal_key(
@@ -1840,8 +1812,8 @@ impl RepoView {
         self.overlays.prune.sizes.get(path).copied()
     }
 
-    /// Shows how a job ended in the card beside the strip's button
-    /// `anchor` that started it, for a while.
+    /// Shows how a job ended in the card of `anchor`, in the upper right
+    /// corner, for a while.
     pub(super) fn show_notice(&mut self, text: String, anchor: Anchor, cx: &mut Context<Self>) {
         self.notice = Some((text, anchor));
         self.notice_task = Some(cx.spawn(async move |this, cx| {
