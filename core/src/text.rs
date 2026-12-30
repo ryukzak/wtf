@@ -1,6 +1,6 @@
 use similar::{ChangeTag, DiffOp, TextDiff};
 
-use crate::{DiffRow, DiffSide, FileDiff, TextRange};
+use crate::{DiffRow, DiffSide, FileDiff, TextRange, joined_changes};
 
 pub fn diff(old: &[u8], new: &[u8]) -> FileDiff {
     if old.contains(&0) || new.contains(&0) {
@@ -108,7 +108,7 @@ fn word_changes(old: &str, new: &str) -> (Vec<TextRange>, Vec<TextRange>) {
             }
         }
     }
-    (left, right)
+    (joined_changes(old, left), joined_changes(new, right))
 }
 
 fn push_range(ranges: &mut Vec<TextRange>, start: usize, end: usize) {
@@ -156,6 +156,27 @@ mod tests {
         assert_eq!(
             diff.rows[1].right.as_ref().unwrap().changes,
             vec![range(4, 5)]
+        );
+    }
+
+    #[test]
+    fn spaces_between_changes_are_changed_too() {
+        let diff = diff(b"  a b\n", b"  c d\n");
+
+        assert_eq!(
+            diff.rows[0].left.as_ref().unwrap().changes,
+            vec![range(0, 5)]
+        );
+        assert_eq!(
+            diff.rows[0].right.as_ref().unwrap().changes,
+            vec![range(0, 5)]
+        );
+
+        let words = super::diff(b"let a b = 1\n", b"let c d = 1\n");
+        assert_eq!(
+            words.rows[0].left.as_ref().unwrap().changes,
+            vec![range(4, 7)],
+            "the space between changed words is changed too"
         );
     }
 

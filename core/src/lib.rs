@@ -126,6 +126,34 @@ pub struct TextRange {
     pub end: usize,
 }
 
+/// `changes` to `text` with the spaces between them changed too, or the
+/// whole line when they cover at least two thirds of its non-space
+/// characters: changed words with unmarked spaces or a kept word or two
+/// between them read as noise.
+fn joined_changes(text: &str, mut changes: Vec<TextRange>) -> Vec<TextRange> {
+    let blank = |start: usize, end: usize| text[start.min(end)..end].trim().is_empty();
+    changes.sort_by_key(|change| change.start);
+    let mut joined: Vec<TextRange> = Vec::new();
+    for change in changes {
+        match joined.last_mut() {
+            Some(last) if blank(last.end, change.start) => last.end = last.end.max(change.end),
+            _ => joined.push(change),
+        }
+    }
+    let solid = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let changed: usize = joined
+        .iter()
+        .map(|change| text.get(change.start..change.end).map_or(0, solid))
+        .sum();
+    if joined.is_empty() || changed * 3 < solid(text) * 2 {
+        return joined;
+    }
+    vec![TextRange {
+        start: 0,
+        end: text.len(),
+    }]
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffSide {
     /// 1-based.

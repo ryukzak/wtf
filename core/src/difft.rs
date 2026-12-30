@@ -6,7 +6,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::{CoreError, DiffRow, DiffSide, FileDiff, TextRange};
+use crate::{CoreError, DiffRow, DiffSide, FileDiff, TextRange, joined_changes};
 
 #[derive(Deserialize)]
 struct Output {
@@ -140,13 +140,14 @@ fn side(
         }]
     } else {
         changes.get(&number).map_or_else(Vec::new, |changes| {
-            changes
+            let changes = changes
                 .iter()
                 .map(|change| TextRange {
                     start: char_boundary(text, change.start),
                     end: char_boundary(text, change.end),
                 })
-                .collect()
+                .collect();
+            joined_changes(text, changes)
         })
     };
     Some(DiffSide {
@@ -205,6 +206,53 @@ mod tests {
         assert_eq!(
             diff.rows[0].right.as_ref().unwrap().changes,
             vec![range(15, 17)]
+        );
+    }
+
+    #[test]
+    fn spaces_between_changes_are_changed_too() {
+        let json = r#"{"aligned_lines":[[0,0]],
+            "chunks":[[{"lhs":{"line_number":0,"changes":[{"start":2,"end":3},{"start":6,"end":7}]}}]],
+            "language":"Rust","status":"changed"}"#;
+        let diff = build_file_diff(json, "  a = b kept\n", "  c\n").unwrap();
+        assert_eq!(
+            diff.rows[0].left.as_ref().unwrap().changes,
+            vec![range(2, 3), range(6, 7)],
+            "= is left unchanged"
+        );
+
+        let json = r#"{"aligned_lines":[[0,0]],
+            "chunks":[[{"lhs":{"line_number":0,"changes":[{"start":6,"end":7},{"start":8,"end":9}]}}]],
+            "language":"Rust","status":"changed"}"#;
+        let diff = build_file_diff(json, "  let a b = c\n", "  c\n").unwrap();
+        assert_eq!(
+            diff.rows[0].left.as_ref().unwrap().changes,
+            vec![range(6, 9)],
+            "the space between a and b is changed too"
+        );
+    }
+
+    #[test]
+    fn a_mostly_changed_line_is_changed_whole() {
+        let json = r#"{"aligned_lines":[[0,0]],
+            "chunks":[[{"lhs":{"line_number":0,"changes":[
+                {"start":16,"end":20},{"start":10,"end":15},{"start":6,"end":9},{"start":2,"end":5}]}}]],
+            "language":"Rust","status":"changed"}"#;
+        let diff = build_file_diff(json, "  one two three four kept\n", "  c\n").unwrap();
+        assert_eq!(
+            diff.rows[0].left.as_ref().unwrap().changes,
+            vec![range(0, 25)],
+            "15 of 19 characters are changed"
+        );
+
+        let json = r#"{"aligned_lines":[[0,0]],
+            "chunks":[[{"lhs":{"line_number":0,"changes":[{"start":4,"end":5},{"start":2,"end":3}]}}]],
+            "language":"Rust","status":"changed"}"#;
+        let diff = build_file_diff(json, "  a b \n", "  c\n").unwrap();
+        assert_eq!(
+            diff.rows[0].left.as_ref().unwrap().changes,
+            vec![range(0, 6)],
+            "only spaces are left"
         );
     }
 
