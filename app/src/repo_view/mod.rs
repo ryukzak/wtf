@@ -4103,9 +4103,13 @@ impl Render for RepoView {
                         alt && !modifiers.shift,
                         keystroke.key.as_str(),
                     ) {
+                        (false, _, "up") => this.step_up_down(false, false, cx),
+                        (false, _, "down") => this.step_up_down(true, false, cx),
                         (false, _, key) => drop(this.step_node(key, cx)),
                         (_, true, "left") => this.step_commit(false, cx),
                         (_, true, "right") => this.step_commit(true, cx),
+                        (_, true, "up") => this.step_up_down(false, true, cx),
+                        (_, true, "down") => this.step_up_down(true, true, cx),
                         _ => return,
                     }
                     cx.stop_propagation();

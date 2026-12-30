@@ -1322,14 +1322,20 @@ fn tags_start(node: usize, xs: &[(f32, f32)]) -> f32 {
     xs[node].1 + style().dot / 2. + z(TAG_GAP)
 }
 
-/// A branch as the arrows see it, from side to side: its node's last bead
-/// and the labels after it, of nodes as laid out.
-pub fn branch_span(graph: &WorkflowGraph, nodes: &[(f32, f32, f32)], node: usize) -> (f32, f32) {
-    let end = nodes[node].1;
-    (
-        end - bead_width() / 2.,
-        end + style().dot / 2. + z(TAG_GAP) + labels_width(graph, &graph.nodes[node]),
-    )
+/// Where commit `k` of a node is drawn, from side to side, of nodes as laid
+/// out: at its own place on a release line, else spread evenly between the
+/// bar's ends, as its beads stand for its commits.
+pub fn commit_x(graph: &WorkflowGraph, nodes: &[(f32, f32, f32)], node: usize, k: usize) -> f32 {
+    let (start, end, _) = nodes[node];
+    if let Some((places, _)) = release_layout(graph, &graph.nodes[node])
+        && let Some(&place) = places.get(k)
+    {
+        return start + place;
+    }
+    match graph.nodes[node].commits.len() {
+        0 | 1 => start,
+        count => start + (end - start) * k as f32 / (count - 1) as f32,
+    }
 }
 
 /// How wide a label is, roughly, with the room after it.
@@ -3413,6 +3419,16 @@ mod tests {
         );
         assert_eq!(nearest(&nodes, nodes[2], "down"), Some(0));
         assert_eq!(nearest(&nodes, nodes[0], "left"), None, "nothing that way");
+    }
+
+    #[test]
+    fn commits_spread_evenly_along_their_bar() {
+        let graph = graph(vec![node(0, &[], 3, 0), node(0, &[0], 1, 1)]);
+        let nodes = [(10., 30., 0.), (50., 50., 0.)];
+        assert_eq!(commit_x(&graph, &nodes, 0, 0), 10.);
+        assert_eq!(commit_x(&graph, &nodes, 0, 1), 20.);
+        assert_eq!(commit_x(&graph, &nodes, 0, 2), 30.);
+        assert_eq!(commit_x(&graph, &nodes, 1, 0), 50., "a lone commit");
     }
 
     #[test]
