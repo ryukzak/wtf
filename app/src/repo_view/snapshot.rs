@@ -36,9 +36,9 @@ pub(super) struct Snapshot {
     /// the top, so far into it, or to the middle.
     pub(super) goto: Cell<Option<(usize, Option<f32>)>>,
     /// Text selected in the open file: which file, from where to where;
-    /// and whether a drag is selecting it.
+    /// and the press a drag is selecting it from.
     pub(super) selection: Option<(String, text_select::TextAt, text_select::TextAt)>,
-    pub(super) selecting: bool,
+    pub(super) selecting: Option<text_select::Press>,
     /// The state listed, its files, sorted, and a state being listed.
     pub(super) revision: Option<Revision>,
     pub(super) files: Vec<String>,

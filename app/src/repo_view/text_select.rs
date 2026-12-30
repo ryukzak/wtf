@@ -1,6 +1,6 @@
 //! Selecting part of the diff's code, as text, to copy: dragged over the
-//! code, a word double-clicked, a line triple-clicked. Lines are picked from
-//! their numbers instead.
+//! code, a word double-clicked, a line triple-clicked, and dragged on from
+//! there by words or lines. Lines are picked from their numbers instead.
 
 use gpui::{
     ClipboardItem, Context, Modifiers, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window,
@@ -28,6 +28,34 @@ pub(super) struct TextSelection {
 impl TextSelection {
     fn ordered(&self) -> (TextAt, TextAt) {
         (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+}
+
+/// A press that starts a selection: its clicks, and from where to where
+/// it selected.
+pub(super) type Press = (usize, TextAt, TextAt);
+
+/// The anchor and head of a selection `press` started, dragged to `at` on
+/// line `text`: by characters after one click, else by words or lines,
+/// with what the press selected kept whole.
+fn drag_to(press: Press, at: TextAt, text: &str) -> (TextAt, TextAt) {
+    let (clicks, start, end) = press;
+    let (from, to) = match clicks {
+        0 | 1 => return (start, at),
+        2 => word_around(text, at.byte),
+        _ => (0, text.len()),
+    };
+    let from = TextAt {
+        row: at.row,
+        byte: from,
+    };
+    let to = TextAt {
+        row: at.row,
+        byte: to,
+    };
+    match from < start {
+        true => (end, from),
+        false => (start, to.max(end)),
     }
 }
 
@@ -123,10 +151,10 @@ impl RepoView {
         let at = TextAt { row, byte };
         self.line_selection = None;
         self.line_drag = None;
-        self.selecting_text = true;
         match &mut self.text_selection {
             Some(selection) if modifiers.shift && selection.file == file => {
                 selection.head = at;
+                self.selecting_text = Some((1, selection.anchor, selection.anchor));
             }
             _ => {
                 let text = self.row_text(file, row, pane).unwrap_or_default();
@@ -135,19 +163,22 @@ impl RepoView {
                     2 => word_around(text, byte),
                     _ => (0, text.len()),
                 };
+                let (start, end) = (TextAt { row, byte: start }, TextAt { row, byte: end });
                 self.text_selection = Some(TextSelection {
                     file,
                     pane,
-                    anchor: TextAt { row, byte: start },
-                    head: TextAt { row, byte: end },
+                    anchor: start,
+                    head: end,
                 });
+                self.selecting_text = Some((clicks, start, end));
             }
         }
         cx.notify();
     }
 
     /// The mouse over a row while text is being selected: the selection
-    /// runs to it, in its own file and pane. Released, it is over.
+    /// runs to it, in its own file and pane, by the press's characters,
+    /// words or lines. Released, it is over.
     pub(super) fn drag_text(
         &mut self,
         file: usize,
@@ -157,11 +188,11 @@ impl RepoView {
         pressed: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.selecting_text {
+        let Some(press) = self.selecting_text else {
             return;
-        }
+        };
         if !pressed {
-            self.selecting_text = false;
+            self.selecting_text = None;
             return;
         }
         let Some(selection) = &self.text_selection else {
@@ -175,10 +206,12 @@ impl RepoView {
             return;
         };
         let byte = self.byte_at(file, row, part, pane, column);
-        let head = TextAt { row, byte };
+        let text = self.row_text(file, row, pane).unwrap_or_default();
+        let (anchor, head) = drag_to(press, TextAt { row, byte }, text);
         if let Some(selection) = &mut self.text_selection
-            && selection.head != head
+            && (selection.anchor, selection.head) != (anchor, head)
         {
+            selection.anchor = anchor;
             selection.head = head;
             cx.notify();
         }
@@ -262,10 +295,10 @@ impl RepoView {
             return;
         };
         let TextAt { row, byte } = self.snapshot_at(row, event.position, window);
-        self.snapshot.selecting = true;
         match &mut self.snapshot.selection {
-            Some((shown, _, head)) if event.modifiers.shift && *shown == path => {
+            Some((shown, anchor, head)) if event.modifiers.shift && *shown == path => {
                 *head = TextAt { row, byte };
+                self.snapshot.selecting = Some((1, *anchor, *anchor));
             }
             _ => {
                 let text = self.snapshot_line(row).unwrap_or_default();
@@ -274,15 +307,17 @@ impl RepoView {
                     2 => word_around(text, byte),
                     _ => (0, text.len()),
                 };
-                self.snapshot.selection =
-                    Some((path, TextAt { row, byte: start }, TextAt { row, byte: end }));
+                let (start, end) = (TextAt { row, byte: start }, TextAt { row, byte: end });
+                self.snapshot.selection = Some((path, start, end));
+                self.snapshot.selecting = Some((event.click_count, start, end));
             }
         }
         cx.notify();
     }
 
     /// The mouse over the Snapshot file's line `row` while selecting: the
-    /// selection runs to it. Released, it is over.
+    /// selection runs to it, by the press's characters, words or lines.
+    /// Released, it is over.
     pub(super) fn drag_snapshot(
         &mut self,
         row: usize,
@@ -290,18 +325,21 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.snapshot.selecting {
+        let Some(press) = self.snapshot.selecting else {
             return;
-        }
+        };
         if event.pressed_button != Some(gpui::MouseButton::Left) {
-            self.snapshot.selecting = false;
+            self.snapshot.selecting = None;
             return;
         }
-        let head = self.snapshot_at(row, event.position, window);
-        if let Some((_, _, at)) = &mut self.snapshot.selection
-            && *at != head
+        let at = self.snapshot_at(row, event.position, window);
+        let text = self.snapshot_line(at.row).unwrap_or_default();
+        let (anchor, head) = drag_to(press, at, text);
+        if let Some((_, from, to)) = &mut self.snapshot.selection
+            && (*from, *to) != (anchor, head)
         {
-            *at = head;
+            *from = anchor;
+            *to = head;
             cx.notify();
         }
     }
@@ -325,5 +363,46 @@ impl RepoView {
             .collect();
         cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(row: usize, byte: usize) -> TextAt {
+        TextAt { row, byte }
+    }
+
+    #[test]
+    fn a_drag_after_one_click_runs_by_characters() {
+        let press = (1, at(0, 2), at(0, 2));
+        assert_eq!(drag_to(press, at(1, 5), "let a = b"), (at(0, 2), at(1, 5)));
+    }
+
+    #[test]
+    fn a_drag_after_a_double_click_runs_by_words_and_keeps_the_word() {
+        // "sections" double-clicked on line 0, bytes 4..12.
+        let press = (2, at(0, 4), at(0, 12));
+        let line = "let sections = foldl place";
+        assert_eq!(
+            drag_to(press, at(0, 7), line),
+            (at(0, 4), at(0, 12)),
+            "a wobble inside the word keeps it"
+        );
+        assert_eq!(drag_to(press, at(0, 17), line), (at(0, 4), at(0, 20)));
+        assert_eq!(
+            drag_to(press, at(0, 1), line),
+            (at(0, 12), at(0, 0)),
+            "back to the left, the word stays selected"
+        );
+    }
+
+    #[test]
+    fn a_drag_after_a_triple_click_runs_by_lines_and_keeps_the_line() {
+        let press = (3, at(5, 0), at(5, 9));
+        assert_eq!(drag_to(press, at(5, 3), "let a = b"), (at(5, 0), at(5, 9)));
+        assert_eq!(drag_to(press, at(7, 2), "  c"), (at(5, 0), at(7, 3)));
+        assert_eq!(drag_to(press, at(3, 2), "  c"), (at(5, 9), at(3, 0)));
     }
 }

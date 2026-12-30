@@ -622,9 +622,10 @@ pub struct RepoView {
     line_selection: Option<(usize, Vec<usize>)>,
     line_anchor: Option<usize>,
     line_drag: Option<LineDrag>,
-    /// Code selected as text, to copy, and whether a drag is selecting it.
+    /// Code selected as text, to copy, and the press a drag is selecting
+    /// it from.
     text_selection: Option<text_select::TextSelection>,
-    selecting_text: bool,
+    selecting_text: Option<text_select::Press>,
     /// The next changes to load keep the diff's scroll: the selection only
     /// grew under the reader.
     keep_place: bool,
@@ -869,7 +870,7 @@ impl RepoView {
             line_anchor: None,
             line_drag: None,
             text_selection: None,
-            selecting_text: false,
+            selecting_text: None,
             keep_place: false,
             fallback: false,
             notice: None,
