@@ -30,7 +30,14 @@ impl RepoView {
                         .anchor(gpui::Corner::TopRight)
                         .offset(point(px(0.), px(4.)))
                         .snap_to_window_with_margin(px(8.))
-                        .child(div().flex().flex_col().items_end().gap(px(6.)).children(cards)),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(6.))
+                                .children(cards),
+                        ),
                 )
                 .with_priority(1),
             )
