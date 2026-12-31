@@ -2110,6 +2110,21 @@ impl RepoView {
             })
             .collect();
         selected.dedup();
+        // Commits picked in the bar stay picked: one whose bar was split or
+        // regrouped since brings the bar it is in now.
+        let picked = match restored {
+            true => Vec::new(),
+            false => self.picked_commits(),
+        };
+        for id in &picked {
+            let holds = |node: &wtf_core::GraphNode| node.commits.iter().any(|commit| &commit.id == id);
+            if !selected.iter().any(|&i| holds(&self.graph.nodes[i]))
+                && let Some(node) = self.graph.nodes.iter().position(holds)
+            {
+                selected.push(node);
+            }
+        }
+        let found = selected.clone();
         let waiting = match restored && selected.is_empty() {
             true => keys.clone(),
             false => Vec::new(),
@@ -2188,14 +2203,18 @@ impl RepoView {
         let range = self.graph.range(&selected);
         if range != self.range {
             // The same nodes, grown or moved by new commits, as an agent at
-            // work makes them: their changes load where the reader is.
-            let same = !restored
-                && selected.len() == keys.len()
+            // work makes them: what the reader has open stays.
+            let same = selected.len() == keys.len()
                 && selected
                     .iter()
                     .zip(&keys)
                     .all(|(&i, key)| self.graph.nodes[i].key == *key);
-            self.keep_place = same;
+            let kept = !restored && !found.is_empty() && selected == found;
+            if kept && range.is_some() && (same || !picked.is_empty()) {
+                self.grow_selection(selected, range, cx);
+                cx.notify();
+                return;
+            }
             // Shown while the saved one waits, it is not saved over it.
             self.fallback = !waiting.is_empty();
             // Come back to, the worktree worked in then and the commit
@@ -2208,12 +2227,15 @@ impl RepoView {
             if pick.is_some() {
                 self.pending_commit = pick;
             }
-            self.keep_place = false;
             self.fallback = false;
         } else {
             self.selected_nodes = selected;
             // Uncommitted changes may have changed under the same range.
             let live = matches!(range, Some((_, Revision::Worktree(_))));
+            // So may the commits before them, with a bar selected too.
+            if live && self.selected_nodes.len() > 1 {
+                self.load_commits(cx);
+            }
             if live && self.narrowed.is_empty() {
                 let keep = self.selected_file.map(|i| self.files[i].path().to_string());
                 self.load_files(keep, cx);
@@ -2574,6 +2596,59 @@ impl RepoView {
         cx.notify();
     }
 
+    /// The selected nodes now cover `range`, by commits come since: the new
+    /// ones join the list. With the nodes shown whole, their changes join
+    /// the diff where the reader is; with commits picked, the diff stays
+    /// theirs, untouched.
+    fn grow_selection(
+        &mut self,
+        selected: Vec<usize>,
+        range: Option<(Option<String>, Revision)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.range = range;
+        self.selected_nodes = selected;
+        self.follow_thread();
+        self.draft.commit_when_written = false;
+        self.load_commits(cx);
+        if self.picked_commits().is_empty() {
+            let keep = self
+                .selected_file
+                .and_then(|i| self.files.get(i))
+                .map(|file| file.path().to_string());
+            self.keep_place = true;
+            self.load_files(keep, cx);
+            self.keep_place = false;
+        }
+    }
+
+    /// The commits the diff is narrowed to, or the one it is about to be.
+    fn picked_commits(&self) -> Vec<String> {
+        match &self.pending_commit {
+            Some(id) => vec![id.clone()],
+            None => self
+                .narrowed
+                .iter()
+                .filter_map(|&i| Some(self.commits.get(i)?.id.clone()))
+                .collect(),
+        }
+    }
+
+    /// Takes a newly loaded list of commits, those picked in the last one
+    /// still picked in it. The diff loads again only if it covers other
+    /// commits now, as when a rebase took a picked one away.
+    fn set_commits(&mut self, commits: Vec<Commit>, cx: &mut Context<Self>) {
+        let before = commit_range(&self.commits, &self.narrowed);
+        self.narrowed = same_commits(&self.commits, &self.narrowed, &commits);
+        self.commit_anchor = self
+            .commit_anchor
+            .and_then(|anchor| same_commits(&self.commits, &[anchor], &commits).pop());
+        self.commits = commits;
+        if before.is_some() && commit_range(&self.commits, &self.narrowed) != before {
+            self.reload_files(cx);
+        }
+    }
+
     fn load_commits(&mut self, cx: &mut Context<Self>) {
         let (Some(repo_path), Some((base, tip))) = (self.repo_path.clone(), self.range.clone())
         else {
@@ -2587,7 +2662,7 @@ impl RepoView {
             this.update(cx, |this, cx| {
                 this.commits_task = None;
                 match result {
-                    Ok(commits) => this.commits = commits,
+                    Ok(commits) => this.set_commits(commits, cx),
                     Err(error) => this.error_message = Some(message(error)),
                 }
                 if let Some(id) = this.pending_commit.take() {
@@ -3840,6 +3915,16 @@ impl RepoView {
     }
 }
 
+/// Where the commits at `picked` in one list are in another, without those it
+/// does not have.
+fn same_commits(from: &[Commit], picked: &[usize], to: &[Commit]) -> Vec<usize> {
+    picked
+        .iter()
+        .filter_map(|&i| from.get(i))
+        .filter_map(|commit| to.iter().position(|other| other.id == commit.id))
+        .collect()
+}
+
 /// The diff covering selected commits of a newest-first list: from the oldest
 /// one's parent to the newest one; `None` when nothing is selected.
 fn commit_range(commits: &[Commit], selected: &[usize]) -> Option<(Option<String>, Revision)> {
@@ -4408,6 +4493,24 @@ mod tests {
             commit_range(&commits, &[1]),
             Some((Some("c1".to_string()), Revision::Commit("c2".to_string())))
         );
+    }
+
+    #[test]
+    fn picked_commits_stay_picked_as_new_ones_come() {
+        let old = [commit("c3", "c2"), commit("c2", "c1"), commit("c1", "c0")];
+        let new = [
+            commit("c5", "c4"),
+            commit("c4", "c3"),
+            commit("c3", "c2"),
+            commit("c2", "c1"),
+            commit("c1", "c0"),
+        ];
+        let picked = same_commits(&old, &[1, 0], &new);
+        assert_eq!(picked, [3, 2]);
+        // The diff is the same one, so it does not load again.
+        assert_eq!(commit_range(&old, &[1, 0]), commit_range(&new, &picked));
+        // One a rebase took away is not picked any more.
+        assert_eq!(same_commits(&new, &[0, 3], &old), [1]);
     }
 
     #[test]
