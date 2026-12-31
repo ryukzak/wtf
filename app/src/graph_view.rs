@@ -351,7 +351,7 @@ pub fn layout(graph: &WorkflowGraph, order: WorktreeOrder) -> Layout {
     let (lane_of, step_from) = stair_lanes(graph);
     let base = step_from.len();
     let mut step_from = stack_lanes(graph, &lane_of, step_from);
-    let worktrees = place_worktrees(graph, &mut xs);
+    let worktrees = place_worktrees(graph, &lane_of, &mut xs);
     let lanes = Lanes::new(graph, lane_of, base, worktrees);
     let stash_x: Vec<f32> = lanes
         .stash_rows
@@ -464,7 +464,7 @@ fn stack_lanes(
 
 /// Where each worktree goes, by its commit.
 struct Worktrees {
-    /// Commits something follows: later commits, or a merge rail.
+    /// Commits something follows on their row: later commits, or a merge rail.
     followed: Vec<bool>,
     /// Changed worktrees right after their commit, by the commit.
     at_tip: Vec<Vec<usize>>,
@@ -477,16 +477,19 @@ struct Worktrees {
 /// Places the worktrees along their rows. A clean worktree is a frame
 /// around its HEAD commit. A changed one is a square right after that
 /// commit when nothing follows it; otherwise later commits or a merge rail
-/// are in the way, so it branches off to a row of its own.
-fn place_worktrees(graph: &WorkflowGraph, xs: &mut [(f32, f32)]) -> Worktrees {
+/// are in the way, so it branches off to a row of its own. A branch forking
+/// off the commit goes to another row, so it is not in the way.
+fn place_worktrees(graph: &WorkflowGraph, lane_of: &[usize], xs: &mut [(f32, f32)]) -> Worktrees {
     let mut followed = vec![false; graph.nodes.len()];
-    for node in graph
-        .nodes
-        .iter()
-        .filter(|n| n.kind != NodeKind::Uncommitted)
-    {
-        for &p in &node.parents {
-            followed[p] = true;
+    for (i, node) in graph.nodes.iter().enumerate() {
+        if node.kind == NodeKind::Uncommitted {
+            continue;
+        }
+        for (k, &p) in node.parents.iter().enumerate() {
+            // A merge's rail runs along the merged commit's row.
+            if k > 0 || lane_of[p] == lane_of[i] {
+                followed[p] = true;
+            }
         }
     }
     // A frame's lead runs on the commit's own row, from the commit's labels
@@ -3726,6 +3729,38 @@ mod tests {
             layout.nodes[3].2, layout.nodes[1].2,
             "off the merge rail's row"
         );
+    }
+
+    #[test]
+    fn a_changed_worktree_stays_on_its_branch_when_another_forks_off_it() {
+        // main, a branch with changes in its worktree, and a branch off its
+        // tip: in a lane of its own, or stacked in the same one.
+        for lane in [1, 2] {
+            let mut tip = node(1, &[0], 4, 1);
+            tip.refs = vec!["wip".to_string()];
+            let mut fork = node(lane, &[1], 15, 5);
+            fork.refs = vec!["fix".to_string()];
+            let mut worktree = node(1, &[1], 0, 9);
+            worktree.kind = NodeKind::Uncommitted;
+            worktree.added = 1;
+            worktree.refs = vec!["wip".to_string()];
+            worktree.branch = Some("wip".to_string());
+            worktree.tip = Revision::Worktree("/repo/wip".to_string());
+            let mut graph = graph(vec![node(0, &[], 1, 0), tip, fork, worktree]);
+            graph.branches = ["wip", "fix"]
+                .into_iter()
+                .map(|name| wtf_core::Branch {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            let layout = layout(&graph, WorktreeOrder::LastCommit);
+
+            assert!(layout.detached.is_empty());
+            assert_eq!(layout.nodes[3].2, layout.nodes[1].2, "on its branch's row");
+            assert!(layout.nodes[2].2 > layout.nodes[1].2, "the fork below");
+            assert_eq!(overlaps(&graph, &layout), Vec::<String>::new());
+        }
     }
 
     #[test]
