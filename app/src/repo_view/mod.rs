@@ -3875,27 +3875,24 @@ impl RepoView {
             .child(self.view_toggles(theme, window, cx))
             .child(div().flex_1())
             .child(
-                strip_group(theme)
-                    .mb(px(STRIP_GAP))
-                    .relative()
-                    .child(
-                        strip_option("Terminal", self.console_open(cx), theme)
-                            .gap(px(2.))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
-                            )
-                            .child(vertical_label("Terminal", theme.foreground, window))
-                            // At the foot, towards the terminal: down closes
-                            // it, up opens it.
-                            .child(stroke_icon(
-                                match self.console_open(cx) {
-                                    true => "M3.5 6 L8 10.5 L12.5 6",
-                                    false => "M3.5 10 L8 5.5 L12.5 10",
-                                },
-                                theme.secondary,
-                                10.,
-                            )),
-                    ),
+                strip_group(theme).mb(px(STRIP_GAP)).relative().child(
+                    strip_option("Terminal", self.console_open(cx), theme)
+                        .gap(px(2.))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_console(window, cx)),
+                        )
+                        .child(vertical_label("Terminal", theme.foreground, window))
+                        // At the foot, towards the terminal: down closes
+                        // it, up opens it.
+                        .child(stroke_icon(
+                            match self.console_open(cx) {
+                                true => "M3.5 6 L8 10.5 L12.5 6",
+                                false => "M3.5 10 L8 5.5 L12.5 10",
+                            },
+                            theme.secondary,
+                            10.,
+                        )),
+                ),
             )
             .into_any_element()
     }
@@ -4192,9 +4189,13 @@ impl Render for RepoView {
                         alt && !modifiers.shift,
                         keystroke.key.as_str(),
                     ) {
+                        (false, _, "up") => this.step_up_down(false, false, cx),
+                        (false, _, "down") => this.step_up_down(true, false, cx),
                         (false, _, key) => drop(this.step_node(key, cx)),
                         (_, true, "left") => this.step_commit(false, cx),
                         (_, true, "right") => this.step_commit(true, cx),
+                        (_, true, "up") => this.step_up_down(false, true, cx),
+                        (_, true, "down") => this.step_up_down(true, true, cx),
                         _ => return,
                     }
                     cx.stop_propagation();

@@ -1171,9 +1171,8 @@ impl RepoView {
                             .filter(|(path, _)| !std::path::Path::new(path).exists())
                             .map(|(_, size)| *size)
                             .collect();
-                        let stopped = stopped.map(|done| {
-                            format!("Prune stopped after {done} of {}", removal.total)
-                        });
+                        let stopped = stopped
+                            .map(|done| format!("Prune stopped after {done} of {}", removal.total));
                         let text = match (removal.prune, freed.len()) {
                             _ if stopped.is_some() => match freed.len() {
                                 0 => stopped.map(|text| format!("{text}{took}")),

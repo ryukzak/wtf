@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// An ↑ or ↓ step of the arrows, retraced when the opposite one follows:
+/// whether down, whether between commits, with ⌥, and from where to where,
+/// each a node and the commit picked in it.
+pub(super) struct UpDown {
+    down: bool,
+    commits: bool,
+    from: (usize, Option<String>),
+    to: (usize, Option<String>),
+}
+
 /// Which edge a worktree row runs past, and where a click there goes: the
 /// node its work starts at, or where its name sits in the list.
 #[derive(Clone, Copy)]
@@ -57,9 +67,22 @@ pub(super) struct GraphBand {
     /// A node selected from outside the graph, to scroll into view.
     pub reveal: Cell<Option<usize>>,
     pub hovered_node: Option<usize>,
+    /// The ↑ and ↓ steps that led to the selection, the last one last.
+    pub up_down: Vec<UpDown>,
     /// The worktree whose edge chevron the pointer is over, and whether on
     /// the left.
     pub edge_hovered: Option<(usize, bool)>,
+}
+
+/// Nodes as the arrow keys see them: a clean worktree is the frame around
+/// its commit, not where its row puts it, so arrows pass it by, to the
+/// commits around.
+fn arrow_nodes(layout: &graph_view::Layout) -> Vec<(f32, f32, f32)> {
+    let mut nodes = layout.nodes.clone();
+    for &w in &layout.framed {
+        nodes[w] = (f32::NAN, f32::NAN, f32::NAN);
+    }
+    nodes
 }
 
 impl RepoView {
@@ -105,77 +128,17 @@ impl RepoView {
         )
     }
 
-    /// Selects the node an arrow key points to from the selected one, as
-    /// the graph is drawn: the nearest that way, nodes on its row or lane
-    /// first. With nothing selected, it starts from the current worktree or
-    /// the main branch. False when there is nothing that way.
+    /// An arrow key: the bar it points to from the selected one, as the
+    /// graph is drawn, picked whole: the nearest that way, bars on its row
+    /// or lane first. With nothing selected, it starts from the current
+    /// worktree or the main branch. False when there is nothing that way.
     pub(super) fn step_node(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let layout = self.graph_layout();
-        let from = self
-            .selected_nodes
-            .last()
-            .copied()
-            .or_else(|| self.current_worktree())
-            .or(self.graph.main_node);
-        // → on a whole bar goes to its last commit first, where its
-        // branch's label points; the next → goes on past it.
-        if key == "right"
-            && let [node] = self.selected_nodes[..]
-            && self.narrowed.is_empty()
-            && self.pending_commit.is_none()
-            && let [_, .., tip] = &self.graph.nodes[node].commits[..]
-        {
-            self.select_commit(node, tip.id.clone(), cx);
-            return true;
-        }
-        let Some(&(start, end, y)) = from.and_then(|from| layout.nodes.get(from)) else {
+        let from = self.arrow_start();
+        let Some(&at) = from.and_then(|from| layout.nodes.get(from)) else {
             return false;
         };
-        // With only its last commit picked, up and down go from its branch,
-        // that commit and its labels, not from the whole bar.
-        let picked = self
-            .pending_commit
-            .clone()
-            .or_else(|| match self.narrowed[..] {
-                [i] => self.commits.get(i).map(|commit| commit.id.clone()),
-                _ => None,
-            });
-        let tip_picked = from
-            .and_then(|from| self.graph.nodes[from].commits.last())
-            .is_some_and(|tip| picked.as_ref() == Some(&tip.id));
-        let at = match (tip_picked, from) {
-            (true, Some(from)) => {
-                let (start, end) = graph_view::branch_span(&self.graph, &layout.nodes, from);
-                (start, end, y)
-            }
-            _ => (start, end, y),
-        };
-        // How much of a span lies under the one moved from.
-        let overlap = |(start, end): (f32, f32)| (end.min(at.1) - start.max(at.0)).max(0.);
-        // A clean worktree is the frame around its commit, not where its
-        // row puts it: arrows pass it by, to the commits around.
-        let mut nodes = layout.nodes.clone();
-        for &w in &layout.framed {
-            nodes[w] = (f32::NAN, f32::NAN, f32::NAN);
-        }
-        let next = graph_view::nearest(&nodes, at, key);
-        match next {
-            // ↑ and ↓ land on a bar's branch, its last commit and labels,
-            // when that lies more under what they move from than the whole
-            // bar does; otherwise on the whole bar.
-            Some(next)
-                if Some(next) != from
-                    && matches!(key, "up" | "down")
-                    && overlap(graph_view::branch_span(&self.graph, &nodes, next))
-                        > overlap((
-                            nodes[next].0 - graph_view::bead_width() / 2.,
-                            nodes[next].1 + graph_view::bead_width() / 2.,
-                        ))
-                    && let [_, .., tip] = &self.graph.nodes[next].commits[..] =>
-            {
-                self.select_commit(next, tip.id.clone(), cx);
-                true
-            }
+        match graph_view::nearest(&arrow_nodes(&layout), at, key) {
             Some(next) if Some(next) != from => {
                 self.select_and_reveal(next, cx);
                 true
@@ -190,6 +153,109 @@ impl RepoView {
         }
     }
 
+    /// The commit picked alone in the selected node: waiting for its
+    /// node's commits, or picked in the list.
+    fn picked_commit(&self) -> Option<String> {
+        self.pending_commit
+            .clone()
+            .or_else(|| match self.narrowed[..] {
+                [i] => self.commits.get(i).map(|commit| commit.id.clone()),
+                _ => None,
+            })
+    }
+
+    /// ↑ or ↓, between bars, or between commits with ⌥: back where the
+    /// last step came from when it went the other way, so ↑ then ↓
+    /// returns; else on to the nearest that way.
+    pub(super) fn step_up_down(&mut self, down: bool, commits: bool, cx: &mut Context<Self>) {
+        let spot = self.arrow_start().map(|node| (node, self.picked_commit()));
+        let back = self.band.up_down.pop_if(|step| {
+            Some(&step.to) == spot.as_ref() && step.commits == commits && step.down != down
+        });
+        // Still there, unless the graph changed since.
+        let back = back.map(|step| step.from).filter(|(node, commit)| {
+            self.graph.nodes.get(*node).is_some_and(|node| {
+                commit
+                    .as_ref()
+                    .is_none_or(|id| node.commits.iter().any(|c| c.id == *id))
+            })
+        });
+        if let Some((node, commit)) = back {
+            match commit {
+                Some(commit) => self.select_commit(node, commit, cx),
+                None => self.select_and_reveal(node, cx),
+            }
+            cx.notify();
+            return;
+        }
+        // Moved from elsewhere since, the steps lead back no more.
+        if self
+            .band
+            .up_down
+            .last()
+            .is_some_and(|step| Some(&step.to) != spot.as_ref())
+        {
+            self.band.up_down.clear();
+        }
+        let key = if down { "down" } else { "up" };
+        let moved = match commits {
+            true => self.step_commit_across(key, cx),
+            false => self.step_node(key, cx),
+        };
+        let to = self.arrow_start().map(|node| (node, self.picked_commit()));
+        if moved && let (Some(from), Some(to)) = (spot, to) {
+            self.band.up_down.push(UpDown {
+                down,
+                commits,
+                from,
+                to,
+            });
+        }
+    }
+
+    /// The node arrow keys move from: the last one selected, else the
+    /// current worktree or the main branch.
+    fn arrow_start(&self) -> Option<usize> {
+        self.selected_nodes
+            .last()
+            .copied()
+            .or_else(|| self.current_worktree())
+            .or(self.graph.main_node)
+    }
+
+    /// ⌥↑ and ⌥↓: in the nearest bar above or below, the commit nearest the
+    /// one picked, or the middle of the bar selected, as the graph is drawn.
+    /// False when there is nothing that way.
+    pub(super) fn step_commit_across(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let layout = self.graph_layout();
+        let Some(from) = self.arrow_start() else {
+            return false;
+        };
+        let Some(&(start, end, y)) = layout.nodes.get(from) else {
+            return false;
+        };
+        let picked = self.picked_commit();
+        let picked_x = picked
+            .and_then(|id| {
+                let commits = &self.graph.nodes[from].commits;
+                commits.iter().position(|commit| commit.id == id)
+            })
+            .map(|k| graph_view::commit_x(&self.graph, &layout.nodes, from, k));
+        let at = picked_x.map_or((start, end, y), |x| (x, x, y));
+        let Some(next) = graph_view::nearest(&arrow_nodes(&layout), at, key) else {
+            return false;
+        };
+        let x = picked_x.unwrap_or((start + end) / 2.);
+        let commits = &self.graph.nodes[next].commits;
+        let off = |k: usize| (graph_view::commit_x(&self.graph, &layout.nodes, next, k) - x).abs();
+        match (0..commits.len()).min_by(|&a, &b| off(a).total_cmp(&off(b))) {
+            Some(k) => self.select_commit(next, commits[k].id.clone(), cx),
+            None => self.select_and_reveal(next, cx),
+        }
+        cx.notify();
+        true
+    }
+
     /// The branch selected, as its label's target: one node's last commit
     /// picked alone, or a lone commit, with a branch at it; a local branch
     /// before a remote one.
@@ -199,13 +265,7 @@ impl RepoView {
         };
         let node = &self.graph.nodes[node];
         let tip = node.commits.last()?;
-        let picked = self
-            .pending_commit
-            .clone()
-            .or_else(|| match self.narrowed[..] {
-                [i] => self.commits.get(i).map(|commit| commit.id.clone()),
-                _ => None,
-            });
+        let picked = self.picked_commit();
         let branch = match picked {
             Some(id) => id == tip.id,
             None => node.commits.len() == 1,
@@ -242,13 +302,7 @@ impl RepoView {
             .iter()
             .map(|commit| commit.id.clone())
             .collect();
-        let current = self
-            .pending_commit
-            .clone()
-            .or_else(|| match self.narrowed[..] {
-                [i] => self.commits.get(i).map(|commit| commit.id.clone()),
-                _ => None,
-            });
+        let current = self.picked_commit();
         let at = current.and_then(|id| ids.iter().position(|c| *c == id));
         let next = match (at, newer) {
             // A lone commit is its node already.
