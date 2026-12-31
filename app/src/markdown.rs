@@ -13,6 +13,7 @@ use gpui::{
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use wtf_core::FileDiff;
 
+use crate::diff_view::Shown;
 use crate::preferences;
 use crate::theme::Theme;
 
@@ -410,7 +411,7 @@ pub fn file_doc(text: &str, changed: &dyn Fn(u32) -> bool) -> Vec<Block> {
 /// A diff as its new side reads, the blocks it changed marked, and before
 /// them, the old side's blocks it removed or replaced. A file added or
 /// deleted shows plain.
-pub fn diff_doc(diff: &FileDiff) -> Vec<Block> {
+fn diff_doc(diff: &FileDiff) -> Vec<Block> {
     let side_text = |left: bool| crate::diff_view::side_text(diff, left);
     let has_old = diff.rows.iter().any(|row| row.left.is_some());
     let has_new = diff.rows.iter().any(|row| row.right.is_some());
@@ -534,7 +535,7 @@ fn pieces(blocks: Vec<Block>) -> Vec<Piece> {
 /// replaced marked on the old one, what it added or changed on the new one.
 /// Blocks holding lines the diff pairs share a row. `None` for a file added
 /// or deleted, which has one side only.
-pub fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
+fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
     if !diff.rows.iter().any(|row| row.left.is_some())
         || !diff.rows.iter().any(|row| row.right.is_some())
     {
@@ -697,23 +698,12 @@ impl Style {
 
 /// About how tall `blocks` draw, before they are first measured: a line
 /// of text for each source line, and the space between blocks.
-pub fn estimate(blocks: &[Block]) -> f32 {
+fn estimate(blocks: &[Block]) -> f32 {
     let size = preferences::code_size();
     blocks
         .iter()
         .map(|block| (block.lines.len() as f32 + 1.) * size * 1.5)
         .sum()
-}
-
-/// About how tall a page in two columns draws, as `estimate` has it.
-pub fn estimate_split(rows: &[SplitRow]) -> f32 {
-    let side = |pieces: &[Piece]| -> f32 {
-        pieces
-            .iter()
-            .map(|piece| estimate(std::slice::from_ref(&piece.block)))
-            .sum()
-    };
-    rows.iter().map(|(old, new)| side(old).max(side(new))).sum()
 }
 
 /// `blocks` drawn as a page.
@@ -727,55 +717,211 @@ pub fn render(blocks: &[Block], theme: &Theme) -> Div {
     )
 }
 
-/// Two pages side by side, old and new, with a line between them.
-pub fn render_split(rows: &[SplitRow], theme: &Theme) -> Div {
-    let style = Style::new(theme);
-    let gap_over = |piece: &Piece| match piece.follows {
-        true => style.size * 0.25,
-        false => gap_above(&piece.block.kind, &style),
-    };
-    // Room on the left for the marks' edges, which hang out there.
-    let room = style.size * 0.6 + 4.;
-    let side = |pieces: &[Piece], over: f32| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .pl(px(room))
-            .pt(px(over))
-            .flex()
-            .flex_col()
-            .children(pieces.iter().enumerate().map(|(k, piece)| {
-                let over = if k == 0 { 0. } else { gap_over(piece) };
-                div().mt(px(over)).child(marked(
-                    block_body(&piece.block, &style),
-                    piece.block.change,
-                    &style,
-                ))
-            }))
-    };
-    page(&style).children(rows.iter().enumerate().map(|(k, (old, new))| {
-        let over = match k {
-            0 => 0.,
-            _ => old
-                .first()
-                .into_iter()
-                .chain(new.first())
-                .map(gap_over)
-                .fold(0., f32::max),
+/// How many unchanged rows of a page show on each side of a changed one.
+const CONTEXT: usize = 2;
+/// How many source lines unchanged rows take, at least, to be hidden: fewer
+/// would save no more room than the bar in their place takes.
+const HIDDEN_LINES: usize = 6;
+
+/// A changed file as it reads, a row at a time: its blocks, a list's items
+/// each on its own, in one column or the old ones beside the new.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    /// Whether it is in two columns; in one, all is on the new side.
+    pub split: bool,
+    pub rows: Vec<SplitRow>,
+}
+
+impl Page {
+    /// A diff's page in `one` column, or in two when it has two sides.
+    pub fn of_diff(diff: &FileDiff, one: bool) -> Self {
+        match (!one).then(|| split_doc(diff)).flatten() {
+            Some(rows) => Self { split: true, rows },
+            None => Self {
+                split: false,
+                rows: pieces(diff_doc(diff))
+                    .into_iter()
+                    .map(|piece| (Vec::new(), vec![piece]))
+                    .collect(),
+            },
+        }
+    }
+
+    /// The rows to show: those changed, some around them and those
+    /// `revealed` by hand; the rest, where long, hidden. All of them when
+    /// none is changed, as in a file added.
+    pub fn shown(&self, revealed: &[Range<usize>]) -> Vec<Shown> {
+        let count = self.rows.len();
+        let mut keep = vec![false; count];
+        for (k, (old, new)) in self.rows.iter().enumerate() {
+            if old.iter().chain(new).any(|piece| has_change(&piece.block)) {
+                keep[k.saturating_sub(CONTEXT)..(k + CONTEXT + 1).min(count)].fill(true);
+            }
+        }
+        if !keep.contains(&true) {
+            return (0..count).map(Shown::Row).collect();
+        }
+        for range in revealed {
+            let end = range.end.min(count);
+            keep[range.start.min(end)..end].fill(true);
+        }
+        let mut shown = Vec::new();
+        let mut k = 0;
+        while k < count {
+            let end = (k..count).find(|&k| keep[k]).unwrap_or(count);
+            if end > k && self.lines(k..end) >= HIDDEN_LINES {
+                shown.push(Shown::Gap(k, end));
+            } else {
+                shown.extend((k..end).map(Shown::Row));
+            }
+            shown.extend((end < count).then_some(Shown::Row(end)));
+            k = end + 1;
+        }
+        shown
+    }
+
+    /// How many lines of the new file rows `range` take.
+    pub fn lines(&self, range: Range<usize>) -> usize {
+        let lines = || {
+            self.rows[range.clone()]
+                .iter()
+                .flat_map(|(_, new)| new)
+                .map(|piece| &piece.block.lines)
         };
-        div()
-            .flex()
-            .w_full()
-            .child(side(old, over).pr(px(style.size)))
-            // The new page is as far from the line between them as the old.
-            .child(
-                side(new, over)
-                    .pl(px(room + style.size))
-                    .border_l_1()
-                    .border_color(style.border),
-            )
-    }))
+        let start = lines().map(|lines| lines.start).min().unwrap_or(0);
+        let end = lines().map(|lines| lines.end).max().unwrap_or(0);
+        end.saturating_sub(start)
+    }
+
+    /// The headings among rows `range`, to say what is hidden there: all of
+    /// a few; of many, the first ones and the last, which what follows is
+    /// under.
+    pub fn headings(&self, range: Range<usize>) -> String {
+        let mut names: Vec<String> = self.rows[range]
+            .iter()
+            .flat_map(|(_, new)| new)
+            .filter_map(|piece| match &piece.block.kind {
+                Kind::Heading(_, spans) => {
+                    Some(spans.iter().map(|span| span.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        if names.len() > 4 {
+            let more = names.len() - 3;
+            names.splice(2..2 + more, [format!("+{more} more")]);
+        }
+        names.join(" · ")
+    }
+
+    /// About how tall `shown` draws, as `estimate` has it.
+    pub fn estimate(&self, shown: &[Shown]) -> f32 {
+        let side = |pieces: &[Piece]| -> f32 {
+            pieces
+                .iter()
+                .map(|piece| estimate(std::slice::from_ref(&piece.block)))
+                .sum()
+        };
+        shown
+            .iter()
+            .map(|shown| match *shown {
+                Shown::Row(k) => side(&self.rows[k].0).max(side(&self.rows[k].1)),
+                Shown::Gap(..) => preferences::code_size() * 3.,
+            })
+            .sum()
+    }
+
+    /// The page drawn, its rows at most `width` wide and `gap` drawing the
+    /// bar in place of those hidden; in two columns, with a line between.
+    pub fn render(
+        &self,
+        shown: &[Shown],
+        gap: &dyn Fn(Range<usize>) -> AnyElement,
+        width: f32,
+        theme: &Theme,
+    ) -> Div {
+        let style = Style::new(theme);
+        let gap_over = |piece: &Piece| match piece.follows {
+            true => style.size * 0.25,
+            false => gap_above(&piece.block.kind, &style),
+        };
+        let side = |pieces: &[Piece], over: f32, under: f32| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .pt(px(over))
+                .pb(px(under))
+                .flex()
+                .flex_col()
+                .children(pieces.iter().enumerate().map(|(k, piece)| {
+                    let over = if k == 0 { 0. } else { gap_over(piece) };
+                    div().mt(px(over)).child(marked(
+                        block_body(&piece.block, &style),
+                        piece.block.change,
+                        &style,
+                    ))
+                }))
+        };
+        // Room on the left for the marks' edges, which hang out there.
+        let room = style.size * 0.6 + 4.;
+        let is_gap = |at: usize| matches!(shown.get(at), Some(Shown::Gap(..)));
+        page(&style).children(shown.iter().enumerate().map(|(at, item)| {
+            let k = match *item {
+                Shown::Gap(start, end) => return gap(start..end),
+                Shown::Row(k) => k,
+            };
+            let (old, new) = &self.rows[k];
+            let over = match at {
+                0 => 0.,
+                _ if is_gap(at - 1) => style.size,
+                _ => old
+                    .first()
+                    .into_iter()
+                    .chain(new.first())
+                    .map(gap_over)
+                    .fold(0., f32::max),
+            };
+            let under = if is_gap(at + 1) { style.size } else { 0. };
+            if !self.split {
+                return div()
+                    .flex()
+                    .w_full()
+                    .max_w(px(width))
+                    .child(side(new, over, under))
+                    .into_any_element();
+            }
+            div()
+                .flex()
+                .w_full()
+                .max_w(px(width))
+                .child(
+                    side(old, over, under)
+                        .overflow_hidden()
+                        .pl(px(room))
+                        .pr(px(style.size)),
+                )
+                // The new page is as far from the line between them as the old.
+                .child(
+                    side(new, over, under)
+                        .overflow_hidden()
+                        .pl(px(room + style.size))
+                        .border_l_1()
+                        .border_color(style.border),
+                )
+                .into_any_element()
+        }))
+    }
+}
+
+/// Whether a diff changed a block or anything in it.
+fn has_change(block: &Block) -> bool {
+    block.change != Change::Same
+        || match &block.kind {
+            Kind::Quote(blocks) => blocks.iter().any(has_change),
+            Kind::List { items, .. } => items.iter().any(|item| item.blocks.iter().any(has_change)),
+            Kind::Table { rows, .. } => rows.iter().any(|row| row.change != Change::Same),
+            _ => false,
+        }
 }
 
 /// An empty page, its text set as a preview's.
@@ -1178,6 +1324,49 @@ mod tests {
         );
         // A file just added has no old page to put beside.
         assert!(split_doc(&wtf_core::text_diff(b"", b"# New\n")).is_none());
+    }
+
+    #[test]
+    fn long_unchanged_parts_of_a_page_hide() {
+        let text = |last: &str| {
+            let kept: String = (0..10).map(|k| format!("Kept {k}.\n\n")).collect();
+            format!("First {last}.\n\n{kept}End {last}.\n")
+        };
+        let diff = wtf_core::text_diff(text("old").as_bytes(), text("new").as_bytes());
+        let page = Page::of_diff(&diff, false);
+        assert!(page.split);
+        let row = Shown::Row;
+        let shown = page.shown(&[]);
+        // Two on each side of a change stay.
+        let hidden = Shown::Gap(3, 9);
+        let around = [row(0), row(1), row(2), hidden, row(9), row(10), row(11)];
+        assert_eq!(shown, around);
+        assert_eq!(page.lines(3..9), 11);
+        // Shown from one end; what is left is too short to hide.
+        assert_eq!(
+            page.shown(&[3..5, 5..7]),
+            (0..12).map(row).collect::<Vec<_>>()
+        );
+        assert_eq!(page.headings(3..9), "");
+        // In one column, the old blocks are rows too.
+        let one = Page::of_diff(&diff, true);
+        assert!(!one.split && one.shown(&[]).contains(&Shown::Gap(4, 10)));
+        // A file added has no unchanged parts to hide.
+        let added = Page::of_diff(&wtf_core::text_diff(b"", text("new").as_bytes()), false);
+        assert_eq!(added.shown(&[]).len(), 12);
+    }
+
+    #[test]
+    fn hidden_headings_are_named_the_last_one_always() {
+        let page = |count: usize| {
+            let text: String = (0..count)
+                .map(|k| format!("# H{k}\n\nWords.\n\n"))
+                .collect();
+            Page::of_diff(&wtf_core::text_diff(b"", text.as_bytes()), true)
+        };
+        assert_eq!(page(3).headings(0..6), "H0 · H1 · H2");
+        assert_eq!(page(3).headings(1..4), "H1");
+        assert_eq!(page(7).headings(0..14), "H0 · H1 · +4 more · H6");
     }
 
     #[test]

@@ -592,6 +592,8 @@ pub struct RepoView {
     /// Rows of files' diffs shown by hand beyond the context of changes, by
     /// path, until the selection changes.
     revealed_rows: HashMap<String, Vec<std::ops::Range<usize>>>,
+    /// The same of Markdown previews' rows, their blocks.
+    revealed_blocks: HashMap<String, Vec<std::ops::Range<usize>>>,
     stack: stack::Stack,
     /// For a selected worktree, where staged files start in `files`.
     worktree_split: Option<usize>,
@@ -853,6 +855,7 @@ impl RepoView {
             preview_scroll: gpui::ScrollHandle::new(),
             wrapped_files: Vec::new(),
             revealed_rows: HashMap::new(),
+            revealed_blocks: HashMap::new(),
             stack: stack::Stack::default(),
             worktree_split: None,
             submodules_inside: Vec::new(),
@@ -2548,6 +2551,7 @@ impl RepoView {
         self.worktree_split = None;
         self.line_selection = None;
         self.revealed_rows.clear();
+        self.revealed_blocks.clear();
         self.outside_graph = false;
         self.stash_view = None;
         self.range = self.graph.range(&selected);

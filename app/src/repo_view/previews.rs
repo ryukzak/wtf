@@ -6,9 +6,7 @@ use crate::json_view::{self, Change, Class, Kind, Node};
 
 /// A file's preview, made from its diff or its content.
 pub(super) enum Preview {
-    Markdown(Vec<crate::markdown::Block>),
-    /// Markdown's old page beside its new one.
-    MarkdownSplit(Vec<crate::markdown::SplitRow>),
+    Markdown(crate::markdown::Page),
     /// The tree, or why there is none, as for a file not valid JSON.
     Json(Result<Node, String>),
 }
@@ -18,11 +16,7 @@ impl Preview {
     /// `one` column or, Markdown changed, in two.
     pub(super) fn of_diff(path: &str, diff: &FileDiff, one: bool) -> Option<Self> {
         if crate::markdown::is_markdown(path) {
-            let split = (!one).then(|| crate::markdown::split_doc(diff)).flatten();
-            Some(match split {
-                Some(rows) => Self::MarkdownSplit(rows),
-                None => Self::Markdown(crate::markdown::diff_doc(diff)),
-            })
+            Some(Self::Markdown(crate::markdown::Page::of_diff(diff, one)))
         } else if json_view::is_json(path) {
             Some(Self::Json(json_view::diff_tree(diff)))
         } else {

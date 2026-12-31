@@ -211,14 +211,11 @@ impl RepoView {
             return 0;
         };
         // A tree's rows are its lines.
-        let estimate = || match &**preview {
-            Preview::Json(_) => 0.,
-            Preview::Markdown(blocks) => crate::markdown::estimate(blocks),
-            Preview::MarkdownSplit(rows) => crate::markdown::estimate_split(rows),
+        let page = match &**preview {
+            Preview::Json(root) => return self.json_rows(path, root, true) + 1,
+            Preview::Markdown(page) => page,
         };
-        if let Preview::Json(root) = &**preview {
-            return self.json_rows(path, root, true) + 1;
-        }
+        let estimate = || page.estimate(&page.shown(self.revealed_blocks(path)));
         let measured = self
             .files
             .get(file)
@@ -244,14 +241,34 @@ impl RepoView {
             return div().w_full().h(px(height)).into_any_element();
         };
         let page = match &*preview {
-            Preview::Json(root) => self.json_page(&path, root, true, theme, cx),
-            Preview::Markdown(blocks) => crate::markdown::render(blocks, theme),
-            Preview::MarkdownSplit(rows) => crate::markdown::render_split(rows, theme),
-        };
-        // Two pages have a page's room each.
-        let width = match &*preview {
-            Preview::MarkdownSplit(_) => 2. * super::PREVIEW_WIDTH,
-            _ => super::PREVIEW_WIDTH,
+            Preview::Json(root) => self
+                .json_page(&path, root, true, theme, cx)
+                .max_w(px(super::PREVIEW_WIDTH)),
+            Preview::Markdown(page) => {
+                let shown = page.shown(self.revealed_blocks(&path));
+                let gap = |range: std::ops::Range<usize>| {
+                    let bar = GapBar {
+                        file,
+                        lines: page.lines(range.clone()),
+                        headings: page.headings(range.clone()),
+                        rows: page.rows.len(),
+                        range,
+                        blocks: true,
+                    };
+                    // Out over the gutter, as wide as a diff's.
+                    div()
+                        .ml(px(-diff_view::gutter_width()))
+                        .mr(px(-24.))
+                        .child(self.gap_bar(bar, theme, cx))
+                        .into_any_element()
+                };
+                // Two pages have a page's room each.
+                let width = match page.split {
+                    true => 2. * super::PREVIEW_WIDTH,
+                    false => super::PREVIEW_WIDTH,
+                };
+                page.render(&shown, &gap, width, theme)
+            }
         };
         let heights = self.preview_heights.clone();
         let rows = self.preview_row_count(file);
@@ -282,7 +299,7 @@ impl RepoView {
                     .left(px(diff_view::gutter_width()))
                     .right(px(24.))
                     .h(px(rows as f32 * height))
-                    .child(div().relative().max_w(px(width)).child(page).child(measure)),
+                    .child(div().relative().child(page).child(measure)),
             )
             .into_any_element()
     }
@@ -443,6 +460,7 @@ impl RepoView {
             self.line_selection = None;
             // Rows count differently in one column than in two.
             self.revealed_rows.clear();
+            self.revealed_blocks.clear();
             self.restack();
             cx.notify();
         }
@@ -600,6 +618,28 @@ impl RepoView {
             .map_or(0, |diff| {
                 diff_view::shown(diff, self.diff_pane.one_column.get()).len()
             });
+        let bar = GapBar {
+            file,
+            range: start..end,
+            lines: end - start,
+            headings: String::new(),
+            rows,
+            blocks: false,
+        };
+        self.gap_bar(bar, theme, cx).into_any_element()
+    }
+
+    /// The bar in place of rows left out: a click shows them all, its
+    /// buttons some at a time.
+    fn gap_bar(&self, bar: GapBar, theme: &Theme, cx: &Context<Self>) -> Stateful<gpui::Div> {
+        let GapBar {
+            file,
+            range: std::ops::Range { start, end },
+            lines,
+            headings,
+            rows,
+            blocks,
+        } = bar;
         let (above, below) = (start > 0, end < rows);
         let count = end - start;
         let button = |id: &str, label: &'static str, range: std::ops::Range<usize>| {
@@ -610,7 +650,7 @@ impl RepoView {
                 .text_color(theme.accent)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.reveal_rows(file, range.clone(), cx);
+                    this.reveal_rows(file, range.clone(), blocks, cx);
                 }))
                 .child(label)
         };
@@ -630,6 +670,12 @@ impl RepoView {
             .h(px(diff_view::row_height()))
             .bg(theme.filler)
             .text_color(theme.secondary)
+            .id(SharedString::from(format!("gap-{file}-{start}")))
+            .cursor_pointer()
+            .hover(|bar| bar.bg(theme.selection.opacity(0.5)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.reveal_rows(file, start..end, blocks, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -640,20 +686,46 @@ impl RepoView {
                     .w(px(diff_view::gutter_width()))
                     .children(buttons),
             )
-            .child(format!(
-                "⋯ {count} unchanged line{}",
-                if count == 1 { "" } else { "s" }
-            ))
-            .into_any_element()
+            .child(div().flex_none().child(format!(
+                "⋯ {lines} unchanged line{}",
+                if lines == 1 { "" } else { "s" }
+            )))
+            .when(!headings.is_empty(), |bar| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .pl(px(12.))
+                        .pr(px(12.))
+                        .text_color(theme.foreground)
+                        .child(headings),
+                )
+            })
     }
 
-    /// Shows rows `range` of a file's diff, kept until the selection
-    /// changes.
-    fn reveal_rows(&mut self, file: usize, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+    /// The rows of a Markdown file's preview shown by hand.
+    fn revealed_blocks(&self, path: &str) -> &[std::ops::Range<usize>] {
+        self.revealed_blocks.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Shows rows `range` of a file's diff, or `blocks` of its preview, kept
+    /// until the selection changes.
+    fn reveal_rows(
+        &mut self,
+        file: usize,
+        range: std::ops::Range<usize>,
+        blocks: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.files.get(file).map(|file| file.path().to_string()) else {
             return;
         };
-        self.revealed_rows.entry(path).or_default().push(range);
+        let revealed = match blocks {
+            true => &mut self.revealed_blocks,
+            false => &mut self.revealed_rows,
+        };
+        revealed.entry(path).or_default().push(range);
         self.restack();
         cx.notify();
     }
@@ -1541,6 +1613,20 @@ pub(super) fn stack_items(
         items.extend([StackItem::HeaderPad, StackItem::Section(true, 0)]);
     }
     items
+}
+
+/// Rows a file's diff leaves out, or its preview.
+struct GapBar {
+    file: usize,
+    range: std::ops::Range<usize>,
+    /// How many source lines they are.
+    lines: usize,
+    /// The headings among them, in a preview.
+    headings: String,
+    /// How many rows there are in all.
+    rows: usize,
+    /// Whether they are a preview's.
+    blocks: bool,
 }
 
 /// The room above and below a Markdown preview in the all-files view.
