@@ -2120,7 +2120,8 @@ impl RepoView {
             false => self.picked_commits(),
         };
         for id in &picked {
-            let holds = |node: &wtf_core::GraphNode| node.commits.iter().any(|commit| &commit.id == id);
+            let holds =
+                |node: &wtf_core::GraphNode| node.commits.iter().any(|commit| &commit.id == id);
             if !selected.iter().any(|&i| holds(&self.graph.nodes[i]))
                 && let Some(node) = self.graph.nodes.iter().position(holds)
             {
