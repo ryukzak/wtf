@@ -734,14 +734,14 @@ pub fn render_split(rows: &[SplitRow], theme: &Theme) -> Div {
         true => style.size * 0.25,
         false => gap_above(&piece.block.kind, &style),
     };
+    // Room on the left for the marks' edges, which hang out there.
+    let room = style.size * 0.6 + 4.;
     let side = |pieces: &[Piece], over: f32| {
-        // Room on the left for the marks' edges, which hang out there.
-        let room = px(style.size * 0.6 + 4.);
         div()
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .pl(room)
+            .pl(px(room))
             .pt(px(over))
             .flex()
             .flex_col()
@@ -768,7 +768,13 @@ pub fn render_split(rows: &[SplitRow], theme: &Theme) -> Div {
             .flex()
             .w_full()
             .child(side(old, over).pr(px(style.size)))
-            .child(side(new, over).border_l_1().border_color(style.border))
+            // The new page is as far from the line between them as the old.
+            .child(
+                side(new, over)
+                    .pl(px(room + style.size))
+                    .border_l_1()
+                    .border_color(style.border),
+            )
     }))
 }
 
