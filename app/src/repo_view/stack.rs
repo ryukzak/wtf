@@ -156,7 +156,8 @@ impl RepoView {
             };
             if let Ok(diff) = diff
                 && diff.binary.is_none()
-                && let Some(preview) = Preview::of_diff(&path, diff)
+                && let Some(preview) =
+                    Preview::of_diff(&path, diff, self.diff_pane.one_column.get())
             {
                 self.previews.insert(file, Rc::new(preview));
             }
@@ -210,16 +211,19 @@ impl RepoView {
             return 0;
         };
         // A tree's rows are its lines.
-        let blocks = match &**preview {
-            Preview::Json(root) => return self.json_rows(path, root, true) + 1,
-            Preview::Markdown(blocks) => blocks,
+        let estimate = || match &**preview {
+            Preview::Json(_) => 0.,
+            Preview::Markdown(blocks) => crate::markdown::estimate(blocks),
+            Preview::MarkdownSplit(rows) => crate::markdown::estimate_split(rows),
         };
+        if let Preview::Json(root) = &**preview {
+            return self.json_rows(path, root, true) + 1;
+        }
         let measured = self
             .files
             .get(file)
             .and_then(|file| self.preview_heights.borrow().get(file.path()).copied());
-        let height =
-            measured.unwrap_or_else(|| crate::markdown::estimate(blocks)) + 2. * PREVIEW_PAD;
+        let height = measured.unwrap_or_else(estimate) + 2. * PREVIEW_PAD;
         (height / diff_view::row_height()).ceil().max(1.) as usize
     }
 
@@ -242,6 +246,12 @@ impl RepoView {
         let page = match &*preview {
             Preview::Json(root) => self.json_page(&path, root, true, theme, cx),
             Preview::Markdown(blocks) => crate::markdown::render(blocks, theme),
+            Preview::MarkdownSplit(rows) => crate::markdown::render_split(rows, theme),
+        };
+        // Two pages have a page's room each.
+        let width = match &*preview {
+            Preview::MarkdownSplit(_) => 2. * super::PREVIEW_WIDTH,
+            _ => super::PREVIEW_WIDTH,
         };
         let heights = self.preview_heights.clone();
         let rows = self.preview_row_count(file);
@@ -272,13 +282,7 @@ impl RepoView {
                     .left(px(diff_view::gutter_width()))
                     .right(px(24.))
                     .h(px(rows as f32 * height))
-                    .child(
-                        div()
-                            .relative()
-                            .max_w(px(super::PREVIEW_WIDTH))
-                            .child(page)
-                            .child(measure),
-                    ),
+                    .child(div().relative().max_w(px(width)).child(page).child(measure)),
             )
             .into_any_element()
     }

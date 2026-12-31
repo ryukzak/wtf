@@ -417,19 +417,12 @@ pub fn diff_doc(diff: &FileDiff) -> Vec<Block> {
     if !has_old || !has_new {
         return parse(&side_text(!has_new));
     }
-    let changed = |side: Option<&wtf_core::DiffSide>, whole: bool| {
-        side.filter(|side| whole || !side.changes.is_empty())
-            .map(|side| side.line_number as usize - 1)
-    };
-    let (mut added, mut removed) = (HashSet::new(), HashSet::new());
+    let (added, removed) = changed_lines(diff);
     // Where each old line falls in the new side: after the new lines seen
     // before it.
     let mut place: Vec<(usize, usize)> = Vec::new();
     let mut new_line = 0;
     for row in &diff.rows {
-        let both = row.left.is_some() && row.right.is_some();
-        added.extend(changed(row.right.as_ref(), !both));
-        removed.extend(changed(row.left.as_ref(), !both));
         if let Some(left) = &row.left {
             place.push((left.line_number as usize - 1, new_line));
         }
@@ -477,6 +470,125 @@ pub fn diff_doc(diff: &FileDiff) -> Vec<Block> {
     }
     out.extend(gone.map(|(_, old)| old));
     out
+}
+
+/// The lines a diff added on its new side and removed from its old one,
+/// 0-based, those changed in part among them.
+fn changed_lines(diff: &FileDiff) -> (HashSet<usize>, HashSet<usize>) {
+    let changed = |side: Option<&wtf_core::DiffSide>, whole: bool| {
+        side.filter(|side| whole || !side.changes.is_empty())
+            .and_then(|side| (side.line_number as usize).checked_sub(1))
+    };
+    let (mut added, mut removed) = (HashSet::new(), HashSet::new());
+    for row in &diff.rows {
+        let both = row.left.is_some() && row.right.is_some();
+        added.extend(changed(row.right.as_ref(), !both));
+        removed.extend(changed(row.left.as_ref(), !both));
+    }
+    (added, removed)
+}
+
+/// A block of a page in two columns; a list comes an item at a time, for
+/// each to stand beside its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    pub block: Block,
+    /// A list's item after its first: it sits closer to the one above.
+    pub follows: bool,
+}
+
+/// What stands side by side: the old page's pieces and the new one's.
+pub type SplitRow = (Vec<Piece>, Vec<Piece>);
+
+fn pieces(blocks: Vec<Block>) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for block in blocks {
+        let Kind::List { start, items } = block.kind else {
+            out.push(Piece {
+                block,
+                follows: false,
+            });
+            continue;
+        };
+        for (k, item) in items.into_iter().enumerate() {
+            let first = item.blocks.iter().map(|block| block.lines.start).min();
+            let last = item.blocks.iter().map(|block| block.lines.end).max();
+            let at = block.lines.start;
+            out.push(Piece {
+                block: Block {
+                    lines: first.unwrap_or(at)..last.unwrap_or(at),
+                    change: Change::Same,
+                    kind: Kind::List {
+                        start: start.map(|start| start + k as u64),
+                        items: vec![item],
+                    },
+                },
+                follows: k > 0,
+            });
+        }
+    }
+    out
+}
+
+/// A diff as its two sides read, beside each other: what it removed or
+/// replaced marked on the old one, what it added or changed on the new one.
+/// Blocks holding lines the diff pairs share a row. `None` for a file added
+/// or deleted, which has one side only.
+pub fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
+    if !diff.rows.iter().any(|row| row.left.is_some())
+        || !diff.rows.iter().any(|row| row.right.is_some())
+    {
+        return None;
+    }
+    let (added, removed) = changed_lines(diff);
+    let side = |left: bool, changed: &HashSet<usize>, change: Change| {
+        let mut blocks = parse(&crate::diff_view::side_text(diff, left));
+        mark(&mut blocks, changed, change);
+        pieces(blocks)
+    };
+    let old = side(true, &removed, Change::Removed);
+    let new = side(false, &added, Change::Added);
+    let holding = |pieces: &[Piece], side: &wtf_core::DiffSide| {
+        let line = (side.line_number as usize).checked_sub(1)?;
+        // Blank lines are between blocks, and pair none.
+        (!side.text.trim().is_empty())
+            .then(|| pieces.iter().position(|p| p.block.lines.contains(&line)))
+            .flatten()
+    };
+    // Pieces with a line paired go together, and so do all those one of
+    // them is paired with, as a paragraph split in two is.
+    let mut groups: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    for row in &diff.rows {
+        let (Some(left), Some(right)) = (&row.left, &row.right) else {
+            continue;
+        };
+        let (Some(o), Some(n)) = (holding(&old, left), holding(&new, right)) else {
+            continue;
+        };
+        match groups.last_mut() {
+            Some((olds, news)) if o < olds.end || n < news.end => {
+                olds.end = olds.end.max(o + 1);
+                news.end = news.end.max(n + 1);
+            }
+            _ => groups.push((o..o + 1, n..n + 1)),
+        }
+    }
+    groups.push((old.len()..old.len(), new.len()..new.len()));
+    let (mut rows, mut o, mut n) = (Vec::new(), 0, 0);
+    for (olds, news) in groups {
+        // Those paired with none, between: one beside another in turn.
+        for k in 0..(olds.start - o).max(news.start - n) {
+            let one = |pieces: &[Piece], at: usize, end: usize| {
+                pieces[at..end].get(k).cloned().into_iter().collect()
+            };
+            rows.push((one(&old, o, olds.start), one(&new, n, news.start)));
+        }
+        (o, n) = (olds.end, news.end);
+        if !olds.is_empty() {
+            rows.push((old[olds].to_vec(), new[news].to_vec()));
+        }
+    }
+    Some(rows)
 }
 
 /// The old side's innermost blocks holding `removed` lines, with the new
@@ -593,9 +705,75 @@ pub fn estimate(blocks: &[Block]) -> f32 {
         .sum()
 }
 
+/// About how tall a page in two columns draws, as `estimate` has it.
+pub fn estimate_split(rows: &[SplitRow]) -> f32 {
+    let side = |pieces: &[Piece]| -> f32 {
+        pieces
+            .iter()
+            .map(|piece| estimate(std::slice::from_ref(&piece.block)))
+            .sum()
+    };
+    rows.iter().map(|(old, new)| side(old).max(side(new))).sum()
+}
+
 /// `blocks` drawn as a page.
 pub fn render(blocks: &[Block], theme: &Theme) -> Div {
     let style = Style::new(theme);
+    page(&style).children(
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(k, block)| render_block(block, k == 0, &style)),
+    )
+}
+
+/// Two pages side by side, old and new, with a line between them.
+pub fn render_split(rows: &[SplitRow], theme: &Theme) -> Div {
+    let style = Style::new(theme);
+    let gap_over = |piece: &Piece| match piece.follows {
+        true => style.size * 0.25,
+        false => gap_above(&piece.block.kind, &style),
+    };
+    let side = |pieces: &[Piece], over: f32| {
+        // Room on the left for the marks' edges, which hang out there.
+        let room = px(style.size * 0.6 + 4.);
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .pl(room)
+            .pt(px(over))
+            .flex()
+            .flex_col()
+            .children(pieces.iter().enumerate().map(|(k, piece)| {
+                let over = if k == 0 { 0. } else { gap_over(piece) };
+                div().mt(px(over)).child(marked(
+                    block_body(&piece.block, &style),
+                    piece.block.change,
+                    &style,
+                ))
+            }))
+    };
+    page(&style).children(rows.iter().enumerate().map(|(k, (old, new))| {
+        let over = match k {
+            0 => 0.,
+            _ => old
+                .first()
+                .into_iter()
+                .chain(new.first())
+                .map(gap_over)
+                .fold(0., f32::max),
+        };
+        div()
+            .flex()
+            .w_full()
+            .child(side(old, over).pr(px(style.size)))
+            .child(side(new, over).border_l_1().border_color(style.border))
+    }))
+}
+
+/// An empty page, its text set as a preview's.
+fn page(style: &Style) -> Div {
     div()
         .flex()
         .flex_col()
@@ -606,20 +784,21 @@ pub fn render(blocks: &[Block], theme: &Theme) -> Div {
         .line_height(px(style.line()))
         .text_color(style.text)
         .whitespace_normal()
-        .children(
-            blocks
-                .iter()
-                .enumerate()
-                .map(|(k, block)| render_block(block, k == 0, &style)),
-        )
+}
+
+/// The space above a block, under another.
+fn gap_above(kind: &Kind, style: &Style) -> f32 {
+    match kind {
+        Kind::Heading(..) => style.size * 1.5,
+        _ => style.size,
+    }
 }
 
 /// A block, the space above it, and its mark when changed.
 fn render_block(block: &Block, first: bool, style: &Style) -> AnyElement {
-    let gap = match (&block.kind, first) {
-        (_, true) => 0.,
-        (Kind::Heading(..), _) => style.size * 1.5,
-        _ => style.size,
+    let gap = match first {
+        true => 0.,
+        false => gap_above(&block.kind, style),
     };
     div()
         .mt(px(gap))
@@ -953,6 +1132,46 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A piece's words and how it changed, a list item's by its first block.
+    fn piece(piece: &Piece) -> (String, Change) {
+        let block = match &piece.block.kind {
+            Kind::List { items, .. } => &items[0].blocks[0],
+            _ => &piece.block,
+        };
+        match &block.kind {
+            Kind::Heading(_, spans) | Kind::Paragraph(spans) => (plain(spans), block.change),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_puts_each_block_and_list_item_beside_its_own() {
+        let old = "# Title\n\nGone.\n\n- one\n- two\n- three\n\nEnd.\n";
+        let new = "# Title\n\n- one\n- new\n- two\n- three\n\nEnd.\n";
+        let diff = wtf_core::text_diff(old.as_bytes(), new.as_bytes());
+        let rows: Vec<[Vec<(String, Change)>; 2]> = split_doc(&diff)
+            .unwrap()
+            .iter()
+            .map(|(old, new)| [old, new].map(|side| side.iter().map(piece).collect()))
+            .collect();
+        let one = |text: &str, change| vec![(text.to_string(), change)];
+        let same = |text: &str| [one(text, Change::Same), one(text, Change::Same)];
+        assert_eq!(
+            rows,
+            [
+                same("Title"),
+                [one("Gone.", Change::Removed), vec![]],
+                same("one"),
+                [vec![], one("new", Change::Added)],
+                same("two"),
+                same("three"),
+                same("End."),
+            ]
+        );
+        // A file just added has no old page to put beside.
+        assert!(split_doc(&wtf_core::text_diff(b"", b"# New\n")).is_none());
     }
 
     #[test]
