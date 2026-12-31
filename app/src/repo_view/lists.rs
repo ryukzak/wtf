@@ -12,6 +12,8 @@ pub(super) struct CommitList {
     pub state: gpui::ListState,
     /// The rows the list was last drawn with.
     pub rows: RefCell<Vec<LineRow>>,
+    /// Which of those rows other branches share, by row.
+    pub tints: RefCell<Vec<Option<Tint>>>,
     /// The selection the list last scrolled to.
     pub selection: RefCell<Vec<usize>>,
     /// The line the list last showed, by its top node's key: on another,
@@ -36,6 +38,7 @@ impl CommitList {
             had_keys: false,
             state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.)),
             rows: RefCell::new(Vec::new()),
+            tints: RefCell::new(Vec::new()),
             selection: RefCell::new(Vec::new()),
             line: RefCell::new(None),
             scroll_to: Cell::new(None),
@@ -83,6 +86,7 @@ impl RepoView {
             }
             *self.commit_list.rows.borrow_mut() = rows;
         }
+        *self.commit_list.tints.borrow_mut() = self.row_tints();
         // Another worktree or branch starts at the top, at its changes.
         let line = self
             .thread_chain()
@@ -170,7 +174,12 @@ impl RepoView {
             cx.processor(|this, row: usize, window, cx| {
                 let theme = Theme::for_appearance(window.appearance());
                 this.next_bar_summary(cx);
-                this.line_row(row, &theme, window, cx)
+                let tint = this.commit_list.tints.borrow().get(row).copied().flatten();
+                let item = this.line_row(row, &theme, window, cx);
+                match tint {
+                    Some(tint) => tinted(item, tint, &theme),
+                    None => item,
+                }
             }),
         );
         // The wheel, taken before the list sees it: GPUI's list adds up the
@@ -1378,6 +1387,43 @@ impl RepoView {
         sides
     }
 
+    /// The tint of each row of the list, as last drawn: a node's rows, what
+    /// it merged and the heading over them take the node's.
+    fn row_tints(&self) -> Vec<Option<Tint>> {
+        let chain = self.thread_chain();
+        let sides: HashSet<usize> = self.sides(&chain).into_values().flatten().collect();
+        let own = self.line_sync(&chain).map(|sync| sync.branch);
+        let forks = shared_below_forks(&self.graph, &chain, &sides, own.as_deref());
+        let rows = self.commit_list.rows.borrow();
+        let node_of = |row: &LineRow| match row {
+            LineRow::Commit { node, .. }
+            | LineRow::MergedIn { node, .. }
+            | LineRow::Bar { node, .. }
+            | LineRow::Uncommitted { node, .. } => Some(*node).filter(|n| chain.contains(n)),
+            _ => None,
+        };
+        let mut last = None;
+        rows.iter()
+            .enumerate()
+            .map(|(at, row)| {
+                let node = match row {
+                    LineRow::Heading(..) | LineRow::Unpushed { .. } => {
+                        rows.get(at + 1).and_then(node_of)
+                    }
+                    // A merged branch's rows go with their merge.
+                    _ => node_of(row).or(last),
+                };
+                let first = node != last;
+                last = node;
+                let &(lane, starts) = forks.get(&node?)?;
+                Some(Tint {
+                    lane,
+                    fork: starts && first,
+                })
+            })
+            .collect()
+    }
+
     /// The current worktree's node: the one last selected, or the tab's own.
     fn current_worktree_node(&self) -> Option<usize> {
         let current = self
@@ -1674,6 +1720,85 @@ pub(super) enum LineRow {
     },
 }
 
+/// How a row shared with another branch is tinted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Tint {
+    /// The graph lane whose color it takes: the other branch's.
+    lane: usize,
+    /// The first row under the fork, with a line over it.
+    fork: bool,
+}
+
+/// Which nodes of the line `chain`, newest first, other branches share: from
+/// each fork down, the lane of the branch parting there, and whether it parts
+/// at that node. The main line's and release lines' commits are left out, as
+/// they have a section of their own. `sides` are the nodes merged into the
+/// line, and `own` is its branch.
+fn shared_below_forks(
+    graph: &WorkflowGraph,
+    chain: &[usize],
+    sides: &HashSet<usize>,
+    own: Option<&str>,
+) -> HashMap<usize, (usize, bool)> {
+    let nodes = &graph.nodes;
+    let is_commits = |index: usize| nodes[index].kind != wtf_core::NodeKind::Uncommitted;
+    let mut shared = HashMap::new();
+    let mut lane = None;
+    for (at, &index) in chain.iter().enumerate() {
+        let node = &nodes[index];
+        if !is_commits(index) {
+            continue;
+        }
+        if graph.on_main.get(index).copied().unwrap_or(false) || node.channel {
+            break;
+        }
+        // Another branch's commits grow from here; the newest, of several.
+        let grown = (0..nodes.len())
+            .filter(|&i| is_commits(i) && nodes[i].parents.first() == Some(&index))
+            .filter(|i| !chain.contains(i) && !sides.contains(i))
+            .max_by_key(|&i| nodes[i].last_time)
+            .map(|i| nodes[i].lane);
+        // Or another branch ends here, and the line goes on past it.
+        let ends = || {
+            let past = chain[..at].iter().any(|&i| is_commits(i));
+            let other = node.refs.iter().any(|name| {
+                Some(name.as_str()) != own
+                    && graph.branches.iter().any(|b| b.name == *name && !b.remote)
+            });
+            (past && other).then_some(node.lane)
+        };
+        let fork = grown.or_else(ends);
+        lane = fork.or(lane);
+        if let Some(lane) = lane {
+            shared.insert(index, (lane, fork.is_some()));
+        }
+    }
+    shared
+}
+
+/// A row in the tint of the branch sharing it. The line over a fork's first
+/// row is laid over it, so the row keeps its height.
+fn tinted(item: AnyElement, tint: Tint, theme: &Theme) -> AnyElement {
+    let color = theme.lanes[tint.lane % theme.lanes.len()];
+    div()
+        .relative()
+        .w_full()
+        .bg(color.opacity(0.1))
+        .child(item)
+        .when(tint.fork, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(EDGE))
+                    .bg(color),
+            )
+        })
+        .into_any_element()
+}
+
 /// Where the list's line stands with its upstream.
 struct LineSync {
     branch: String,
@@ -1800,3 +1925,95 @@ const SIDE_INDENT: f32 = 12.;
 
 /// The most nodes a merge's side branch lists.
 const MAX_SIDE: usize = 200;
+
+#[cfg(test)]
+mod tests {
+    use wtf_core::{GraphNode, NodeKind};
+
+    use super::*;
+
+    fn node(kind: NodeKind, lane: usize, parent: Option<usize>, refs: &[&str]) -> GraphNode {
+        GraphNode {
+            key: String::new(),
+            kind,
+            lane,
+            commits: Vec::new(),
+            parents: parent.into_iter().collect(),
+            first_time: 0,
+            last_time: 0,
+            refs: refs.iter().map(|name| name.to_string()).collect(),
+            branch: None,
+            tags: Vec::new(),
+            stashes: Vec::new(),
+            added: 0,
+            removed: 0,
+            base: None,
+            tip: Revision::Commit(String::new()),
+            channel: false,
+        }
+    }
+
+    fn graph(nodes: Vec<GraphNode>, branches: &[&str]) -> WorkflowGraph {
+        let mut graph = WorkflowGraph {
+            nodes,
+            main_node: Some(0),
+            branches: branches
+                .iter()
+                .map(|name| wtf_core::Branch {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        graph.on_main = graph.main_history();
+        graph
+    }
+
+    #[test]
+    fn commits_below_a_fork_take_the_other_branchs_color() {
+        // main 0, shared 1, then wip 2 and fix 3 from it, a worktree on each.
+        let graph = graph(
+            vec![
+                node(NodeKind::Commits, 0, None, &["main"]),
+                node(NodeKind::Commits, 1, Some(0), &[]),
+                node(NodeKind::Commits, 1, Some(1), &["wip"]),
+                node(NodeKind::Commits, 2, Some(1), &["fix"]),
+                node(NodeKind::Uncommitted, 1, Some(2), &["wip"]),
+                node(NodeKind::Uncommitted, 2, Some(3), &["fix"]),
+            ],
+            &["main", "wip", "fix"],
+        );
+        let none = HashSet::new();
+        // Each sees the other's color, and main's commits have none.
+        let fix = shared_below_forks(&graph, &[5, 3, 1, 0], &none, Some("fix"));
+        assert_eq!(fix, HashMap::from([(1, (1, true))]));
+        let wip = shared_below_forks(&graph, &[4, 2, 1, 0], &none, Some("wip"));
+        assert_eq!(wip, HashMap::from([(1, (2, true))]));
+        // A branch merged into the line did not part from it.
+        let merged = shared_below_forks(&graph, &[4, 2, 1, 0], &HashSet::from([3]), Some("wip"));
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn a_branch_stacked_on_anothers_tip_shares_that_ones_commits() {
+        // main 0, wip 1, and fix 2 from its tip.
+        let graph = graph(
+            vec![
+                node(NodeKind::Commits, 0, None, &["main"]),
+                node(NodeKind::Commits, 1, Some(0), &["wip"]),
+                node(NodeKind::Commits, 2, Some(1), &["fix"]),
+            ],
+            &["main", "wip", "fix"],
+        );
+        let none = HashSet::new();
+        let fix = shared_below_forks(&graph, &[2, 1, 0], &none, Some("fix"));
+        assert_eq!(fix, HashMap::from([(1, (1, true))]));
+        let wip = shared_below_forks(&graph, &[1, 0], &none, Some("wip"));
+        assert_eq!(wip, HashMap::from([(1, (2, true))]));
+        // The line's own branch ending below, as after a detached commit,
+        // is no other one.
+        let own = shared_below_forks(&graph, &[2, 1, 0], &none, Some("wip"));
+        assert!(own.is_empty());
+    }
+}
