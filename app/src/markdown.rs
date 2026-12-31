@@ -432,9 +432,13 @@ const MOST_PAIRS: usize = 400;
 
 /// Marks the words changed in the texts changed in part: each old one is
 /// compared with the new one it became. One with most of it changed has
-/// none marked, as its whole block is. Returns the lines each old text and
-/// the new one it became start at.
-fn mark_words(old: &mut [Block], new: &mut [Block], diff: &FileDiff) -> Vec<(usize, usize)> {
+/// none marked, as its whole block is. Returns the lines of each old text
+/// and of the new one it became.
+fn mark_words(
+    old: &mut [Block],
+    new: &mut [Block],
+    diff: &FileDiff,
+) -> Vec<(Range<usize>, Range<usize>)> {
     let (mut olds, mut news) = (Vec::new(), Vec::new());
     leaves(old, &mut olds);
     leaves(new, &mut news);
@@ -489,7 +493,7 @@ fn mark_words(old: &mut [Block], new: &mut [Block], diff: &FileDiff) -> Vec<(usi
     }
     let became = pairs
         .iter()
-        .map(|&(o, n)| (olds[o].lines.start, news[n].lines.start))
+        .map(|&(o, n)| (olds[o].lines.clone(), news[n].lines.clone()))
         .collect();
     for (o, n) in pairs {
         let (olds, news) = (&mut olds[o].texts, &mut news[n].texts);
@@ -718,10 +722,21 @@ fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
     {
         return None;
     }
-    let (added, removed) = changed_lines(diff);
+    let (mut added, mut removed) = changed_lines(diff);
     let side = |left: bool| parse(&crate::diff_view::side_text(diff, left));
     let (mut old, mut new) = (side(true), side(false));
     let became = mark_words(&mut old, &mut new, diff);
+    // A text with words only added, or only removed, is changed on both
+    // sides: the other one is marked too, with no words of its own.
+    for (was, is) in &became {
+        let gone = was.clone().any(|line| removed.contains(&line));
+        let came = is.clone().any(|line| added.contains(&line));
+        if came && !gone {
+            removed.insert(was.start);
+        } else if gone && !came {
+            added.insert(is.start);
+        }
+    }
     mark(&mut old, &removed, Change::Removed);
     mark(&mut new, &added, Change::Added);
     let (old, new) = (pieces(old), pieces(new));
@@ -730,7 +745,7 @@ fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
     // Lines kept, and texts that became others, in order; one moved past
     // another stays where it is.
     let mut paired: Vec<(usize, usize)> = diff.rows.iter().filter_map(kept_line).collect();
-    paired.extend(became);
+    paired.extend(became.iter().map(|(was, is)| (was.start, is.start)));
     paired.sort_unstable();
     let mut last = 0;
     paired.retain(|&(_, new)| {
@@ -1608,6 +1623,27 @@ mod tests {
             ),
             words(&["old"], &["new"])
         );
+    }
+
+    #[test]
+    fn a_paragraph_with_words_only_added_or_removed_is_marked_on_both_sides() {
+        let short = "First do step 5.\nThen stop here.\n\nKept.\n";
+        let long = "First do step 5.\nThen get the logs and stop here.\n\nKept.\n";
+        for (old, new) in [(short, long), (long, short)] {
+            let diff = wtf_core::text_diff(old.as_bytes(), new.as_bytes());
+            let changes: Vec<(Change, Change)> = split_doc(&diff)
+                .unwrap()
+                .iter()
+                .map(|(old, new)| (old[0].block.change, new[0].block.change))
+                .collect();
+            assert_eq!(
+                changes,
+                [
+                    (Change::Removed, Change::Added),
+                    (Change::Same, Change::Same)
+                ]
+            );
+        }
     }
 
     #[test]
