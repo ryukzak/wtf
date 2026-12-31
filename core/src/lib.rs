@@ -19,6 +19,7 @@ mod viewed;
 
 pub use text::carry_line;
 pub use text::diff as text_diff;
+pub use text::word_changes;
 mod workflow;
 
 use std::path::Path;

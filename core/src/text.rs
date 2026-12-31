@@ -86,7 +86,9 @@ fn whole_line(number: usize, line: &str) -> DiffSide {
     side(number, line, vec![TextRange { start: 0, end }])
 }
 
-fn word_changes(old: &str, new: &str) -> (Vec<TextRange>, Vec<TextRange>) {
+/// The words two texts differ in, on each side; all of a side where most of
+/// it differs.
+pub fn word_changes(old: &str, new: &str) -> (Vec<TextRange>, Vec<TextRange>) {
     let (old, new) = (trimmed(old), trimmed(new));
     let words = TextDiff::from_words(old, new);
     let (mut left, mut right) = (Vec::new(), Vec::new());

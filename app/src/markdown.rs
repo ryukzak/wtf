@@ -36,11 +36,14 @@ pub struct Span {
     pub strike: bool,
     /// An image, by its alt text.
     pub image: bool,
+    /// Whether a diff changed these very words, in a block changed in part.
+    pub change: Change,
 }
 
 /// How a block of a diff's preview changed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Change {
+    #[default]
     Same,
     Added,
     Removed,
@@ -154,11 +157,14 @@ pub fn parse(text: &str) -> Vec<Block> {
                      loose: &mut Option<usize>,
                      at: usize| {
         if let Some(from) = loose.take() {
-            let text = std::mem::take(spans);
-            if !text.is_empty() {
+            let read = std::mem::take(spans);
+            if !read.is_empty() {
+                // Without the indent of a list right under it, on that
+                // one's line.
+                let end = from + text[from..at.max(from)].trim_end().len();
                 push(
                     open,
-                    block(Kind::Paragraph(text), lines(from..at.max(from + 1))),
+                    block(Kind::Paragraph(read), lines(from..end.max(from + 1))),
                 );
             }
         }
@@ -391,6 +397,182 @@ fn mark(blocks: &mut [Block], changed: &HashSet<usize>, change: Change) {
     }
 }
 
+/// Text to compare word by word: a paragraph or heading, or a table row's
+/// cells, with its source lines.
+struct Leaf<'a> {
+    lines: Range<usize>,
+    texts: Vec<&'a mut Vec<Span>>,
+}
+
+fn leaves<'a>(blocks: &'a mut [Block], out: &mut Vec<Leaf<'a>>) {
+    for block in blocks {
+        match &mut block.kind {
+            Kind::Heading(_, spans) | Kind::Paragraph(spans) => out.push(Leaf {
+                lines: block.lines.clone(),
+                texts: vec![spans],
+            }),
+            Kind::Quote(inner) => leaves(inner, out),
+            Kind::List { items, .. } => {
+                for item in items {
+                    leaves(&mut item.blocks, out);
+                }
+            }
+            Kind::Table { rows, .. } => out.extend(rows.iter_mut().map(|row| Leaf {
+                lines: row.line..row.line + 1,
+                texts: row.cells.iter_mut().collect(),
+            })),
+            Kind::Code { .. } | Kind::Rule | Kind::Html(_) => {}
+        }
+    }
+}
+
+/// How many pairs of texts one change's are compared in, at most, to find
+/// which became which.
+const MOST_PAIRS: usize = 400;
+
+/// Marks the words changed in the texts changed in part: each old one is
+/// compared with the new one it became. One with most of it changed has
+/// none marked, as its whole block is. Returns the lines each old text and
+/// the new one it became start at.
+fn mark_words(old: &mut [Block], new: &mut [Block], diff: &FileDiff) -> Vec<(usize, usize)> {
+    let (mut olds, mut news) = (Vec::new(), Vec::new());
+    leaves(old, &mut olds);
+    leaves(new, &mut news);
+    let holding = |leaves: &[Leaf], side: &Option<wtf_core::DiffSide>| {
+        let side = side.as_ref().filter(|side| !side.text.trim().is_empty())?;
+        let line = (side.line_number as usize).checked_sub(1)?;
+        leaves.iter().position(|leaf| leaf.lines.contains(&line))
+    };
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let (mut old_paired, mut new_paired) = (HashSet::new(), HashSet::new());
+    // A line kept is in the same text on both sides.
+    for row in diff.rows.iter().filter(|row| kept_line(row).is_some()) {
+        if let (Some(o), Some(n)) = (holding(&olds, &row.left), holding(&news, &row.right))
+            && !old_paired.contains(&o)
+            && !new_paired.contains(&n)
+        {
+            old_paired.insert(o);
+            new_paired.insert(n);
+            pairs.push((o, n));
+        }
+    }
+    // Of the others, those of one change that are the most alike.
+    for rows in diff.rows.split(|row| kept_line(row).is_some()) {
+        let texts = |leaves: &[Leaf], left: bool, paired: &HashSet<usize>| {
+            let mut found: Vec<usize> = rows
+                .iter()
+                .filter_map(|row| holding(leaves, if left { &row.left } else { &row.right }))
+                .filter(|k| !paired.contains(k))
+                .collect();
+            found.dedup();
+            found
+        };
+        let was = texts(&olds, true, &old_paired);
+        let is = texts(&news, false, &new_paired);
+        if was.len() * is.len() > MOST_PAIRS {
+            continue;
+        }
+        let mut alike: Vec<(f32, usize, usize)> = was
+            .iter()
+            .flat_map(|&o| is.iter().map(move |&n| (o, n)))
+            .map(|(o, n)| (likeness(&olds[o], &news[n]), o, n))
+            .filter(|&(likeness, ..)| likeness > 1. / 3.)
+            .collect();
+        alike.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, o, n) in alike {
+            if !old_paired.contains(&o) && !new_paired.contains(&n) {
+                old_paired.insert(o);
+                new_paired.insert(n);
+                pairs.push((o, n));
+            }
+        }
+    }
+    let became = pairs
+        .iter()
+        .map(|&(o, n)| (olds[o].lines.start, news[n].lines.start))
+        .collect();
+    for (o, n) in pairs {
+        let (olds, news) = (&mut olds[o].texts, &mut news[n].texts);
+        if olds.len() != news.len() {
+            continue;
+        }
+        let cells = olds.len() > 1;
+        for (old, new) in olds.iter_mut().zip(news) {
+            let (was, is) = (words(old), words(new));
+            let (removed, added) = wtf_core::word_changes(&was, &is);
+            // One cell of a row changed whole is still a part of the row.
+            let whole = |changes: &[wtf_core::TextRange], len: usize| {
+                !cells && changes.iter().any(|c| c.start == 0 && c.end >= len)
+            };
+            if !whole(&removed, was.len()) {
+                mark_spans(old, &removed, Change::Removed);
+            }
+            if !whole(&added, is.len()) {
+                mark_spans(new, &added, Change::Added);
+            }
+        }
+    }
+    became
+}
+
+/// The old and new line a diff's row keeps as it was, 0-based. A blank one
+/// tells nothing: it is between blocks, and like any other.
+fn kept_line(row: &wtf_core::DiffRow) -> Option<(usize, usize)> {
+    let (left, right) = (row.left.as_ref()?, row.right.as_ref()?);
+    let kept = left.changes.is_empty() && right.changes.is_empty();
+    let line = |side: &wtf_core::DiffSide| (side.line_number as usize).checked_sub(1);
+    (kept && !left.text.trim().is_empty() && !right.text.trim().is_empty())
+        .then(|| Some((line(left)?, line(right)?)))
+        .flatten()
+}
+
+/// The text of `spans`, without their styles.
+fn words(spans: &[Span]) -> String {
+    spans.iter().map(|span| span.text.as_str()).collect()
+}
+
+/// How much of the longer of two texts the other has too, from 0 to 1.
+fn likeness(old: &Leaf, new: &Leaf) -> f32 {
+    let text = |leaf: &Leaf| -> String {
+        let texts: Vec<String> = leaf.texts.iter().map(|spans| words(spans)).collect();
+        texts.join(" ")
+    };
+    let (old, new) = (text(old), text(new));
+    let (removed, added) = wtf_core::word_changes(&old, &new);
+    let left = |text: &str, changes: &[wtf_core::TextRange]| {
+        text.len() - changes.iter().map(|c| c.end - c.start).sum::<usize>()
+    };
+    let most = old.len().max(new.len()).max(1);
+    left(&old, &removed).min(left(&new, &added)) as f32 / most as f32
+}
+
+/// Cuts `spans` where `changes` begin and end, and marks those inside them.
+fn mark_spans(spans: &mut Vec<Span>, changes: &[wtf_core::TextRange], change: Change) {
+    let mut at = 0;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in std::mem::take(spans) {
+        let range = at..at + span.text.len();
+        at = range.end;
+        let mut cuts: Vec<usize> = changes
+            .iter()
+            .flat_map(|c| [c.start, c.end])
+            .filter(|cut| range.start < *cut && *cut < range.end)
+            .collect();
+        cuts.push(range.end);
+        let mut from = range.start;
+        for to in cuts {
+            let inside = changes.iter().any(|c| c.start <= from && from < c.end);
+            out.push(Span {
+                text: span.text[from - range.start..to - range.start].to_string(),
+                change: if inside { change } else { Change::Same },
+                ..span.clone()
+            });
+            from = to;
+        }
+    }
+    *spans = out;
+}
+
 /// Whether a table's header or the line under it is among `changed`.
 fn header_changed(lines: &Range<usize>, changed: &HashSet<usize>) -> bool {
     changed.contains(&lines.start) || changed.contains(&(lines.start + 1))
@@ -431,16 +613,11 @@ fn diff_doc(diff: &FileDiff) -> Vec<Block> {
             new_line = right.line_number as usize;
         }
     }
-    let mut blocks = parse(&side_text(false));
+    let (mut old, mut blocks) = (parse(&side_text(true)), parse(&side_text(false)));
+    mark_words(&mut old, &mut blocks, diff);
     mark(&mut blocks, &added, Change::Added);
     let (mut gone, mut gone_rows) = (Vec::new(), Vec::new());
-    collect_removed(
-        &parse(&side_text(true)),
-        &removed,
-        &place,
-        &mut gone,
-        &mut gone_rows,
-    );
+    collect_removed(&old, &removed, &place, &mut gone, &mut gone_rows);
     // A table's rows removed go back into the table where they were, if
     // it is still there; else the old table shows with them.
     for (at, row, old) in gone_rows {
@@ -533,7 +710,7 @@ fn pieces(blocks: Vec<Block>) -> Vec<Piece> {
 
 /// A diff as its two sides read, beside each other: what it removed or
 /// replaced marked on the old one, what it added or changed on the new one.
-/// Blocks holding lines the diff pairs share a row. `None` for a file added
+/// Blocks with lines kept, and texts beside what they became, share a row. `None` for a file added
 /// or deleted, which has one side only.
 fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
     if !diff.rows.iter().any(|row| row.left.is_some())
@@ -542,28 +719,30 @@ fn split_doc(diff: &FileDiff) -> Option<Vec<SplitRow>> {
         return None;
     }
     let (added, removed) = changed_lines(diff);
-    let side = |left: bool, changed: &HashSet<usize>, change: Change| {
-        let mut blocks = parse(&crate::diff_view::side_text(diff, left));
-        mark(&mut blocks, changed, change);
-        pieces(blocks)
-    };
-    let old = side(true, &removed, Change::Removed);
-    let new = side(false, &added, Change::Added);
-    let holding = |pieces: &[Piece], side: &wtf_core::DiffSide| {
-        let line = (side.line_number as usize).checked_sub(1)?;
-        // Blank lines are between blocks, and pair none.
-        (!side.text.trim().is_empty())
-            .then(|| pieces.iter().position(|p| p.block.lines.contains(&line)))
-            .flatten()
-    };
+    let side = |left: bool| parse(&crate::diff_view::side_text(diff, left));
+    let (mut old, mut new) = (side(true), side(false));
+    let became = mark_words(&mut old, &mut new, diff);
+    mark(&mut old, &removed, Change::Removed);
+    mark(&mut new, &added, Change::Added);
+    let (old, new) = (pieces(old), pieces(new));
+    let holding =
+        |pieces: &[Piece], line: usize| pieces.iter().position(|p| p.block.lines.contains(&line));
+    // Lines kept, and texts that became others, in order; one moved past
+    // another stays where it is.
+    let mut paired: Vec<(usize, usize)> = diff.rows.iter().filter_map(kept_line).collect();
+    paired.extend(became);
+    paired.sort_unstable();
+    let mut last = 0;
+    paired.retain(|&(_, new)| {
+        let on = new >= last;
+        last = last.max(new);
+        on
+    });
     // Pieces with a line paired go together, and so do all those one of
     // them is paired with, as a paragraph split in two is.
     let mut groups: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-    for row in &diff.rows {
-        let (Some(left), Some(right)) = (&row.left, &row.right) else {
-            continue;
-        };
-        let (Some(o), Some(n)) = (holding(&old, left), holding(&new, right)) else {
+    for (was, is) in paired {
+        let (Some(o), Some(n)) = (holding(&old, was), holding(&new, is)) else {
             continue;
         };
         match groups.last_mut() {
@@ -665,6 +844,9 @@ struct Style {
     added_edge: Hsla,
     removed: Hsla,
     removed_edge: Hsla,
+    /// Behind the very words changed.
+    added_words: Hsla,
+    removed_words: Hsla,
 }
 
 impl Style {
@@ -687,6 +869,8 @@ impl Style {
             added_edge: green,
             removed: theme.error.opacity(0.09),
             removed_edge: theme.error,
+            added_words: theme.inserted_char,
+            removed_words: theme.deleted_char,
         }
     }
 
@@ -1191,7 +1375,11 @@ fn text(spans: &[Span], style: &Style, color: Hsla, bold: bool) -> StyledText {
                 _ if span.image => style.muted,
                 _ => color,
             },
-            background_color: span.code.then_some(style.muted.opacity(0.18)),
+            background_color: match span.change {
+                Change::Added => Some(style.added_words),
+                Change::Removed => Some(style.removed_words),
+                Change::Same => span.code.then_some(style.muted.opacity(0.18)),
+            },
             underline: None,
             strikethrough: span.strike.then_some(StrikethroughStyle {
                 thickness: px(1.),
@@ -1354,6 +1542,81 @@ mod tests {
         // A file added has no unchanged parts to hide.
         let added = Page::of_diff(&wtf_core::text_diff(b"", text("new").as_bytes()), false);
         assert_eq!(added.shown(&[]).len(), 12);
+    }
+
+    /// The words marked as changed on each side of a diff in two columns.
+    fn marked_words(old: &str, new: &str) -> [Vec<String>; 2] {
+        let diff = wtf_core::text_diff(old.as_bytes(), new.as_bytes());
+        let mut sides = [Vec::new(), Vec::new()];
+        for (old, new) in split_doc(&diff).unwrap() {
+            for (side, pieces) in [old, new].into_iter().enumerate() {
+                let mut blocks: Vec<Block> = pieces.into_iter().map(|p| p.block).collect();
+                let mut found = Vec::new();
+                leaves(&mut blocks, &mut found);
+                let spans = found
+                    .iter()
+                    .flat_map(|leaf| &leaf.texts)
+                    .flat_map(|s| s.iter());
+                sides[side].extend(
+                    spans
+                        .filter(|span| span.change != Change::Same)
+                        .map(|span| span.text.clone()),
+                );
+            }
+        }
+        sides
+    }
+
+    #[test]
+    fn a_paragraph_changed_in_part_marks_its_changed_words() {
+        let words = |old: &[&str], new: &[&str]| {
+            [old, new].map(|side| side.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            marked_words(
+                "Stop the **old** server first, then make a copy.\n",
+                "Stop the **new** server first, then make a copy.\n",
+            ),
+            words(&["old"], &["new"])
+        );
+        // Pushed down by a new paragraph, it is still found.
+        assert_eq!(
+            marked_words(
+                "Stop the server first, then make a copy.\n",
+                "Read this whole page.\n\nStop the server now, then make a copy.\n",
+            ),
+            words(&["first,"], &["now,"])
+        );
+        // So is each of two, blank lines kept between them or not.
+        assert_eq!(
+            marked_words(
+                "Stop the server first.\n\nThen open the page again.\n",
+                "Read this.\n\nStop the server now.\n\nThen open the site again.\n",
+            ),
+            words(&["first.", "page"], &["now.", "site"])
+        );
+        // Another text altogether is marked as a block alone.
+        assert_eq!(
+            marked_words("One thing here.\n", "Something else entirely.\n"),
+            words(&[], &[])
+        );
+        // A table's row, by its cells.
+        assert_eq!(
+            marked_words(
+                "| a | b |\n|---|---|\n| keep this row | old |\n",
+                "| a | b |\n|---|---|\n| keep this row | new |\n",
+            ),
+            words(&["old"], &["new"])
+        );
+    }
+
+    #[test]
+    fn a_bullet_with_an_item_added_under_it_is_not_changed() {
+        let blocks = parse("- same\n  - new\n");
+        let Kind::List { items, .. } = &blocks[0].kind else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(items[0].blocks[0].lines, 0..1);
     }
 
     #[test]
