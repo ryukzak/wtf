@@ -616,13 +616,39 @@ pub fn render(blocks: &[Block], theme: &Theme) -> Div {
 
 /// A block, the space above it, and its mark when changed.
 fn render_block(block: &Block, first: bool, style: &Style) -> AnyElement {
-    let size = style.size;
     let gap = match (&block.kind, first) {
         (_, true) => 0.,
-        (Kind::Heading(..), _) => size * 1.5,
-        _ => size,
+        (Kind::Heading(..), _) => style.size * 1.5,
+        _ => style.size,
     };
-    let inner = match &block.kind {
+    div()
+        .mt(px(gap))
+        .child(marked(block_body(block, style), block.change, style))
+        .into_any_element()
+}
+
+/// What a diff changed, on its color, with an edge out to the left of it.
+fn marked(inner: AnyElement, change: Change, style: &Style) -> AnyElement {
+    let (bg, edge) = match change {
+        Change::Same => return inner,
+        Change::Added => (style.added, style.added_edge),
+        Change::Removed => (style.removed, style.removed_edge),
+    };
+    div()
+        .bg(bg)
+        .border_l_4()
+        .border_color(edge)
+        .pl(px(style.size * 0.6))
+        .ml(px(-style.size * 0.6 - 4.))
+        .py(px(2.))
+        .child(inner)
+        .into_any_element()
+}
+
+/// A block itself, without the space above it or its mark.
+fn block_body(block: &Block, style: &Style) -> AnyElement {
+    let size = style.size;
+    match &block.kind {
         Kind::Heading(level, spans) => {
             let (scale, rule) = match level {
                 1 => (2., true),
@@ -695,26 +721,40 @@ fn render_block(block: &Block, first: bool, style: &Style) -> AnyElement {
                     (None, Some(start)) => format!("{}.", start + k as u64),
                     (None, None) => "•".to_string(),
                 };
-                div()
+                let marker = div()
+                    .flex_none()
+                    .w(px(size * 2.))
+                    .pr(px(size * 0.5))
                     .flex()
+                    .justify_end()
+                    .text_color(match item.task {
+                        Some(_) => style.muted,
+                        None => style.text,
+                    })
+                    .child(marker);
+                // The marker goes with the item's first block, inside its
+                // mark, whose edge would cover it otherwise.
+                let first = item.blocks.first();
+                let line = div()
+                    .flex()
+                    .child(marker)
                     .child(
                         div()
-                            .flex_none()
-                            .w(px(size * 2.))
-                            .pr(px(size * 0.5))
-                            .flex()
-                            .justify_end()
-                            .text_color(match item.task {
-                                Some(_) => style.muted,
-                                None => style.text,
-                            })
-                            .child(marker),
+                            .flex_1()
+                            .min_w_0()
+                            .children(first.map(|block| block_body(block, style))),
                     )
-                    .child(div().flex_1().min_w_0().flex().flex_col().children(
-                        item.blocks.iter().enumerate().map(|(k, block)| {
+                    .into_any_element();
+                let change = first.map_or(Change::Same, |block| block.change);
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(marked(line, change, style))
+                    .child(div().pl(px(size * 2.)).flex().flex_col().children(
+                        item.blocks.iter().skip(1).map(|block| {
                             // A list inside an item sits right under it.
                             let nested = matches!(block.kind, Kind::List { .. });
-                            render_block(block, k == 0 || nested, style)
+                            render_block(block, nested, style)
                         }),
                     ))
             }))
@@ -791,22 +831,7 @@ fn render_block(block: &Block, first: bool, style: &Style) -> AnyElement {
             .text_color(style.muted)
             .children(html.lines().map(|line| div().child(line.to_string())))
             .into_any_element(),
-    };
-    let (bg, edge) = match block.change {
-        Change::Same => return div().mt(px(gap)).child(inner).into_any_element(),
-        Change::Added => (style.added, style.added_edge),
-        Change::Removed => (style.removed, style.removed_edge),
-    };
-    div()
-        .mt(px(gap))
-        .bg(bg)
-        .border_l_4()
-        .border_color(edge)
-        .pl(px(size * 0.6))
-        .ml(px(-size * 0.6 - 4.))
-        .py(px(2.))
-        .child(inner)
-        .into_any_element()
+    }
 }
 
 /// Spans as one wrapping text, each in its style; `bold` for all of it.
